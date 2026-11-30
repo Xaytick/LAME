@@ -1,0 +1,268 @@
+// 知识库前端门面：管理知识库列表、工作区级启用选择、同步进度与检索取消。
+import { listen } from '@tauri-apps/api/event';
+import * as ipc from './ipc.js';
+import { scopeMatchesPath, scopeRootWithin } from './knowledge-path.js';
+
+const SELECTED_KEY = 'feathermark.kb.selected.v1';
+const DISCLOSED_KEY = 'feathermark.kb.disclosed.v1';
+
+function loadMap(key) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '{}');
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveMap(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {}
+}
+
+export function createKnowledgeService({ getWorkspace = () => null } = {}) {
+  let bases = [];
+  let selectedByWs = loadMap(SELECTED_KEY);
+  let disclosed = Boolean(loadMap(DISCLOSED_KEY).ok);
+  const stateListeners = new Set();
+  const progressListeners = new Set();
+  const activeOps = new Map(); // baseId -> operationId
+  let unlistenProgress = null;
+  let pathTimer = null;
+  let workspaceTimer = null;
+  const pendingPaths = new Set();
+
+  const wsKey = () => getWorkspace() || '__global__';
+
+  function notify() {
+    const snap = getState();
+    for (const fn of stateListeners) {
+      try { fn(snap); } catch (_) {}
+    }
+  }
+
+  function getSelectedIds() {
+    const raw = selectedByWs[wsKey()];
+    if (!Array.isArray(raw)) return [];
+    const valid = new Set(bases.map((b) => b.id));
+    return raw.filter((id) => valid.has(id));
+  }
+
+  function setSelectedIds(ids) {
+    const valid = new Set(bases.map((b) => b.id));
+    const clean = Array.from(new Set((Array.isArray(ids) ? ids : []).filter((id) => valid.has(id))));
+    selectedByWs[wsKey()] = clean;
+    saveMap(SELECTED_KEY, selectedByWs);
+    notify();
+    return clean;
+  }
+
+  function toggleBase(baseId) {
+    const cur = getSelectedIds();
+    const next = cur.includes(baseId) ? cur.filter((id) => id !== baseId) : [...cur, baseId];
+    return setSelectedIds(next);
+  }
+
+  function isDisclosed() {
+    return disclosed;
+  }
+
+  function markDisclosed() {
+    disclosed = true;
+    saveMap(DISCLOSED_KEY, { ok: true, at: Date.now() });
+  }
+
+  function getState() {
+    return {
+      bases: bases.slice(),
+      selectedIds: getSelectedIds(),
+      activeOps: new Map(activeOps),
+    };
+  }
+
+  async function ensureListening() {
+    if (unlistenProgress) return;
+    try {
+      unlistenProgress = await listen('knowledge-progress', (event) => {
+        const p = event.payload || {};
+        if (p.baseId && (p.type === 'done' || p.type === 'failed' || p.type === 'cancelled')) {
+          activeOps.delete(p.baseId);
+        }
+        for (const fn of progressListeners) {
+          try { fn(p); } catch (_) {}
+        }
+        notify();
+      });
+    } catch (_) {}
+  }
+
+  async function refresh() {
+    await ensureListening();
+    bases = await ipc.knowledgeList();
+    // 清理已被删除的选中 ID
+    const valid = new Set(bases.map((b) => b.id));
+    let changed = false;
+    for (const [k, list] of Object.entries(selectedByWs)) {
+      if (Array.isArray(list)) {
+        const next = list.filter((id) => valid.has(id));
+        if (next.length !== list.length) {
+          selectedByWs[k] = next;
+          changed = true;
+        }
+      }
+    }
+    if (changed) saveMap(SELECTED_KEY, selectedByWs);
+    notify();
+    return bases;
+  }
+
+  async function createBase(name, sources = []) {
+    const created = await ipc.knowledgeCreate(name, sources);
+    await refresh();
+    return created;
+  }
+
+  async function renameBase(baseId, name) {
+    const updated = await ipc.knowledgeUpdate(baseId, name);
+    await refresh();
+    return updated;
+  }
+
+  async function deleteBase(baseId) {
+    await ipc.knowledgeDelete(baseId);
+    await refresh();
+  }
+
+  async function addSources(baseId, sources) {
+    const updated = await ipc.knowledgeAddSources(baseId, sources);
+    await refresh();
+    return updated;
+  }
+
+  async function removeSource(baseId, scopeId) {
+    const updated = await ipc.knowledgeRemoveSource(baseId, scopeId);
+    await refresh();
+    return updated;
+  }
+
+  async function sync(baseId) {
+    await ensureListening();
+    const operationId = `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    activeOps.set(baseId, operationId);
+    notify();
+    try {
+      const report = await ipc.knowledgeSync(baseId, operationId);
+      await refresh();
+      return report;
+    } finally {
+      activeOps.delete(baseId);
+      notify();
+    }
+  }
+
+  async function syncBaseQuiet(baseId) {
+    if (activeOps.has(baseId)) return;
+    try {
+      await sync(baseId);
+    } catch (_) {
+      // 自动对账失败只提示状态，不打断用户当前的编辑或保存。
+    }
+  }
+
+  /** 保存、重命名、删除后按路径对账：只有范围命中的知识库才重新同步。 */
+  function syncAffectedPath(path, delay = 600) {
+    if (!path) return;
+    pendingPaths.add(path);
+    clearTimeout(pathTimer);
+    pathTimer = setTimeout(async () => {
+      const paths = Array.from(pendingPaths);
+      pendingPaths.clear();
+      await refresh();
+      for (const base of bases) {
+        const scopes = Array.isArray(base.scopes) ? base.scopes : [];
+        if (scopes.some((scope) => paths.some((p) => scopeMatchesPath(scope, p) || scopeRootWithin(scope, p)))) {
+          await syncBaseQuiet(base.id);
+        }
+      }
+    }, delay);
+  }
+
+  /** 工作区级变化提示：当前事件不带路径，因此只同步范围位于该工作区内的知识库。 */
+  function syncWorkspaceChanges(delay = 900) {
+    clearTimeout(workspaceTimer);
+    workspaceTimer = setTimeout(async () => {
+      const ws = getWorkspace();
+      if (!ws) return;
+      await refresh();
+      for (const base of bases) {
+        const scopes = Array.isArray(base.scopes) ? base.scopes : [];
+        if (scopes.some((scope) => scopeRootWithin(scope, ws))) {
+          await syncBaseQuiet(base.id);
+        }
+      }
+    }, delay);
+  }
+
+  async function cancel(operationId) {
+    if (!operationId) return;
+    await ipc.knowledgeCancel(operationId);
+  }
+
+  async function query({ query: q, baseIds = getSelectedIds(), maxHits = 6, tokenBudget = 2400, operationId = null }) {
+    if (!baseIds || !baseIds.length || !String(q || '').trim()) {
+      return { status: 'empty', hits: [], skippedSources: [], warnings: [], traceId: '' };
+    }
+    return ipc.knowledgeQuery({
+      query: String(q),
+      baseIds,
+      maxHits,
+      tokenBudget,
+      operationId,
+    });
+  }
+
+  async function resolve(sourceId, revision = '') {
+    return ipc.knowledgeResolve(sourceId, revision);
+  }
+
+  async function clearAll() {
+    await ipc.knowledgeClearAll();
+    bases = [];
+    selectedByWs = {};
+    saveMap(SELECTED_KEY, {});
+    activeOps.clear();
+    notify();
+  }
+
+  return {
+    refresh,
+    getState,
+    getSelectedIds,
+    setSelectedIds,
+    toggleBase,
+    isDisclosed,
+    markDisclosed,
+    createBase,
+    renameBase,
+    deleteBase,
+    addSources,
+    removeSource,
+    sync,
+    syncAffectedPath,
+    syncWorkspaceChanges,
+    cancel,
+    query,
+    resolve,
+    clearAll,
+    onWorkspaceChange: () => notify(),
+    subscribe(fn) {
+      stateListeners.add(fn);
+      return () => stateListeners.delete(fn);
+    },
+    subscribeProgress(fn) {
+      progressListeners.add(fn);
+      return () => progressListeners.delete(fn);
+    },
+  };
+}

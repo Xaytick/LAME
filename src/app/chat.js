@@ -14,8 +14,9 @@ import { createAgentEdit } from './agent-edit.js';
 import { buildDiffView } from './diff-view.js';
 import { getModels, onModelsChange } from './model-list.js';
 import { parseEdits, applyEdits, fencesBalanced, contentSignature } from './agent.js';
-import { extractCitations, linkCitationMarks } from './citations.js';
-import { estimateTokens, outputBudget, selectHistory } from './token-budget.js';
+import { extractCitations, linkCitationMarks, normalizeKnowledgeHits, annotateKnowledgeMarks } from './citations.js';
+import { estimateTokens, outputBudget, DEFAULT_KB_BUDGET } from './token-budget.js';
+import { buildContext } from './context-builder.js';
 import { t as tr } from './i18n.js';
 import { listSkills, getSkill, upsertSkill, deleteSkill, parseSkillMarkdown, toSkillMarkdown, skillVariables, fillSkillVariables, MAX_SKILLS } from './skills.js';
 
@@ -24,7 +25,6 @@ const MAX_TEXT_ATTACH = 4000;
 const MAX_SESSIONS = 30;          // 每个工作区的会话上限
 const MAX_SESSIONS_TOTAL = 120;   // 所有工作区合计的硬上限（防 localStorage 撑爆）
 const MAX_MESSAGES = 50;
-const MAX_CONTEXT = 6000;
 const TEXT_ATTACH_RE = /\.(md|markdown|txt|json|ya?ml|js|mjs|cjs|ts|tsx|jsx|css|html|htm|xml|csv|log|ini|conf|toml|sql|sh|py|rs|go|java|c|h|cpp|hpp|rb|php|swift|kt|scala|vue|svelte)$/i;
 
 // 聊天用问题模板。会修改文档的编辑能力统一放在 EDIT_TEMPLATES，避免重复入口。
@@ -91,7 +91,18 @@ const shortTime = (ts) => {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 };
 
-export function createChat({ editor, getContext, getWorkspace, openSettings, onLayoutChange, onVersionRecorded }) {
+export function createChat({
+  editor,
+  getContext,
+  getWorkspace,
+  openSettings,
+  onLayoutChange,
+  onVersionRecorded,
+  knowledgeService = null,
+  onOpenPath = null,
+  isPathDirty = null,
+  onManageKnowledge = null,
+}) {
   const $ = (id) => document.getElementById(id);
   const panel = $('chat-panel');
   const splitter = $('splitter-chat');
@@ -101,6 +112,7 @@ export function createChat({ editor, getContext, getWorkspace, openSettings, onL
   const inputEl = $('chat-input');
   const attachmentsEl = $('chat-attachments');
   const contextBtn = $('chat-context-btn');
+  const kbBtn = $('chat-kb-btn');
   const skillChip = $('chat-skill-chip');
   const webBtn = $('chat-web-btn');
   const sendBtn = $('chat-send');
@@ -115,7 +127,12 @@ export function createChat({ editor, getContext, getWorkspace, openSettings, onL
   const applyWarningEl = $('apply-warning');
 
   // Agent 编辑模板流程由 Agent 模块统一持有；状态栏、快捷键、菜单都通过本模块调用。
-  const agentEdit = createAgentEdit({ editor, onNeedConfig: openSettings, onVersionRecorded });
+  const agentEdit = createAgentEdit({
+    editor,
+    onNeedConfig: openSettings,
+    onVersionRecorded,
+    knowledgeService,
+  });
 
   let allSessions = load(SESSION_KEY, []);
   let activeId = null;
@@ -156,6 +173,9 @@ export function createChat({ editor, getContext, getWorkspace, openSettings, onL
   let applyMsg = null;
   let applyErrors = [];
   let streamRequestId = null;
+  let activeTurnId = null;
+  let activeKbOpId = null;
+  let turnCancelled = false;
   let lastLimitToast = 0;
   let activeModel = '';
 
@@ -361,6 +381,7 @@ function numberedLines(lines, startNo) {
     const status = document.createElement('span');
     status.className = 'status' + (msg.status === 'error' ? ' error' : '');
     if (msg.status === 'sending') status.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span>';
+    else if (msg.status === 'searching_kb') status.textContent = tr('chat.kbSearching');
     else if (msg.status === 'searching') status.textContent = tr('chat.searching');
     else if (msg.status === 'thinking') status.textContent = tr('chat.thinking');
     else if (msg.status === 'streaming') status.textContent = tr('chat.streaming');
@@ -380,10 +401,29 @@ function numberedLines(lines, startNo) {
       tag.textContent = tr('chat.searchedTag', { n: msg.citations.length });
       head.appendChild(tag);
     }
+    if (msg.role === 'assistant' && msg.kbState === 'failed') {
+      const tag = document.createElement('span');
+      tag.className = 'chat-search-tag failed';
+      tag.textContent = tr('chat.kbFailedTag');
+      tag.title = msg.kbError || '';
+      head.appendChild(tag);
+    } else if (msg.role === 'assistant' && msg.kbState === 'empty') {
+      const tag = document.createElement('span');
+      tag.className = 'chat-search-tag';
+      tag.textContent = tr('chat.kbEmptyTag');
+      head.appendChild(tag);
+    } else if (msg.role === 'assistant' && msg.kbCitations && msg.kbCitations.length) {
+      const tag = document.createElement('span');
+      tag.className = 'chat-search-tag';
+      tag.textContent = tr('chat.kbUsedTag', { n: msg.kbCitations.length });
+      head.appendChild(tag);
+    }
 
     const body = document.createElement('div');
     body.className = 'chat-msg-body';
-    if (msg.status === 'searching') {
+    if (msg.status === 'searching_kb') {
+      body.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span> ' + tr('chat.kbSearchingEllipsis');
+    } else if (msg.status === 'searching') {
       body.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span> ' + tr('chat.searchingEllipsis');
     } else if (msg.status === 'thinking') {
       body.textContent = tr('chat.thinkingEllipsis');
@@ -411,6 +451,9 @@ function numberedLines(lines, startNo) {
           body.innerHTML = window.UnifiedRenderer.renderMarkdown(msg.content, { softBreaks: false });
           if (msg.role === 'assistant' && editor && editor.postProcess) {
             try { editor.postProcess(body); } catch (_) {}
+          }
+          if (msg.role === 'assistant' && msg.kbCitations && msg.kbCitations.length) {
+            annotateKnowledgeMarks(body, msg.kbCitations, openKbCitation);
           }
         } catch (_) {
           body.textContent = msg.content;
@@ -475,6 +518,45 @@ function numberedLines(lines, startNo) {
         a.append(idx, ttl);
         list.appendChild(a);
       });
+      src.appendChild(list);
+      body.appendChild(src);
+    }
+
+    // 知识库来源：与联网来源分开渲染，点击经后端校验后打开源文件对应行
+    if (msg.role === 'assistant' && msg.status !== 'streaming' && msg.status !== 'searching' && msg.status !== 'searching_kb'
+        && msg.kbCitations && msg.kbCitations.length) {
+      const src = document.createElement('div');
+      src.className = 'chat-sources kb-sources';
+      const label = document.createElement('div');
+      label.className = 'chat-sources-label';
+      label.textContent = tr('chat.kbSources');
+      src.appendChild(label);
+      const list = document.createElement('div');
+      list.className = 'chat-sources-list';
+      for (const c of msg.kbCitations) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chat-kb-source';
+        btn.title = `${c.displayPath || c.title} (L${c.lineRange?.[0] || 1}–${c.lineRange?.[1] || 1})`;
+        const idx = document.createElement('span');
+        idx.className = 'cs-idx';
+        idx.textContent = `[${c.citationId}]`;
+        const ttl = document.createElement('span');
+        ttl.className = 'cs-title';
+        ttl.textContent = c.title || c.displayPath;
+        const line = document.createElement('span');
+        line.className = 'cs-line';
+        line.textContent = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
+        btn.append(idx, ttl, line);
+        if (c.freshness === 'stale') {
+          const st = document.createElement('span');
+          st.className = 'cs-stale';
+          st.textContent = tr('chat.kbStaleShort');
+          btn.appendChild(st);
+        }
+        btn.addEventListener('click', () => openKbCitation(c));
+        list.appendChild(btn);
+      }
       src.appendChild(list);
       body.appendChild(src);
     }
@@ -854,57 +936,58 @@ function numberedLines(lines, startNo) {
     if (paths.length) await addPaths(paths);
   }
 
-  function buildContextMessage(attList = attachments) {
+  async function openKbCitation(cite) {
+    if (!knowledgeService || !cite || !cite.sourceId) return;
+    try {
+      const res = await knowledgeService.resolve(cite.sourceId, cite.revision || '');
+      if (res.status === 'unavailable' || !res.path) {
+        toast(res.message || tr('chat.kbFailedTag'), { error: true });
+        return;
+      }
+      const startLine = Array.isArray(cite.lineRange) ? Number(cite.lineRange[0] || 0) : 0;
+      if (res.status === 'stale') {
+        toast(tr('chat.kbStaleWarn'), { duration: 4000 });
+        if (onOpenPath) await onOpenPath(res.path, { line: 0 });
+        return;
+      }
+      if (isPathDirty && isPathDirty(res.path)) {
+        toast(tr('chat.kbDirtyWarn'), { duration: 4000 });
+      }
+      if (onOpenPath) await onOpenPath(res.path, { line: startLine });
+    } catch (e) {
+      toast(ipc.describeError(e), { error: true });
+    }
+  }
+
+  function buildContextMessage(attList = attachments, knowledgeHits = [], rawHistory = []) {
     const ctx = contextMode === 'off' ? null : getContext();
-    const parts = [];
+    let currentDoc = null;
+    let selection = null;
     if (ctx) {
       const cm = editor.cm;
-      const docLines = String(ctx.doc || cm.getValue()).split('\n');
+      const docStr = String(ctx.doc || cm.getValue());
       const hasSel = cm.somethingSelected();
       const onlySel = contextMode === 'selection' && hasSel;
       const a = cm.getCursor('from');
       const b = cm.getCursor('to');
-      const fromLine = onlySel ? Math.min(a.line, b.line) + 1 : 1;
-      const toLine = onlySel ? Math.max(a.line, b.line) + 1 : docLines.length;
-      const rangeLines = docLines.slice(fromLine - 1, toLine);
-      // 按「整行」累积到预算，避免把某一行从中间切断；记录实际可见的最后一行行号
-      const kept = [];
-      let used = 0;
-      for (let i = 0; i < rangeLines.length; i++) {
-        const lineWithNo = `${fromLine + i}|${rangeLines[i]}\n`;
-        if (used + lineWithNo.length > MAX_CONTEXT && kept.length) break;
-        kept.push(lineWithNo);
-        used += lineWithNo.length;
+      currentDoc = { path: ctx.path, name: ctx.name, doc: docStr };
+      if (onlySel) {
+        selection = {
+          onlySelection: true,
+          fromLine: Math.min(a.line, b.line) + 1,
+          toLine: Math.max(a.line, b.line) + 1,
+        };
       }
-      const clipped = kept.length < rangeLines.length;
-      const visibleTo = fromLine + kept.length - 1;
-      const numbered = kept.join('').replace(/\n$/, '');
-      const saved = !!ctx.path;
-      const scopeName = onlySel ? '仅选区' : '当前文档';
-      parts.push(`${scopeName}：${ctx.path || ctx.name || '未命名'}，共 ${docLines.length} 行${saved ? '' : '（尚未保存到磁盘：无法插入本地图片，需先保存）'}。`);
-      parts.push(onlySel ? `可修改范围：第 ${fromLine}–${toLine} 行（其余只读）。` : '可修改范围：全文。');
-      if (clipped) {
-        parts.push(`注意：原文过长，下面只发送了第 ${fromLine}–${visibleTo} 行；第 ${visibleTo + 1} 行之后的内容你看不到，不要对它们编造行号或内容。`);
-      }
-      const viewName = { editor: '源码', split: '分屏', preview: '预览（所见即所得）' }[prefs.viewMode] || '分屏';
-      parts.push(`用户当前视图：${viewName}。`);
-      parts.push(`带行号的原文${clipped ? `（仅第 ${fromLine}–${visibleTo} 行）` : ''}：\n${numbered}`);
     }
-    // 附件与文档上下文是两件事：关掉文档上下文时仍然要发送附件
-    if (attList.length) {
-      const att = attList
-        .map((a) => {
-          if (a.isImage) {
-            return a.mode === 'dataurl'
-              ? `- 图片附件：${a.name}（图片内容已作为多模态输入一同发送，请直接观察图片）`
-              : `- 图片附件：${a.name}（仅提供路径 ${a.path}，无法看到图片内容）`;
-          }
-          return `- 文件附件：${a.name}${a.truncated ? `（仅发送前 ${MAX_TEXT_ATTACH} 字，其余不可见）` : ''}\n${a.text || '（无可用文本）'}`;
-        })
-        .join('\n');
-      parts.push(`用户附加的资料：\n${att}`);
-    }
-    return parts.join('\n\n');
+    const viewModeName = { editor: '源码', split: '分屏', preview: '预览（所见即所得）' }[prefs.viewMode] || '分屏';
+    return buildContext({
+      currentDoc,
+      selection,
+      attachments: attList,
+      history: rawHistory,
+      knowledgeHits,
+      viewModeName,
+    });
   }
 
   async function applyModel(name) {
@@ -923,7 +1006,11 @@ function numberedLines(lines, startNo) {
         skipTemperature: !!cfg.skip_temperature,
       });
       activeModel = clean;
-      toast(tr('chat.modelSwitched', { m: clean }));
+      if (knowledgeService && knowledgeService.getSelectedIds().length) {
+        toast(tr('chat.kbModelChanged', { m: clean }), { duration: 4000 });
+      } else {
+        toast(tr('chat.modelSwitched', { m: clean }));
+      }
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
     }
@@ -955,6 +1042,10 @@ function numberedLines(lines, startNo) {
   }
 
   async function cancelStream() {
+    turnCancelled = true;
+    if (activeKbOpId && knowledgeService) {
+      try { await knowledgeService.cancel(activeKbOpId); } catch (_) {}
+    }
     if (!streamRequestId) return;
     try {
       await ipc.aiChatStreamCancel(streamRequestId);
@@ -991,11 +1082,70 @@ function numberedLines(lines, startNo) {
     persist();
     updateSendState();
 
+    const turnId = uid();
+    activeTurnId = turnId;
+    turnCancelled = false;
+
     try {
+      const selectedKbIds = knowledgeService ? knowledgeService.getSelectedIds() : [];
+      let kbHits = [];
+      let kbState = 'off';
+      let kbError = '';
+      let kbTrace = null;
+
+      if (selectedKbIds.length > 0 && knowledgeService) {
+        const kbOpId = `kbq-${turnId}`;
+        activeKbOpId = kbOpId;
+        assistantMsg.status = 'searching_kb';
+        renderMessages();
+        updateSendState();
+        try {
+          const kbRes = await knowledgeService.query({
+            query: content,
+            baseIds: selectedKbIds,
+            maxHits: 6,
+            tokenBudget: DEFAULT_KB_BUDGET,
+            operationId: kbOpId,
+          });
+          if (activeTurnId !== turnId || activeId !== s.id || turnCancelled || kbRes.status === 'cancelled') {
+            assistantMsg.status = 'stopped';
+            userMsg.status = 'stopped';
+            userMsg.attachments.forEach((a) => (a.status = 'ready'));
+            return;
+          }
+          kbHits = Array.isArray(kbRes.hits) ? kbRes.hits : [];
+          kbState = kbRes.status || (kbHits.length ? 'ok' : 'empty');
+          kbTrace = {
+            traceId: kbRes.traceId || `tr-${turnId}`,
+            baseIds: selectedKbIds.slice(),
+            query: content,
+            createdAt: Date.now(),
+          };
+        } catch (err) {
+          if (activeTurnId !== turnId || activeId !== s.id || turnCancelled) {
+            assistantMsg.status = 'stopped';
+            userMsg.status = 'stopped';
+            userMsg.attachments.forEach((a) => (a.status = 'ready'));
+            return;
+          }
+          kbState = 'failed';
+          kbError = ipc.describeError(err);
+          toast(tr('chat.kbFail') + ' ' + kbError, { error: true, duration: 5000 });
+        } finally {
+          if (activeKbOpId === kbOpId) activeKbOpId = null;
+        }
+      }
+
+      if (turnCancelled || activeTurnId !== turnId || activeId !== s.id) {
+        assistantMsg.status = 'stopped';
+        userMsg.status = 'stopped';
+        userMsg.attachments.forEach((a) => (a.status = 'ready'));
+        return;
+      }
+
       const rawHistory = s.messages
         .filter((m) => m.status !== 'error' && m !== assistantMsg)
         .map((m) => ({ role: m.role, content: m.content }));
-      const history = selectHistory(rawHistory, 6000);
       // 多技能叠加：所有固定技能 + 本次斜杠技能，限制总长度防止 prompt 膨胀
       const activeSkills = [...pinnedSkillIds.map((id) => getSkill(id)), onceSkillId ? getSkill(onceSkillId) : null]
         .filter(Boolean);
@@ -1021,7 +1171,9 @@ function numberedLines(lines, startNo) {
       ]
         .filter(Boolean)
         .join('\n');
-      const ctx = buildContextMessage(usedAttachments);
+      const ctxBuilt = buildContextMessage(usedAttachments, kbHits, rawHistory);
+      const ctx = ctxBuilt.ctxText;
+      const history = ctxBuilt.history;
       const messages = [{ role: 'system', content: system }];
       if (ctx) messages.push({ role: 'user', content: ctx });
       // 多模态图片：把以 data URL 发送的图片作为独立 content part 附在同一条 user 消息上。
@@ -1042,14 +1194,8 @@ function numberedLines(lines, startNo) {
       }
       messages.push(...history);
 
-      if (contextMode !== 'off') {
-        const c = getContext();
-        const raw = contextMode === 'selection'
-          ? (c && c.selection ? c.selection : '')
-          : (c ? c.doc || '' : '');
-        if (raw.length > MAX_CONTEXT) {
-          toast(tr('chat.ctxTruncated', { n: MAX_CONTEXT }), { duration: 3200 });
-        }
+      if (ctxBuilt.warnings.includes('doc_clipped')) {
+        toast(tr('chat.ctxTruncated'), { duration: 3200 });
       }
 
       const requestId = uid();
@@ -1118,6 +1264,19 @@ function numberedLines(lines, startNo) {
         assistantMsg.searchState = searchState;
         if (searchState === 'failed') assistantMsg.searchError = searchError;
       }
+      // 固化知识库审计与实际注入的来源（被预算裁掉的命中不写入 kbCitations）
+      if (kbState !== 'off') {
+        assistantMsg.kbState = kbState;
+        if (kbError) assistantMsg.kbError = kbError;
+        if (kbTrace) {
+          assistantMsg.knowledgeTrace = {
+            ...kbTrace,
+            usedHitIds: (ctxBuilt.usedSources || []).map((h) => h.citationId),
+          };
+        }
+        const normKb = normalizeKnowledgeHits(ctxBuilt.usedSources);
+        if (normKb.length) assistantMsg.kbCitations = normKb;
+      }
       userMsg.status = res.cancelled ? 'stopped' : 'sent';
       userMsg.attachments.forEach((a) => (a.status = res.cancelled ? 'ready' : 'sent'));
       s.updatedAt = Date.now();
@@ -1131,6 +1290,9 @@ function numberedLines(lines, startNo) {
         assistantMsg.content = `${msg}\n\n` + tr('chat.configureAI');
       }
     } finally {
+      if (activeTurnId === turnId) activeTurnId = null;
+      activeKbOpId = null;
+      turnCancelled = false;
       busy = false;
       onceSkillId = null; // 斜杠命令只作用于本次请求
       updateSkillChip();
@@ -1156,8 +1318,8 @@ function numberedLines(lines, startNo) {
     }
     sendBtn.disabled = !hasText;
     sendBtn.innerHTML = `${sendIcon('i-send')} ` + tr('send');
-    const ctx = buildContextMessage(attachments);
-    const est = estimateTokens(`${inputEl.value || ''}\n${ctx || ''}`);
+    const built = buildContextMessage(attachments);
+    const est = estimateTokens(`${inputEl.value || ''}\n${built.ctxText || ''}`);
     hintEl.textContent = tr('chat.sendHint', { est: est });
   }
 
@@ -1454,6 +1616,49 @@ function numberedLines(lines, startNo) {
     toast(tr(webSearch ? 'chat.webOn' : 'chat.webOff'));
   }
 
+  function updateKbChip() {
+    if (!kbBtn) return;
+    if (!knowledgeService) {
+      kbBtn.classList.add('hidden');
+      return;
+    }
+    const ids = knowledgeService.getSelectedIds();
+    kbBtn.classList.toggle('on', ids.length > 0);
+    kbBtn.textContent = ids.length ? tr('chat.kbSelected', { n: ids.length }) : tr('chat.kbOff');
+    kbBtn.title = tr('chat.kbHint');
+  }
+
+  async function toggleKbFromMenu(baseId) {
+    if (!knowledgeService) return;
+    const selected = knowledgeService.getSelectedIds();
+    if (!selected.includes(baseId) && !knowledgeService.isDisclosed()) {
+      const ok = await ipc.confirmDialog(tr('kb.disclosureMsg'), {
+        title: tr('kb.disclosureTitle'),
+        kind: 'info',
+      });
+      if (!ok) return;
+      knowledgeService.markDisclosed();
+    }
+    knowledgeService.toggleBase(baseId);
+    updateKbChip();
+  }
+
+  function showKbMenu(anchor) {
+    if (!knowledgeService) return;
+    const { bases, selectedIds } = knowledgeService.getState();
+    const items = bases.map((b) => ({
+      label: `${selectedIds.includes(b.id) ? '✓ ' : ''}${b.name}`,
+      hint: tr('chat.kbFileCount', { n: b.sourceCount || 0 }),
+      onClick: () => toggleKbFromMenu(b.id),
+    }));
+    if (items.length) items.push({ sep: true });
+    items.push({
+      label: tr('chat.kbManage'),
+      onClick: () => { if (onManageKnowledge) onManageKnowledge(); },
+    });
+    showMenu(anchor, items);
+  }
+
   function isOpen() {
     return !panel.classList.contains('hidden');
   }
@@ -1548,6 +1753,8 @@ function numberedLines(lines, startNo) {
     e.currentTarget.classList.toggle('collapsed');
   });
   $('chat-skill-chip').addEventListener('click', (e) => showSkills(e.currentTarget));
+  if (kbBtn) kbBtn.addEventListener('click', (e) => showKbMenu(e.currentTarget));
+  if (knowledgeService) knowledgeService.subscribe(() => updateKbChip());
   webBtn.addEventListener('click', toggleWebSearch);
   contextBtn.addEventListener('click', (e) => {
     showMenu(e.currentTarget, [
@@ -1713,6 +1920,7 @@ function numberedLines(lines, startNo) {
     renderMessages();
     renderAttachments();
     updateContextChip();
+    updateKbChip();
     updateSkillChip();
     updateWebChip();
     updateSendState();
@@ -1723,6 +1931,7 @@ function numberedLines(lines, startNo) {
       renderMessages();
       renderAttachments();
       updateContextChip();
+      updateKbChip();
       updateSkillChip();
       updateWebChip();
       updateSendState();

@@ -71,6 +71,7 @@
           <button class="side-tab active" data-pane="files" title="文件" data-i18n="side.files" data-i18n-attr="title">文件</button>
           <button class="side-tab" data-pane="outline" title="大纲" data-i18n="side.outline" data-i18n-attr="title">大纲</button>
           <button class="side-tab" data-pane="search" title="搜索" data-i18n="side.search" data-i18n-attr="title">搜索</button>
+          <button class="side-tab" data-pane="knowledge" title="知识库" data-i18n="side.knowledge" data-i18n-attr="title">知识库</button>
         </div>
         <div class="side-body">
           <div class="pane active" data-pane="files">
@@ -91,6 +92,13 @@
               <label class="chk" title="区分大小写" data-i18n="side.caseSensitive" data-i18n-attr="title"><input type="checkbox" id="search-case" />Aa</label>
             </div>
             <div id="search-results" class="search-results"></div>
+          </div>
+          <div class="pane" data-pane="knowledge">
+            <div class="pane-head">
+              <span class="pane-title" data-i18n="kb.title">知识库</span>
+              <button class="mini-btn" id="kb-new" title="新建知识库" data-i18n="kb.new" data-i18n-attr="title">+</button>
+            </div>
+            <div id="kb-panel" class="kb-panel"></div>
           </div>
         </div>
       </aside>
@@ -170,6 +178,7 @@
         <div class="chat-compose">
           <div class="chat-context-row">
             <button class="chat-chip" id="chat-context-btn" title="切换是否携带当前文档上下文">上下文：当前文档</button>
+            <button class="chat-chip" id="chat-kb-btn" title="选择只读本地知识库">知识库：关闭</button>
             <button class="chat-chip" id="chat-skill-chip" title="当前使用的 skill">无技能</button>
             <button class="chat-chip" id="chat-web-btn" title="联网搜索：写作或查证事实时自动联网检索并标注来源">🌐 联网搜索</button>
           </div>

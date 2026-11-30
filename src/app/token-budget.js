@@ -27,6 +27,52 @@ export function outputBudget(kind, contextText = '') {
   return caps[kind] || caps.chat;
 }
 
+export const DEFAULT_INPUT_BUDGET = 12000;
+export const DEFAULT_KB_BUDGET = 2400;
+export const DEFAULT_DOC_BUDGET = 4500;
+export const DEFAULT_ATTACH_BUDGET = 2000;
+export const DEFAULT_HISTORY_BUDGET = 4500;
+
+/** 按估算 token 上限按行或字符截断文本。 */
+export function trimTextToTokens(text, maxTokens) {
+  const s = String(text || '');
+  if (!s || maxTokens <= 0) return { text: '', truncated: !!s };
+  if (estimateTokens(s) <= maxTokens) return { text: s, truncated: false };
+  const ratio = maxTokens / Math.max(1, estimateTokens(s));
+  let cut = Math.max(1, Math.floor(s.length * ratio));
+  while (cut > 1 && estimateTokens(s.slice(0, cut)) > maxTokens) {
+    cut = Math.max(1, Math.floor(cut * 0.85));
+  }
+  return { text: s.slice(0, cut), truncated: true };
+}
+
+/**
+ * 统一上下文配额分配：保证系统前缀/输出预算外，文档、知识命中、附件、历史各得确定配额。
+ */
+export function allocateContextBudgets({
+  totalBudget = DEFAULT_INPUT_BUDGET,
+  kbBudget = DEFAULT_KB_BUDGET,
+  docBudget = DEFAULT_DOC_BUDGET,
+  attachBudget = DEFAULT_ATTACH_BUDGET,
+  skillTokens = 0,
+  hasKnowledge = false,
+} = {}) {
+  const safeTotal = Math.max(2000, totalBudget);
+  const reserveSkill = Math.min(Math.max(0, skillTokens), Math.round(safeTotal * 0.3));
+  let remaining = Math.max(1200, safeTotal - reserveSkill);
+
+  const doc = Math.min(docBudget, Math.round(remaining * 0.5));
+  remaining -= doc;
+
+  const knowledge = hasKnowledge ? Math.min(kbBudget, Math.round(remaining * 0.45)) : 0;
+  remaining -= knowledge;
+
+  const attachments = Math.min(attachBudget, Math.round(remaining * 0.4));
+  const history = Math.max(800, remaining - attachments);
+
+  return { totalBudget: safeTotal, doc, knowledge, attachments, history, skill: reserveSkill };
+}
+
 /**
  * 按 token 预算挑选最近的历史消息。
  * @param {Array<{role,content}>} history 从旧到新

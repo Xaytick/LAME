@@ -8,8 +8,10 @@ import { toast } from './ui.js';
 import { runAgent } from './agent.js';
 import { EDIT_TEMPLATES, templateById, defaultParams, buildEditTask } from './edit-templates.js';
 import { buildDiffView } from './diff-view.js';
+import { buildKnowledgeReference } from './context-builder.js';
+import { DEFAULT_KB_BUDGET } from './token-budget.js';
 
-export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
+export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowledgeService = null }) {
   const $ = (id) => document.getElementById(id);
   const dialog = $('ai-dialog');
   const chipsEl = $('ai-chips');
@@ -31,6 +33,8 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
   let result = null;
   let view = null;
   let busy = false;
+  let activeKbOpId = null;
+  let generationSeq = 0;
 
   function renderChips() {
     chipsEl.innerHTML = '';
@@ -214,6 +218,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
     }
     if (!validateParams()) return;
 
+    const genSeq = ++generationSeq;
     setBusy(true);
     btnApply.classList.add('hidden');
     btnApplyAll.classList.add('hidden');
@@ -225,17 +230,48 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
     metaEl.textContent = '';
 
     try {
+      const task = buildEditTask(template, params);
+      const kbIds = knowledgeService ? knowledgeService.getSelectedIds() : [];
+      let knowledgeContext = '';
+      let usedKnowledgeCount = 0;
+      const warnings = [];
+      if (kbIds.length) {
+        activeKbOpId = `kb-edit-${Date.now()}`;
+        if (diffEl.className.includes('loading')) diffEl.textContent = '正在检索本地知识库…';
+        try {
+          const kbRes = await knowledgeService.query({
+            query: task,
+            baseIds: kbIds,
+            maxHits: 4,
+            tokenBudget: DEFAULT_KB_BUDGET,
+            operationId: activeKbOpId,
+          });
+          const built = buildKnowledgeReference(kbRes.hits || [], DEFAULT_KB_BUDGET);
+          knowledgeContext = built.text;
+          usedKnowledgeCount = (built.usedSources || []).length;
+          if (kbRes.status === 'failed') warnings.push('知识库检索失败，本次未使用知识资料');
+          else if (kbRes.status === 'empty') warnings.push('知识库未命中，本次按文档上下文生成');
+        } catch (e) {
+          warnings.push('知识库检索失败，本次未使用知识资料：' + ipc.describeError(e));
+        } finally {
+          activeKbOpId = null;
+        }
+        if (genSeq !== generationSeq) return;
+      }
+
       const res = await runAgent({
-        task: buildEditTask(template, params),
+        task,
         actionId: template.id,
         docLines: scope.docLines,
         fromLine: scope.fromLine,
         toLine: scope.toLine,
         isSelection: scope.isSelection,
+        knowledgeContext,
         onStage: (msg) => {
           if (diffEl.className.includes('loading')) diffEl.textContent = msg;
         },
       });
+      if (usedKnowledgeCount) warnings.push(`本次参考了 ${usedKnowledgeCount} 条知识资料`);
 
       result = {
         text: res.text,
@@ -246,7 +282,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
         mode: res.mode,
         rounds: res.rounds,
         edits: res.edits,
-        warnings: res.warnings || [],
+        warnings: [...warnings, ...(res.warnings || [])],
       };
       view = buildDiffView(scope.text, res.text);
       view.onSelectionChange(refreshApplyState);
@@ -349,6 +385,11 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded }) {
   }
 
   function close() {
+    generationSeq++;
+    if (activeKbOpId && knowledgeService) {
+      knowledgeService.cancel(activeKbOpId).catch(() => {});
+      activeKbOpId = null;
+    }
     dialog.classList.add('hidden');
     result = null;
     view = null;

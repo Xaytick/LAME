@@ -49,6 +49,19 @@ export const historyClear = (docKey) => call('history_clear', { docKey });
 export const historyClearAll = () => call('history_clear_all');
 export const historyStoragePath = () => call('history_storage_path');
 
+/* ------------------------------------------------------------------ 知识库 */
+export const knowledgeList = () => call('knowledge_list');
+export const knowledgeCreate = (name, sources = []) => call('knowledge_create', { name, sources });
+export const knowledgeUpdate = (baseId, name) => call('knowledge_update', { baseId, name });
+export const knowledgeDelete = (baseId) => call('knowledge_delete', { baseId });
+export const knowledgeClearAll = () => call('knowledge_clear_all');
+export const knowledgeAddSources = (baseId, sources) => call('knowledge_add_sources', { baseId, sources });
+export const knowledgeRemoveSource = (baseId, scopeId) => call('knowledge_remove_source', { baseId, scopeId });
+export const knowledgeSync = (baseId, operationId = null) => call('knowledge_sync', { baseId, operationId });
+export const knowledgeQuery = (input) => call('knowledge_query', { input });
+export const knowledgeResolve = (sourceId, revision = '') => call('knowledge_resolve', { sourceId, revision });
+export const knowledgeCancel = (operationId) => call('knowledge_cancel', { operationId });
+
 /* ------------------------------------------------------------------ 其他 */
 export const appDataDir = () => call('app_data_dir');
 export const listSystemFonts = () => call('list_system_fonts');
@@ -143,6 +156,9 @@ export function describeError(err) {
   const raw = typeof err === 'string' ? err : err && err.message ? err.message : String(err);
   try {
     const parsed = JSON.parse(raw);
+    if (parsed && parsed.domain === 'knowledge') {
+      return parsed.message || raw;
+    }
     const code = {
       NotFound: 'E_NOT_FOUND',
       PermissionDenied: 'E_PERMISSION',

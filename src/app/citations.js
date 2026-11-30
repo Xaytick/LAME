@@ -66,3 +66,97 @@ export function linkCitationMarks(content, citations) {
     return `${pre}[${num}](${cite.url})`;
   });
 }
+
+const KB_MARK_RE = /\[(K\d{1,2}(?:\s*[,，]\s*K\d{1,2})*)\]/g;
+
+/** 规范化知识来源列表，只保留具备 citationId 与 sourceId 的条目。 */
+export function normalizeKnowledgeHits(hits) {
+  const out = [];
+  const seen = new Set();
+  for (const h of Array.isArray(hits) ? hits : []) {
+    if (!h || typeof h !== 'object') continue;
+    const cid = String(h.citationId || '').trim().toUpperCase();
+    const sid = String(h.sourceId || '').trim();
+    if (!/^K\d{1,2}$/.test(cid) || !sid || seen.has(cid)) continue;
+    seen.add(cid);
+    out.push({
+      citationId: cid,
+      baseId: String(h.baseId || ''),
+      sourceId: sid,
+      revision: String(h.revision || ''),
+      title: cleanTitle(h.title) || cleanTitle(h.displayPath) || cid,
+      displayPath: String(h.displayPath || ''),
+      lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
+      freshness: h.freshness === 'stale' ? 'stale' : 'fresh',
+    });
+  }
+  return out;
+}
+
+/**
+ * 纯函数切分文本中的 [K1]、[K1, K2] 标记，仅识别 validIds 中存在的编号，不信任模型自造编号。
+ */
+export function splitKnowledgeMarks(text, validIds) {
+  const s = String(text || '');
+  const allowed = validIds instanceof Set ? validIds : new Set(Array.isArray(validIds) ? validIds : []);
+  if (!s || allowed.size === 0) return [{ type: 'text', value: s }];
+  const tokens = [];
+  let last = 0;
+  KB_MARK_RE.lastIndex = 0;
+  let m;
+  while ((m = KB_MARK_RE.exec(s)) !== null) {
+    const ids = m[1].split(/[,，]/).map((x) => x.trim().toUpperCase()).filter(Boolean);
+    const valid = ids.filter((id) => allowed.has(id));
+    if (!valid.length) continue;
+    if (m.index > last) tokens.push({ type: 'text', value: s.slice(last, m.index) });
+    for (const id of valid) {
+      tokens.push({ type: 'kb', id });
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) tokens.push({ type: 'text', value: s.slice(last) });
+  return tokens.length ? tokens : [{ type: 'text', value: s }];
+}
+
+/**
+ * DOM 后处理：把已渲染回答中的有效 [K1] 转为安全本地交互按钮（不写自定义 URL 链接）。
+ */
+export function annotateKnowledgeMarks(container, kbCitations, onSelect) {
+  if (!container || !Array.isArray(kbCitations) || !kbCitations.length) return;
+  const byId = new Map(kbCitations.map((c) => [String(c.citationId || '').toUpperCase(), c]));
+  const allowed = new Set(byId.keys());
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const targets = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    if (!node.nodeValue || !node.nodeValue.includes('[K')) continue;
+    const parent = node.parentElement;
+    if (!parent || parent.closest('pre, code, a, button, .kb-cite-mark')) continue;
+    targets.push(node);
+  }
+  for (const textNode of targets) {
+    const parts = splitKnowledgeMarks(textNode.nodeValue, allowed);
+    if (!parts.some((p) => p.type === 'kb')) continue;
+    const frag = document.createDocumentFragment();
+    for (const part of parts) {
+      if (part.type === 'text') {
+        frag.appendChild(document.createTextNode(part.value));
+      } else {
+        const cite = byId.get(part.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'kb-cite-mark';
+        btn.textContent = `[${part.id}]`;
+        btn.title = cite ? `${cite.title} (L${cite.lineRange?.[0] || 1})` : part.id;
+        if (cite && typeof onSelect === 'function') {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            onSelect(cite);
+          });
+        }
+        frag.appendChild(btn);
+      }
+    }
+    textNode.parentNode.replaceChild(frag, textNode);
+  }
+}

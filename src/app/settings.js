@@ -7,7 +7,7 @@ import { PRESETS, CANVASES, getPreset, tokensFromColors, resolveParams, defaultP
 import { loadAndCompressImage } from './image-tools.js';
 import { locale, setLocale, t as tr } from './i18n.js';
 
-export function createSettings({ body, onApply }) {
+export function createSettings({ body, onApply, onClearKnowledge = null }) {
   let fonts = null; // 系统字体列表，首次打开时才枚举（要解析上百个字体文件头）
   let aiCfg = null;
 
@@ -1048,6 +1048,26 @@ export function createSettings({ body, onApply }) {
     /* ---------------------------------------------------------- AI */
     const gAi = group(tr('set.aiGroup'), 'ai');
     gAi.appendChild(buildAiSection());
+    if (onClearKnowledge) {
+      const clearKbBtn = document.createElement('button');
+      clearKbBtn.className = 'btn ghost';
+      clearKbBtn.textContent = tr('set.kbClearBtn');
+      clearKbBtn.addEventListener('click', async () => {
+        const ok = await ipc.confirmDialog(tr('set.kbClearConfirm'), {
+          title: tr('set.kbClearTitle'),
+          kind: 'warning',
+        });
+        if (!ok) return;
+        try {
+          await onClearKnowledge();
+          clearKbBtn.textContent = tr('set.kbCleared');
+          setTimeout(() => { clearKbBtn.textContent = tr('set.kbClearBtn'); }, 2200);
+        } catch (e) {
+          clearKbBtn.textContent = ipc.describeError(e);
+        }
+      });
+      gAi.appendChild(row(tr('set.kbClearTitle'), tr('set.kbClearDesc'), clearKbBtn));
+    }
     body.appendChild(gAi);
 
     /* ---------------------------------------------------------- 关于 */

@@ -15,6 +15,7 @@ use std::ops::Deref;
 use std::sync::Mutex;
 mod ai;
 mod history;
+mod knowledge;
 mod menu;
 
 use tauri::{Emitter, Manager};
@@ -846,6 +847,7 @@ pub fn run() {
         }))
         .manage(WatcherState(Mutex::new(None)))
         .manage(ai::StreamCancels::default())
+        .manage(knowledge::KnowledgeState::default())
         // 原生菜单栏（中英双语，语言持久化）。菜单项点击统一转成 menu-action 事件交给前端。
         .menu(|app| menu::build_menu(app, menu::load_locale(app)))
         .on_menu_event(|app, event| {
@@ -897,6 +899,17 @@ pub fn run() {
             history::history_clear,
             history::history_clear_all,
             history::history_storage_path,
+            knowledge::knowledge_list,
+            knowledge::knowledge_create,
+            knowledge::knowledge_update,
+            knowledge::knowledge_delete,
+            knowledge::knowledge_clear_all,
+            knowledge::knowledge_add_sources,
+            knowledge::knowledge_remove_source,
+            knowledge::knowledge_sync,
+            knowledge::knowledge_query,
+            knowledge::knowledge_resolve,
+            knowledge::knowledge_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("启动 FeatherMark 失败");

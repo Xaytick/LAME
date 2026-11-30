@@ -16,6 +16,8 @@ import { createQuickOpen } from './quickopen.js';
 import { createSettings } from './settings.js';
 import { createChat } from './chat.js';
 import { createHistoryPanel } from './history-panel.js';
+import { createKnowledgeService } from './knowledge-service.js';
+import { createKnowledgePanel } from './knowledge-panel.js';
 import * as exporters from './exporters.js';
 import * as ui from './ui.js';
 import { t as tr, locale as uiLocale, setLocale, applyStatic } from './i18n.js';
@@ -42,6 +44,8 @@ let quickopen = null;
 let settings = null;
 let chat = null;
 let historyPanel = null;
+let knowledgeService = null;
+let knowledgePanel = null;
 
 const activeTab = () => state.tabs.find((t) => t.id === state.activeId) || null;
 const uid = () => 't' + Math.random().toString(36).slice(2, 9);
@@ -306,6 +310,7 @@ async function saveTab(tab = activeTab(), { as = false } = {}) {
     tab.dirty = false;
     const meta = await ipc.fileMeta(path);
     tab.mtime = meta ? meta.mtime : 0;
+    if (knowledgeService) knowledgeService.syncAffectedPath(path);
     pushRecent(path);
     renderTabs();
     updateStatusbar();
@@ -345,6 +350,7 @@ async function autoSaveTab(tab, expectedDoc) {
     tab.dirty = false;
     const m = await ipc.fileMeta(tab.path).catch(() => null);
     tab.mtime = m ? m.mtime : 0;
+    if (knowledgeService) knowledgeService.syncAffectedPath(tab.path);
     renderTabs();
     updateStatusbar();
     if (tab.id === state.activeId) showSavedHint();
@@ -578,6 +584,7 @@ async function setWorkspace(dir) {
     console.warn('监听目录失败', e);
   }
   saveSessionNow();
+  if (knowledgeService) knowledgeService.onWorkspaceChange();
 }
 
 /* ================================================================= 会话 */
@@ -1137,6 +1144,7 @@ async function boot() {
       if (removed) {
         const tab = state.tabs.find((t) => t.path === removed);
         if (tab) closeTab(tab.id);
+        if (knowledgeService) knowledgeService.syncAffectedPath(removed);
       }
       if (renamed) {
         const [from, to] = renamed;
@@ -1144,6 +1152,10 @@ async function boot() {
           if (tab.path && tab.path.startsWith(from)) tab.path = to + tab.path.slice(from.length);
         }
         renderTabs();
+        if (knowledgeService) {
+          knowledgeService.syncAffectedPath(from);
+          knowledgeService.syncAffectedPath(to);
+        }
       }
     },
   });
@@ -1166,8 +1178,22 @@ async function boot() {
     onOpen: (path) => openPath(path),
   });
 
+  knowledgeService = createKnowledgeService({ getWorkspace: () => state.workspace });
+  knowledgePanel = createKnowledgePanel({
+    container: $('kb-panel'),
+    newBtn: $('kb-new'),
+    knowledgeService,
+    getWorkspace: () => state.workspace,
+  });
+
   // 设置
-  settings = createSettings({ body: $('settings-body'), onApply: onPrefChange });
+  settings = createSettings({
+    body: $('settings-body'),
+    onApply: onPrefChange,
+    onClearKnowledge: async () => {
+      await knowledgeService.clearAll();
+    },
+  });
 
   chat = createChat({
     editor,
@@ -1184,9 +1210,21 @@ async function boot() {
     getWorkspace: () => state.workspace,
     openSettings: (o) => openSettings(o),
     onVersionRecorded: recordVersion,
+    knowledgeService,
+    onOpenPath: (path, opts) => openPath(path, opts || {}),
+    isPathDirty: (path) => state.tabs.some((t) => t.path === path && t.dirty),
+    onManageKnowledge: () => {
+      if (!prefs.sidebarVisible) {
+        prefs.sidebarVisible = true;
+        savePrefs();
+        applyLayout();
+      }
+      selectPane('knowledge');
+    },
   });
   chat.setRefresh(() => editor && editor.refresh());
   chat.init();
+  knowledgeService.refresh().catch(() => {});
 
   historyPanel = createHistoryPanel({
     editor,
@@ -1321,6 +1359,7 @@ async function boot() {
     fsTimer = setTimeout(async () => {
       if (state.workspace) tree.refresh();
       await checkExternalChanges();
+      if (knowledgeService) knowledgeService.syncWorkspaceChanges();
     }, 350);
   });
 

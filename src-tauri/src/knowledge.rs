@@ -1,0 +1,2018 @@
+// FeatherMark 本地知识库核心模块（阶段 1：只读源文件、显式范围、快照代际发布）。
+//
+// 设计边界：
+// - 只读用户源文件，绝不修改/移动/删除任何原始文档。
+// - 派生索引保存在 app_data_dir()/knowledge/，按代际原子写入与切换。
+// - 每次导入、检索、回链都重新校验 SourceScope 与规范化路径，拒绝符号链接逃逸。
+use crate::{decode_bytes, IGNORE_DIRS};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{Emitter, Manager};
+
+const KNOWLEDGE_DIR: &str = "knowledge";
+const MAX_FILE_BYTES: u64 = 1024 * 1024; // 1 MB 单文件上限
+const MAX_FILES_PER_BASE: usize = 2000; // 单库文件数上限
+const MAX_TOTAL_TEXT_BYTES: usize = 30 * 1024 * 1024; // 30 MB 单库累计文本上限
+const MAX_DIR_DEPTH: usize = 24;
+const MAX_CHUNK_CHARS: usize = 1100;
+const MAX_CHUNK_LINES: usize = 48;
+const CHUNK_OVERLAP_LINES: usize = 6;
+
+const TEXT_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "mdown", "mkd", "txt", "json", "yaml", "yml", "js", "mjs", "cjs", "ts",
+    "tsx", "jsx", "css", "html", "htm", "xml", "csv", "log", "ini", "conf", "toml", "sql", "sh",
+    "py", "rs", "go", "java", "c", "h", "cpp", "hpp", "rb", "php", "swift", "kt", "scala", "vue",
+    "svelte",
+];
+
+// ---------------------------------------------------------------- 数据模型
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceScope {
+    pub id: String,
+    pub kind: String, // "file" | "dir" | "workspace"
+    pub root_path: String,
+    pub canonical_root: String,
+    pub granted_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeBaseSummary {
+    pub id: String,
+    pub name: String,
+    pub status: String, // "draft" | "indexing" | "ready" | "partial" | "failed" | "cancelled"
+    pub generation: u64,
+    pub last_sync_at: Option<u64>,
+    pub source_count: usize,
+    pub chunk_count: usize,
+    pub scopes: Vec<SourceScope>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeSourceRecord {
+    pub id: String,
+    pub base_id: String,
+    pub scope_ids: Vec<String>,
+    pub canonical_path: String,
+    pub locator: String,
+    pub display_name: String,
+    pub revision: String,
+    pub mtime: u64,
+    pub size: u64,
+    pub status: String, // "ready" | "unavailable"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeChunk {
+    pub chunk_id: String,
+    pub source_id: String,
+    pub source_revision: String,
+    pub text: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub heading_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BaseSnapshot {
+    generation: u64,
+    sources: Vec<KnowledgeSourceRecord>,
+    chunks: Vec<KnowledgeChunk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BaseMeta {
+    id: String,
+    name: String,
+    status: String,
+    generation: u64,
+    last_sync_at: Option<u64>,
+    scopes: Vec<SourceScope>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct KnowledgeManifest {
+    bases: Vec<BaseMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeHit {
+    pub citation_id: String,
+    pub base_id: String,
+    pub source_id: String,
+    pub revision: String,
+    pub title: String,
+    pub display_path: String,
+    pub excerpt: String,
+    pub line_range: [usize; 2],
+    pub freshness: String, // "fresh" | "stale"
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedSource {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrievalResult {
+    pub status: String, // "ok" | "empty" | "partial" | "stale" | "failed" | "cancelled"
+    pub hits: Vec<KnowledgeHit>,
+    pub skipped_sources: Vec<SkippedSource>,
+    pub warnings: Vec<String>,
+    pub trace_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub operation_id: String,
+    pub base_id: String,
+    pub status: String,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub generation: u64,
+    pub skipped_sources: Vec<SkippedSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveResult {
+    pub status: String, // "ok" | "stale" | "unavailable"
+    pub path: Option<String>,
+    pub line: Option<usize>,
+    pub current_revision: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeInput {
+    pub kind: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeQueryInput {
+    pub query: String,
+    pub base_ids: Vec<String>,
+    pub max_hits: Option<usize>,
+    pub token_budget: Option<usize>,
+    pub operation_id: Option<String>,
+}
+
+// ---------------------------------------------------------------- 运行时状态
+
+pub struct KnowledgeState {
+    pub manifest_lock: Mutex<()>,
+    pub active_syncs: Mutex<HashSet<String>>,
+    pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl Default for KnowledgeState {
+    fn default() -> Self {
+        Self {
+            manifest_lock: Mutex::new(()),
+            active_syncs: Mutex::new(HashSet::new()),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn short_hash(input: &str) -> String {
+    let mut h = Md5::new();
+    h.update(input.as_bytes());
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn bytes_hash(bytes: &[u8]) -> String {
+    let mut h = Md5::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn knowledge_err(code: &str, kind: &str, path: &str, message: &str, retryable: bool) -> String {
+    serde_json::json!({
+        "domain": "knowledge",
+        "code": code,
+        "kind": kind,
+        "path": path,
+        "message": message,
+        "retryable": retryable,
+    })
+    .to_string()
+}
+
+fn emit_progress(
+    app: &tauri::AppHandle,
+    operation_id: &str,
+    base_id: &str,
+    kind: &str,
+    done: usize,
+    total: usize,
+    message_code: Option<&str>,
+) {
+    let _ = app.emit(
+        "knowledge-progress",
+        serde_json::json!({
+            "operationId": operation_id,
+            "baseId": base_id,
+            "type": kind,
+            "done": done,
+            "total": total,
+            "messageCode": message_code,
+        }),
+    );
+}
+
+fn register_cancel(state: &KnowledgeState, op_id: &str) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.cancels.lock() {
+        map.insert(op_id.to_string(), flag.clone());
+    }
+    flag
+}
+
+fn cleanup_cancel(state: &KnowledgeState, op_id: &str) {
+    if let Ok(mut map) = state.cancels.lock() {
+        map.remove(op_id);
+    }
+}
+
+fn root_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| knowledge_err("STORAGE_UNAVAILABLE", "Io", "", &e.to_string(), false))?;
+    Ok(base.join(KNOWLEDGE_DIR))
+}
+
+fn manifest_path(root: &Path) -> PathBuf {
+    root.join("manifest.json")
+}
+
+fn base_dir(root: &Path, base_id: &str) -> PathBuf {
+    root.join("bases").join(base_id)
+}
+
+fn snapshot_path(root: &Path, base_id: &str, generation: u64) -> PathBuf {
+    base_dir(root, base_id).join(format!("gen-{}.json", generation))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| knowledge_err("WRITE_FAILED", "Io", "", &e.to_string(), true))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", now_ms()));
+    fs::write(&tmp, bytes)
+        .map_err(|e| knowledge_err("WRITE_FAILED", "Io", "", &e.to_string(), true))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        knowledge_err("WRITE_FAILED", "Io", "", &e.to_string(), true)
+    })
+}
+
+fn load_manifest(root: &Path) -> Result<KnowledgeManifest, String> {
+    let p = manifest_path(root);
+    if !p.exists() {
+        return Ok(KnowledgeManifest::default());
+    }
+    let raw = fs::read_to_string(&p)
+        .map_err(|e| knowledge_err("MANIFEST_CORRUPT", "Io", "", &e.to_string(), false))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| knowledge_err("MANIFEST_CORRUPT", "Io", "", &e.to_string(), false))
+}
+
+fn save_manifest(root: &Path, m: &KnowledgeManifest) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(m)
+        .map_err(|e| knowledge_err("SERIALIZE_FAILED", "Io", "", &e.to_string(), false))?;
+    write_atomic(&manifest_path(root), &bytes)
+}
+
+fn load_snapshot(root: &Path, base_id: &str, generation: u64) -> Result<BaseSnapshot, String> {
+    if generation == 0 {
+        return Ok(BaseSnapshot {
+            generation: 0,
+            sources: Vec::new(),
+            chunks: Vec::new(),
+        });
+    }
+    let p = snapshot_path(root, base_id, generation);
+    let raw = fs::read_to_string(&p)
+        .map_err(|e| knowledge_err("INDEX_CORRUPT", "Io", "", &e.to_string(), false))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| knowledge_err("INDEX_CORRUPT", "Io", "", &e.to_string(), false))
+}
+
+fn save_snapshot(root: &Path, base_id: &str, snap: &BaseSnapshot) -> Result<(), String> {
+    let bytes = serde_json::to_vec(snap)
+        .map_err(|e| knowledge_err("SERIALIZE_FAILED", "Io", "", &e.to_string(), false))?;
+    write_atomic(&snapshot_path(root, base_id, snap.generation), &bytes)
+}
+
+fn cleanup_old_snapshots(root: &Path, base_id: &str, keep_gen: u64) {
+    let dir = base_dir(root, base_id);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let keep_name = format!("gen-{}.json", keep_gen);
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("gen-") && name.ends_with(".json") && name != keep_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 路径与权限校验
+
+fn is_supported_text_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    TEXT_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+}
+
+fn path_within_scope(canonical_file: &Path, scope: &SourceScope) -> bool {
+    let root = Path::new(&scope.canonical_root);
+    if scope.kind == "file" {
+        canonical_file == root
+    } else {
+        canonical_file == root || canonical_file.starts_with(root)
+    }
+}
+
+fn path_authorized(canonical_file: &Path, scopes: &[SourceScope]) -> bool {
+    scopes.iter().any(|s| path_within_scope(canonical_file, s))
+}
+
+fn build_scope(input: &ScopeInput) -> Result<SourceScope, String> {
+    let raw = input.path.trim();
+    if raw.is_empty() {
+        return Err(knowledge_err(
+            "INVALID_SOURCE",
+            "NotFound",
+            "",
+            "来源路径不能为空",
+            false,
+        ));
+    }
+    let p = Path::new(raw);
+    if is_symlink(p) {
+        return Err(knowledge_err(
+            "SYMLINK_REJECTED",
+            "PermissionDenied",
+            raw,
+            "安全起见不支持将符号链接直接作为知识来源",
+            false,
+        ));
+    }
+    let canonical = fs::canonicalize(p).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            "NotFound"
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "PermissionDenied"
+        } else {
+            "Io"
+        };
+        knowledge_err("SOURCE_UNAVAILABLE", kind, raw, &e.to_string(), false)
+    })?;
+    let detected_kind = if canonical.is_dir() {
+        match input.kind.as_deref() {
+            Some("workspace") => "workspace".to_string(),
+            _ => "dir".to_string(),
+        }
+    } else if canonical.is_file() {
+        "file".to_string()
+    } else {
+        return Err(knowledge_err(
+            "INVALID_SOURCE",
+            "Io",
+            raw,
+            "来源必须是普通文件或目录",
+            false,
+        ));
+    };
+    let canonical_str = canonical.to_string_lossy().to_string();
+    Ok(SourceScope {
+        id: format!("sc-{}", &short_hash(&format!("{}:{}", detected_kind, canonical_str))[..12]),
+        kind: detected_kind,
+        root_path: raw.to_string(),
+        canonical_root: canonical_str,
+        granted_at: now_ms(),
+    })
+}
+
+// ---------------------------------------------------------------- 文本规范化与分块
+
+fn normalize_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_string();
+    }
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd")
+}
+
+fn push_windowed_chunks(
+    out: &mut Vec<KnowledgeChunk>,
+    source_id: &str,
+    revision: &str,
+    lines: &[&str],
+    start_line_1: usize,
+    heading_path: &str,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let mut end = idx;
+        let mut char_count = 0usize;
+        while end < lines.len() && (end - idx) < MAX_CHUNK_LINES {
+            let line_len = lines[end].chars().count() + 1;
+            if end > idx && char_count + line_len > MAX_CHUNK_CHARS {
+                break;
+            }
+            char_count += line_len;
+            end += 1;
+        }
+        if end == idx {
+            end += 1;
+        }
+        let body = lines[idx..end].join("\n");
+        if !body.trim().is_empty() {
+            let ls = start_line_1 + idx;
+            let le = start_line_1 + end - 1;
+            let chunk_id = format!("ck-{}", &short_hash(&format!("{}:{}:{}-{}", source_id, revision, ls, le))[..14]);
+            out.push(KnowledgeChunk {
+                chunk_id,
+                source_id: source_id.to_string(),
+                source_revision: revision.to_string(),
+                text: body,
+                line_start: ls,
+                line_end: le,
+                heading_path: heading_path.to_string(),
+            });
+        }
+        if end >= lines.len() {
+            break;
+        }
+        let step_back = if end - idx > CHUNK_OVERLAP_LINES {
+            CHUNK_OVERLAP_LINES
+        } else {
+            0
+        };
+        idx = end - step_back;
+    }
+}
+
+/// 纯文本/Markdown 分块：Markdown 按标题与代码围栏切分，超长段或非 Markdown 按滑窗兜底。
+pub fn chunk_text(
+    source_id: &str,
+    revision: &str,
+    raw_text: &str,
+    markdown: bool,
+) -> Vec<KnowledgeChunk> {
+    let normalized = normalize_newlines(raw_text);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chunks = Vec::new();
+    if !markdown {
+        push_windowed_chunks(&mut chunks, source_id, revision, &lines, 1, "");
+        return chunks;
+    }
+
+    // Markdown：跟踪标题栈与代码围栏，不在代码围栏内部把 `# 注释` 当作标题切开
+    let mut headings: Vec<(usize, String)> = Vec::new();
+    let mut sec_start = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = '`';
+
+    let format_heading_path = |stack: &[(usize, String)]| -> String {
+        stack.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" / ")
+    };
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, title)) = parse_atx_heading(trimmed) {
+            if i > sec_start {
+                let hp = format_heading_path(&headings);
+                flush_markdown_section(
+                    &mut chunks,
+                    source_id,
+                    revision,
+                    &lines[sec_start..i],
+                    sec_start + 1,
+                    &hp,
+                );
+            }
+            while headings.last().map(|(l, _)| *l >= level).unwrap_or(false) {
+                headings.pop();
+            }
+            headings.push((level, title));
+            sec_start = i;
+        }
+    }
+
+    if sec_start < lines.len() {
+        let hp = format_heading_path(&headings);
+        flush_markdown_section(
+            &mut chunks,
+            source_id,
+            revision,
+            &lines[sec_start..],
+            sec_start + 1,
+            &hp,
+        );
+    }
+
+    chunks
+}
+
+fn parse_atx_heading(trimmed: &str) -> Option<(usize, String)> {
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some((hashes, title.to_string()))
+}
+
+fn flush_markdown_section(
+    out: &mut Vec<KnowledgeChunk>,
+    source_id: &str,
+    revision: &str,
+    lines: &[&str],
+    start_line_1: usize,
+    heading_path: &str,
+) {
+    let total_chars: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+    if lines.len() <= MAX_CHUNK_LINES && total_chars <= MAX_CHUNK_CHARS {
+        let joined = lines.join("\n");
+        if !joined.trim().is_empty() {
+            let ls = start_line_1;
+            let le = start_line_1 + lines.len() - 1;
+            let chunk_id = format!("ck-{}", &short_hash(&format!("{}:{}:{}-{}", source_id, revision, ls, le))[..14]);
+            out.push(KnowledgeChunk {
+                chunk_id,
+                source_id: source_id.to_string(),
+                source_revision: revision.to_string(),
+                text: joined,
+                line_start: ls,
+                line_end: le,
+                heading_path: heading_path.to_string(),
+            });
+        }
+        return;
+    }
+
+    // 尽量按空行段落合并，同时保持代码围栏完整；单个超长块再用滑窗切分
+    let mut block_start = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+        }
+        if !in_fence && line.trim().is_empty() {
+            if i > block_start {
+                blocks.push((block_start, i));
+            }
+            block_start = i + 1;
+        }
+    }
+    if block_start < lines.len() {
+        blocks.push((block_start, lines.len()));
+    }
+
+    let mut acc_start: Option<usize> = None;
+    let mut acc_end = 0usize;
+    let mut acc_chars = 0usize;
+    for (bs, be) in blocks {
+        let b_chars: usize = lines[bs..be].iter().map(|l| l.chars().count() + 1).sum();
+        let b_lines = be - bs;
+        if let Some(s) = acc_start {
+            if (be - s) <= MAX_CHUNK_LINES && (acc_chars + b_chars) <= MAX_CHUNK_CHARS {
+                acc_end = be;
+                acc_chars += b_chars;
+                continue;
+            }
+            push_windowed_chunks(
+                out,
+                source_id,
+                revision,
+                &lines[s..acc_end],
+                start_line_1 + s,
+                heading_path,
+            );
+            acc_start = None;
+            acc_chars = 0;
+        }
+        if b_lines <= MAX_CHUNK_LINES && b_chars <= MAX_CHUNK_CHARS {
+            acc_start = Some(bs);
+            acc_end = be;
+            acc_chars = b_chars;
+        } else {
+            push_windowed_chunks(
+                out,
+                source_id,
+                revision,
+                &lines[bs..be],
+                start_line_1 + bs,
+                heading_path,
+            );
+        }
+    }
+    if let Some(s) = acc_start {
+        push_windowed_chunks(
+            out,
+            source_id,
+            revision,
+            &lines[s..acc_end],
+            start_line_1 + s,
+            heading_path,
+        );
+    }
+}
+
+// ---------------------------------------------------------------- 文件发现与同步
+
+struct DiscoveredFile {
+    canonical_path: String,
+    locator: String,
+    display_name: String,
+    scope_ids: Vec<String>,
+    mtime: u64,
+    size: u64,
+}
+
+fn mtime_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn discover_scope_files(
+    scopes: &[SourceScope],
+    cancel: &AtomicBool,
+    skipped: &mut Vec<SkippedSource>,
+) -> Vec<DiscoveredFile> {
+    let mut by_canonical: HashMap<String, DiscoveredFile> = HashMap::new();
+
+    for scope in scopes {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let root = Path::new(&scope.canonical_root);
+        if is_symlink(root) || !root.exists() {
+            skipped.push(SkippedSource {
+                path: scope.root_path.clone(),
+                reason: "SOURCE_UNAVAILABLE".into(),
+            });
+            continue;
+        }
+        if scope.kind == "file" {
+            collect_single_file(root, root, scope, &mut by_canonical, skipped);
+        } else {
+            walk_dir_files(root, root, scope, 0, &mut by_canonical, skipped, cancel);
+        }
+    }
+
+    let mut list: Vec<DiscoveredFile> = by_canonical.into_values().collect();
+    list.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+    list
+}
+
+fn collect_single_file(
+    file: &Path,
+    scope_root: &Path,
+    scope: &SourceScope,
+    by_canonical: &mut HashMap<String, DiscoveredFile>,
+    skipped: &mut Vec<SkippedSource>,
+) {
+    if is_symlink(file) {
+        skipped.push(SkippedSource {
+            path: file.to_string_lossy().to_string(),
+            reason: "SYMLINK_SKIPPED".into(),
+        });
+        return;
+    }
+    if !is_supported_text_file(file) {
+        skipped.push(SkippedSource {
+            path: file.to_string_lossy().to_string(),
+            reason: "UNSUPPORTED_FORMAT".into(),
+        });
+        return;
+    }
+    let canonical = match fs::canonicalize(file) {
+        Ok(c) => c,
+        Err(_) => {
+            skipped.push(SkippedSource {
+                path: file.to_string_lossy().to_string(),
+                reason: "SOURCE_UNAVAILABLE".into(),
+            });
+            return;
+        }
+    };
+    if !path_within_scope(&canonical, scope) {
+        skipped.push(SkippedSource {
+            path: file.to_string_lossy().to_string(),
+            reason: "OUT_OF_SCOPE".into(),
+        });
+        return;
+    }
+    let meta = match fs::metadata(&canonical) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            skipped.push(SkippedSource {
+                path: file.to_string_lossy().to_string(),
+                reason: "SOURCE_UNAVAILABLE".into(),
+            });
+            return;
+        }
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        skipped.push(SkippedSource {
+            path: file.to_string_lossy().to_string(),
+            reason: "FILE_TOO_LARGE".into(),
+        });
+        return;
+    }
+    let canon_str = canonical.to_string_lossy().to_string();
+    if let Some(existing) = by_canonical.get_mut(&canon_str) {
+        if !existing.scope_ids.contains(&scope.id) {
+            existing.scope_ids.push(scope.id.clone());
+        }
+        return;
+    }
+    if by_canonical.len() >= MAX_FILES_PER_BASE {
+        skipped.push(SkippedSource {
+            path: file.to_string_lossy().to_string(),
+            reason: "MAX_FILES_EXCEEDED".into(),
+        });
+        return;
+    }
+    let display_name = if scope.kind == "file" {
+        canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| canon_str.clone())
+    } else {
+        canonical
+            .strip_prefix(scope_root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| canon_str.clone())
+    };
+    by_canonical.insert(
+        canon_str.clone(),
+        DiscoveredFile {
+            canonical_path: canon_str.clone(),
+            locator: canon_str,
+            display_name,
+            scope_ids: vec![scope.id.clone()],
+            mtime: mtime_ms(&meta),
+            size: meta.len(),
+        },
+    );
+}
+
+fn walk_dir_files(
+    dir: &Path,
+    scope_root: &Path,
+    scope: &SourceScope,
+    depth: usize,
+    by_canonical: &mut HashMap<String, DiscoveredFile>,
+    skipped: &mut Vec<SkippedSource>,
+    cancel: &AtomicBool,
+) {
+    if depth > MAX_DIR_DEPTH || cancel.load(Ordering::Relaxed) || by_canonical.len() >= MAX_FILES_PER_BASE {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_symlink(&path) {
+            skipped.push(SkippedSource {
+                path: path.to_string_lossy().to_string(),
+                reason: "SYMLINK_SKIPPED".into(),
+            });
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            if IGNORE_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            walk_dir_files(&path, scope_root, scope, depth + 1, by_canonical, skipped, cancel);
+        } else if is_supported_text_file(&path) {
+            collect_single_file(&path, scope_root, scope, by_canonical, skipped);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 轻量文本检索
+
+fn tokenize_query(q: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let lower = q.to_lowercase();
+
+    let mut ascii_buf = String::new();
+    let mut cjk_chars: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if buf.len() >= 2 && seen.insert(buf.clone()) {
+            terms.push(buf.clone());
+        }
+        buf.clear();
+    };
+    let flush_cjk = |chars: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if chars.len() == 1 {
+            let s: String = chars.iter().collect();
+            if seen.insert(s.clone()) {
+                terms.push(s);
+            }
+        } else if chars.len() >= 2 {
+            for w in chars.windows(2) {
+                let bg: String = w.iter().collect();
+                if seen.insert(bg.clone()) {
+                    terms.push(bg);
+                }
+            }
+            // 也加入单字作弱兜底（防止两字词切分未命中）
+            for ch in chars.iter() {
+                let s = ch.to_string();
+                if seen.insert(s.clone()) {
+                    terms.push(s);
+                }
+            }
+        }
+        chars.clear();
+    };
+
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
+            ascii_buf.push(ch);
+        } else if ch as u32 >= 0x4E00 && ch as u32 <= 0x9FFF {
+            flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
+            cjk_chars.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
+            flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
+    flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
+    terms
+}
+
+fn score_chunk(query_lower: &str, terms: &[String], chunk: &KnowledgeChunk, title: &str) -> f64 {
+    let text_lower = chunk.text.to_lowercase();
+    let heading_lower = chunk.heading_path.to_lowercase();
+    let title_lower = title.to_lowercase();
+
+    let mut score = 0.0;
+    if query_lower.chars().count() >= 3 && text_lower.contains(query_lower) {
+        score += 8.0;
+    }
+    if query_lower.chars().count() >= 3 && (heading_lower.contains(query_lower) || title_lower.contains(query_lower)) {
+        score += 6.0;
+    }
+    let mut matched_terms = 0usize;
+    for term in terms {
+        let len_weight = if term.chars().count() >= 2 { 2.2 } else { 0.45 };
+        let body_hits = text_lower.matches(term).count().min(5);
+        let head_hits = heading_lower.matches(term).count().min(2);
+        let title_hits = title_lower.matches(term).count().min(2);
+        if body_hits > 0 || head_hits > 0 || title_hits > 0 {
+            matched_terms += 1;
+            score += (body_hits as f64) * len_weight + (head_hits as f64) * 3.0 + (title_hits as f64) * 2.5;
+        }
+    }
+    if matched_terms > 1 {
+        score += (matched_terms as f64) * 1.1;
+    }
+    score
+}
+
+fn build_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{}\n…", head.trim_end())
+}
+
+fn summary_from(meta: &BaseMeta, snap: Option<&BaseSnapshot>) -> KnowledgeBaseSummary {
+    KnowledgeBaseSummary {
+        id: meta.id.clone(),
+        name: meta.name.clone(),
+        status: meta.status.clone(),
+        generation: meta.generation,
+        last_sync_at: meta.last_sync_at,
+        source_count: snap.map(|s| s.sources.len()).unwrap_or(0),
+        chunk_count: snap.map(|s| s.chunks.len()).unwrap_or(0),
+        scopes: meta.scopes.clone(),
+        last_error: meta.last_error.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- 核心操作实现（可单独单测）
+
+fn run_sync_impl(
+    root: &Path,
+    base_id: &str,
+    operation_id: &str,
+    cancel: &AtomicBool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SyncReport, String> {
+    let manifest = load_manifest(root)?;
+    let meta = manifest
+        .bases
+        .iter()
+        .find(|b| b.id == base_id)
+        .cloned()
+        .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
+
+    let prev_snap = load_snapshot(root, base_id, meta.generation).unwrap_or(BaseSnapshot {
+        generation: meta.generation,
+        sources: Vec::new(),
+        chunks: Vec::new(),
+    });
+
+    if let Some(a) = app {
+        emit_progress(a, operation_id, base_id, "discovering", 0, 0, None);
+    }
+    let mut skipped_sources = Vec::new();
+    let discovered = discover_scope_files(&meta.scopes, cancel, &mut skipped_sources);
+
+    if cancel.load(Ordering::Relaxed) {
+        if let Some(a) = app {
+            emit_progress(a, operation_id, base_id, "cancelled", 0, 0, Some("K_CANCELLED"));
+        }
+        return Ok(SyncReport {
+            operation_id: operation_id.to_string(),
+            base_id: base_id.to_string(),
+            status: "cancelled".into(),
+            added: 0,
+            updated: 0,
+            removed: 0,
+            skipped: skipped_sources.len(),
+            failed: 0,
+            generation: meta.generation,
+            skipped_sources,
+        });
+    }
+
+    let prev_by_canon: HashMap<String, &KnowledgeSourceRecord> = prev_snap
+        .sources
+        .iter()
+        .map(|s| (s.canonical_path.clone(), s))
+        .collect();
+    let mut prev_chunks_by_source: HashMap<String, Vec<KnowledgeChunk>> = HashMap::new();
+    for ck in &prev_snap.chunks {
+        prev_chunks_by_source
+            .entry(ck.source_id.clone())
+            .or_default()
+            .push(ck.clone());
+    }
+
+    let total = discovered.len();
+    let mut new_sources: Vec<KnowledgeSourceRecord> = Vec::new();
+    let mut new_chunks: Vec<KnowledgeChunk> = Vec::new();
+    let mut total_text_bytes = 0usize;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut failed = 0usize;
+    let mut content_changed = false;
+
+    for (idx, df) in discovered.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            if let Some(a) = app {
+                emit_progress(a, operation_id, base_id, "cancelled", idx, total, Some("K_CANCELLED"));
+            }
+            return Ok(SyncReport {
+                operation_id: operation_id.to_string(),
+                base_id: base_id.to_string(),
+                status: "cancelled".into(),
+                added: 0,
+                updated: 0,
+                removed: 0,
+                skipped: skipped_sources.len(),
+                failed: 0,
+                generation: meta.generation,
+                skipped_sources,
+            });
+        }
+        if let Some(a) = app {
+            emit_progress(a, operation_id, base_id, "reading", idx + 1, total, None);
+        }
+
+        let prev = prev_by_canon.get(&df.canonical_path).copied();
+        let source_id = prev
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| format!("src-{}", &short_hash(&format!("{}:{}", base_id, df.canonical_path))[..14]));
+
+        // 快速跳过条件：mtime 与 size 均未变化则直接复用已有分块，不触发新代际内容变更
+        if let Some(p) = prev {
+            if p.mtime == df.mtime && p.size == df.size {
+                if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
+                    let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
+                    if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
+                        skipped_sources.push(SkippedSource {
+                            path: df.canonical_path.clone(),
+                            reason: "BASE_SIZE_EXCEEDED".into(),
+                        });
+                        continue;
+                    }
+                    total_text_bytes += reused_bytes;
+                    let mut cloned = p.clone();
+                    cloned.scope_ids = df.scope_ids.clone();
+                    cloned.display_name = df.display_name.clone();
+                    if cloned.scope_ids != p.scope_ids {
+                        content_changed = true;
+                    }
+                    new_sources.push(cloned);
+                    new_chunks.extend(existing_chunks.clone());
+                    continue;
+                }
+            }
+        }
+
+        // 流式逐文件读取并校验内容指纹
+        let raw_bytes = match fs::read(&df.canonical_path) {
+            Ok(b) => b,
+            Err(_) => {
+                failed += 1;
+                skipped_sources.push(SkippedSource {
+                    path: df.canonical_path.clone(),
+                    reason: "READ_FAILED".into(),
+                });
+                continue;
+            }
+        };
+        if raw_bytes.len() as u64 > MAX_FILE_BYTES {
+            skipped_sources.push(SkippedSource {
+                path: df.canonical_path.clone(),
+                reason: "FILE_TOO_LARGE".into(),
+            });
+            continue;
+        }
+        let rev = bytes_hash(&raw_bytes);
+        if let Some(p) = prev {
+            if p.revision == rev {
+                if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
+                    let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
+                    if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
+                        skipped_sources.push(SkippedSource {
+                            path: df.canonical_path.clone(),
+                            reason: "BASE_SIZE_EXCEEDED".into(),
+                        });
+                        continue;
+                    }
+                    total_text_bytes += reused_bytes;
+                    let mut cloned = p.clone();
+                    cloned.mtime = df.mtime;
+                    cloned.size = df.size;
+                    cloned.scope_ids = df.scope_ids.clone();
+                    cloned.display_name = df.display_name.clone();
+                    new_sources.push(cloned);
+                    new_chunks.extend(existing_chunks.clone());
+                    continue;
+                }
+            }
+        }
+
+        let decoded = decode_bytes(&raw_bytes);
+        if total_text_bytes + decoded.len() > MAX_TOTAL_TEXT_BYTES {
+            skipped_sources.push(SkippedSource {
+                path: df.canonical_path.clone(),
+                reason: "BASE_SIZE_EXCEEDED".into(),
+            });
+            continue;
+        }
+        total_text_bytes += decoded.len();
+
+        let markdown = is_markdown_path(Path::new(&df.canonical_path));
+        let chunks = chunk_text(&source_id, &rev, &decoded, markdown);
+        if prev.is_some() {
+            updated += 1;
+        } else {
+            added += 1;
+        }
+        content_changed = true;
+        new_sources.push(KnowledgeSourceRecord {
+            id: source_id,
+            base_id: base_id.to_string(),
+            scope_ids: df.scope_ids.clone(),
+            canonical_path: df.canonical_path.clone(),
+            locator: df.locator.clone(),
+            display_name: df.display_name.clone(),
+            revision: rev,
+            mtime: df.mtime,
+            size: df.size,
+            status: "ready".into(),
+        });
+        new_chunks.extend(chunks);
+    }
+
+    let new_canon_set: HashSet<&str> = new_sources.iter().map(|s| s.canonical_path.as_str()).collect();
+    let removed = prev_snap
+        .sources
+        .iter()
+        .filter(|s| !new_canon_set.contains(s.canonical_path.as_str()))
+        .count();
+    if removed > 0 {
+        content_changed = true;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        if let Some(a) = app {
+            emit_progress(a, operation_id, base_id, "cancelled", total, total, Some("K_CANCELLED"));
+        }
+        return Ok(SyncReport {
+            operation_id: operation_id.to_string(),
+            base_id: base_id.to_string(),
+            status: "cancelled".into(),
+            added: 0,
+            updated: 0,
+            removed: 0,
+            skipped: skipped_sources.len(),
+            failed: 0,
+            generation: meta.generation,
+            skipped_sources,
+        });
+    }
+
+    if let Some(a) = app {
+        emit_progress(a, operation_id, base_id, "publishing", total, total, None);
+    }
+
+    let status = if new_sources.is_empty() && failed > 0 {
+        "failed"
+    } else if !skipped_sources.is_empty() || failed > 0 {
+        "partial"
+    } else {
+        "ready"
+    };
+
+    // 仅当内容变化或首次建立快照时发布新代际；否则保留原 generation 避免空转
+    let next_gen = if status == "failed" {
+        meta.generation
+    } else if content_changed || meta.generation == 0 {
+        let g = meta.generation + 1;
+        let snap = BaseSnapshot {
+            generation: g,
+            sources: new_sources,
+            chunks: new_chunks,
+        };
+        save_snapshot(root, base_id, &snap)?;
+        cleanup_old_snapshots(root, base_id, g);
+        g
+    } else {
+        meta.generation
+    };
+
+    let mut latest = load_manifest(root)?;
+    if let Some(entry) = latest.bases.iter_mut().find(|b| b.id == base_id) {
+        entry.generation = next_gen;
+        entry.status = status.into();
+        entry.last_sync_at = Some(now_ms());
+        entry.last_error = if status == "failed" {
+            Some("所有来源读取失败，已保留上一可用代际".into())
+        } else {
+            None
+        };
+    }
+    save_manifest(root, &latest)?;
+
+    if let Some(a) = app {
+        emit_progress(a, operation_id, base_id, "done", total, total, None);
+    }
+
+    Ok(SyncReport {
+        operation_id: operation_id.to_string(),
+        base_id: base_id.to_string(),
+        status: status.into(),
+        added,
+        updated,
+        removed,
+        skipped: skipped_sources.len(),
+        failed,
+        generation: next_gen,
+        skipped_sources,
+    })
+}
+
+fn query_impl(
+    root: &Path,
+    input: &KnowledgeQueryInput,
+    cancel: &AtomicBool,
+) -> Result<RetrievalResult, String> {
+    let trace_id = format!("tr-{}", &short_hash(&format!("{}:{}", input.query, now_ms()))[..14]);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RetrievalResult {
+            status: "cancelled".into(),
+            hits: Vec::new(),
+            skipped_sources: Vec::new(),
+            warnings: Vec::new(),
+            trace_id,
+        });
+    }
+    if input.base_ids.is_empty() || input.query.trim().is_empty() {
+        return Ok(RetrievalResult {
+            status: "empty".into(),
+            hits: Vec::new(),
+            skipped_sources: Vec::new(),
+            warnings: Vec::new(),
+            trace_id,
+        });
+    }
+
+    let manifest = load_manifest(root)?;
+    let max_hits = input.max_hits.unwrap_or(6).clamp(1, 20);
+    let q_lower = input.query.trim().to_lowercase();
+    let terms = tokenize_query(&input.query);
+
+    let mut skipped_sources: Vec<SkippedSource> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut scored: Vec<(f64, String, KnowledgeSourceRecord, KnowledgeChunk, String)> = Vec::new();
+
+    for bid in &input.base_ids {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RetrievalResult {
+                status: "cancelled".into(),
+                hits: Vec::new(),
+                skipped_sources: Vec::new(),
+                warnings: Vec::new(),
+                trace_id,
+            });
+        }
+        let Some(meta) = manifest.bases.iter().find(|b| b.id == *bid) else {
+            warnings.push(format!("知识库不存在：{}", bid));
+            continue;
+        };
+        if meta.generation == 0 {
+            warnings.push(format!("知识库「{}」尚未完成同步", meta.name));
+            continue;
+        }
+        let snap = match load_snapshot(root, bid, meta.generation) {
+            Ok(s) => s,
+            Err(_) => {
+                warnings.push(format!("知识库「{}」索引异常，请重建", meta.name));
+                continue;
+            }
+        };
+
+        let mut source_map: HashMap<&str, (&KnowledgeSourceRecord, String)> = HashMap::new();
+        for src in &snap.sources {
+            let p = Path::new(&src.canonical_path);
+            // 每次查询实时重检 Scope 与磁盘可用性
+            if is_symlink(p) || !p.is_file() {
+                skipped_sources.push(SkippedSource {
+                    path: src.display_name.clone(),
+                    reason: "SOURCE_UNAVAILABLE".into(),
+                });
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(p) else {
+                skipped_sources.push(SkippedSource {
+                    path: src.display_name.clone(),
+                    reason: "SOURCE_UNAVAILABLE".into(),
+                });
+                continue;
+            };
+            if !path_authorized(&canon, &meta.scopes) {
+                skipped_sources.push(SkippedSource {
+                    path: src.display_name.clone(),
+                    reason: "OUT_OF_SCOPE".into(),
+                });
+                continue;
+            }
+            let freshness = match fs::metadata(&canon) {
+                Ok(m) if mtime_ms(&m) == src.mtime && m.len() == src.size => "fresh".to_string(),
+                _ => "stale".to_string(),
+            };
+            source_map.insert(src.id.as_str(), (src, freshness));
+        }
+
+        for ck in &snap.chunks {
+            let Some((src, freshness)) = source_map.get(ck.source_id.as_str()) else {
+                continue;
+            };
+            let s = score_chunk(&q_lower, &terms, ck, &src.display_name);
+            if s > 0.0 {
+                scored.push((s, bid.clone(), (*src).clone(), ck.clone(), freshness.clone()));
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RetrievalResult {
+            status: "cancelled".into(),
+            hits: Vec::new(),
+            skipped_sources: Vec::new(),
+            warnings: Vec::new(),
+            trace_id,
+        });
+    }
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(max_hits);
+
+    let char_budget = input.token_budget.map(|t| t.saturating_mul(2)).unwrap_or(usize::MAX);
+    let mut used_chars = 0usize;
+    let mut any_stale = false;
+    let mut hits: Vec<KnowledgeHit> = Vec::new();
+    for (score, base_id, src, ck, freshness) in scored {
+        let excerpt = build_excerpt(&ck.text, 900);
+        let cost = excerpt.chars().count();
+        if !hits.is_empty() && used_chars + cost > char_budget {
+            break;
+        }
+        used_chars += cost;
+        if freshness == "stale" {
+            any_stale = true;
+        }
+        let title = if ck.heading_path.is_empty() {
+            src.display_name.clone()
+        } else {
+            format!("{} · {}", src.display_name, ck.heading_path)
+        };
+        hits.push(KnowledgeHit {
+            citation_id: format!("K{}", hits.len() + 1),
+            base_id,
+            source_id: src.id,
+            revision: ck.source_revision,
+            title,
+            display_path: src.display_name,
+            excerpt,
+            line_range: [ck.line_start, ck.line_end],
+            freshness,
+            score,
+        });
+    }
+
+    let status = if hits.is_empty() {
+        if !warnings.is_empty() {
+            "partial"
+        } else {
+            "empty"
+        }
+    } else if any_stale {
+        "stale"
+    } else if !skipped_sources.is_empty() || !warnings.is_empty() {
+        "partial"
+    } else {
+        "ok"
+    };
+
+    Ok(RetrievalResult {
+        status: status.into(),
+        hits,
+        skipped_sources,
+        warnings,
+        trace_id,
+    })
+}
+
+fn resolve_impl(root: &Path, source_id: &str, expected_revision: &str) -> Result<ResolveResult, String> {
+    let manifest = load_manifest(root)?;
+    for meta in &manifest.bases {
+        if meta.generation == 0 {
+            continue;
+        }
+        let Ok(snap) = load_snapshot(root, &meta.id, meta.generation) else {
+            continue;
+        };
+        if let Some(src) = snap.sources.iter().find(|s| s.id == source_id) {
+            let p = Path::new(&src.canonical_path);
+            if is_symlink(p) || !p.is_file() {
+                return Ok(ResolveResult {
+                    status: "unavailable".into(),
+                    path: None,
+                    line: None,
+                    current_revision: None,
+                    message: Some("来源文件不存在或不可访问".into()),
+                });
+            }
+            let Ok(canon) = fs::canonicalize(p) else {
+                return Ok(ResolveResult {
+                    status: "unavailable".into(),
+                    path: None,
+                    line: None,
+                    current_revision: None,
+                    message: Some("无法解析来源路径".into()),
+                });
+            };
+            if !path_authorized(&canon, &meta.scopes) {
+                return Ok(ResolveResult {
+                    status: "unavailable".into(),
+                    path: None,
+                    line: None,
+                    current_revision: None,
+                    message: Some("来源已超出授权范围".into()),
+                });
+            }
+            let raw = fs::read(&canon).map_err(|_| {
+                knowledge_err("SOURCE_UNAVAILABLE", "Io", "", "读取来源失败", false)
+            })?;
+            let current_rev = bytes_hash(&raw);
+            let status = if expected_revision.is_empty() || current_rev == expected_revision {
+                "ok"
+            } else {
+                "stale"
+            };
+            return Ok(ResolveResult {
+                status: status.into(),
+                path: Some(canon.to_string_lossy().to_string()),
+                line: None,
+                current_revision: Some(current_rev),
+                message: if status == "stale" {
+                    Some("来源已更新，行号可能已变化".into())
+                } else {
+                    None
+                },
+            });
+        }
+    }
+    Ok(ResolveResult {
+        status: "unavailable".into(),
+        path: None,
+        line: None,
+        current_revision: None,
+        message: Some("来源已被移除或知识库已删除".into()),
+    })
+}
+
+// ---------------------------------------------------------------- Tauri Commands
+
+#[tauri::command]
+pub fn knowledge_list(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+) -> Result<Vec<KnowledgeBaseSummary>, String> {
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let manifest = load_manifest(&root)?;
+    let mut out = Vec::with_capacity(manifest.bases.len());
+    for meta in &manifest.bases {
+        let snap = if meta.generation > 0 {
+            load_snapshot(&root, &meta.id, meta.generation).ok()
+        } else {
+            None
+        };
+        out.push(summary_from(meta, snap.as_ref()));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn knowledge_create(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    name: String,
+    sources: Option<Vec<ScopeInput>>,
+) -> Result<KnowledgeBaseSummary, String> {
+    let clean = name.trim().to_string();
+    if clean.is_empty() {
+        return Err(knowledge_err("INVALID_NAME", "Io", "", "知识库名称不能为空", false));
+    }
+    let mut scopes = Vec::new();
+    for s in sources.unwrap_or_default() {
+        let sc = build_scope(&s)?;
+        if !scopes.iter().any(|x: &SourceScope| x.canonical_root == sc.canonical_root && x.kind == sc.kind) {
+            scopes.push(sc);
+        }
+    }
+
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let mut manifest = load_manifest(&root)?;
+    let id = format!("kb-{}", &short_hash(&format!("{}:{}", clean, now_ms()))[..12]);
+    let meta = BaseMeta {
+        id,
+        name: clean,
+        status: "draft".into(),
+        generation: 0,
+        last_sync_at: None,
+        scopes,
+        last_error: None,
+    };
+    manifest.bases.push(meta.clone());
+    save_manifest(&root, &manifest)?;
+    Ok(summary_from(&meta, None))
+}
+
+#[tauri::command]
+pub fn knowledge_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+    name: String,
+) -> Result<KnowledgeBaseSummary, String> {
+    let clean = name.trim().to_string();
+    if clean.is_empty() {
+        return Err(knowledge_err("INVALID_NAME", "Io", "", "知识库名称不能为空", false));
+    }
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let mut manifest = load_manifest(&root)?;
+    let meta = manifest
+        .bases
+        .iter_mut()
+        .find(|b| b.id == base_id)
+        .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
+    meta.name = clean;
+    let updated = meta.clone();
+    save_manifest(&root, &manifest)?;
+    let snap = load_snapshot(&root, &updated.id, updated.generation).ok();
+    Ok(summary_from(&updated, snap.as_ref()))
+}
+
+#[tauri::command]
+pub fn knowledge_delete(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+) -> Result<(), String> {
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let mut manifest = load_manifest(&root)?;
+    let before = manifest.bases.len();
+    manifest.bases.retain(|b| b.id != base_id);
+    if manifest.bases.len() == before {
+        return Err(knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false));
+    }
+    save_manifest(&root, &manifest)?;
+    let dir = base_dir(&root, &base_id);
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn knowledge_clear_all(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+) -> Result<(), String> {
+    if let Ok(map) = state.cancels.lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    if root.exists() {
+        fs::remove_dir_all(&root)
+            .map_err(|e| knowledge_err("CLEAR_FAILED", "Io", "", &e.to_string(), false))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn knowledge_add_sources(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+    sources: Vec<ScopeInput>,
+) -> Result<KnowledgeBaseSummary, String> {
+    let mut built = Vec::new();
+    for s in &sources {
+        built.push(build_scope(s)?);
+    }
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let mut manifest = load_manifest(&root)?;
+    let meta = manifest
+        .bases
+        .iter_mut()
+        .find(|b| b.id == base_id)
+        .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
+    for sc in built {
+        if !meta.scopes.iter().any(|x| x.canonical_root == sc.canonical_root && x.kind == sc.kind) {
+            meta.scopes.push(sc);
+        }
+    }
+    let cloned = meta.clone();
+    save_manifest(&root, &manifest)?;
+    let snap = load_snapshot(&root, &cloned.id, cloned.generation).ok();
+    Ok(summary_from(&cloned, snap.as_ref()))
+}
+
+#[tauri::command]
+pub fn knowledge_remove_source(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+    scope_id: String,
+) -> Result<KnowledgeBaseSummary, String> {
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    let mut manifest = load_manifest(&root)?;
+    let meta = manifest
+        .bases
+        .iter_mut()
+        .find(|b| b.id == base_id)
+        .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
+    meta.scopes.retain(|s| s.id != scope_id);
+
+    // 同步清理已发布快照中仅属于该 scope 的条目，防止移除后还能查到或回链
+    if meta.generation > 0 {
+        if let Ok(mut snap) = load_snapshot(&root, &meta.id, meta.generation) {
+            let mut removed_src_ids: HashSet<String> = HashSet::new();
+            for src in &mut snap.sources {
+                src.scope_ids.retain(|id| id != &scope_id);
+                if src.scope_ids.is_empty() {
+                    removed_src_ids.insert(src.id.clone());
+                }
+            }
+            if !removed_src_ids.is_empty() {
+                snap.sources.retain(|s| !removed_src_ids.contains(&s.id));
+                snap.chunks.retain(|c| !removed_src_ids.contains(&c.source_id));
+                let next_gen = meta.generation + 1;
+                snap.generation = next_gen;
+                save_snapshot(&root, &meta.id, &snap)?;
+                cleanup_old_snapshots(&root, &meta.id, next_gen);
+                meta.generation = next_gen;
+            }
+        }
+    }
+    let cloned = meta.clone();
+    save_manifest(&root, &manifest)?;
+    let snap = load_snapshot(&root, &cloned.id, cloned.generation).ok();
+    Ok(summary_from(&cloned, snap.as_ref()))
+}
+
+#[tauri::command]
+pub async fn knowledge_sync(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+    operation_id: Option<String>,
+) -> Result<SyncReport, String> {
+    let op_id = operation_id.unwrap_or_else(|| format!("op-{}", now_ms()));
+    let root = root_dir(&app)?;
+    {
+        let mut active = state.active_syncs.lock().map_err(|e| e.to_string())?;
+        if !active.insert(base_id.clone()) {
+            return Err(knowledge_err(
+                "SYNC_IN_PROGRESS",
+                "Locked",
+                "",
+                "该知识库正在同步中，请稍候或先取消当前同步",
+                true,
+            ));
+        }
+    }
+    let cancel = register_cancel(&state, &op_id);
+    let app_clone = app.clone();
+    let bid_clone = base_id.clone();
+    let op_clone = op_id.clone();
+    let cancel_clone = cancel.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        run_sync_impl(&root, &bid_clone, &op_clone, &cancel_clone, Some(&app_clone))
+    })
+    .await;
+
+    if let Ok(mut active) = state.active_syncs.lock() {
+        active.remove(&base_id);
+    }
+    cleanup_cancel(&state, &op_id);
+    res.map_err(|e| knowledge_err("SYNC_FAILED", "Io", "", &e.to_string(), true))?
+}
+
+#[tauri::command]
+pub async fn knowledge_query(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    input: KnowledgeQueryInput,
+) -> Result<RetrievalResult, String> {
+    let op_id = input
+        .operation_id
+        .clone()
+        .unwrap_or_else(|| format!("q-{}", now_ms()));
+    let cancel = register_cancel(&state, &op_id);
+    let root = root_dir(&app)?;
+    let cancel_clone = cancel.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || query_impl(&root, &input, &cancel_clone)).await;
+    cleanup_cancel(&state, &op_id);
+    res.map_err(|e| knowledge_err("QUERY_FAILED", "Io", "", &e.to_string(), true))?
+}
+
+#[tauri::command]
+pub fn knowledge_resolve(
+    app: tauri::AppHandle,
+    source_id: String,
+    revision: Option<String>,
+) -> Result<ResolveResult, String> {
+    let root = root_dir(&app)?;
+    resolve_impl(&root, &source_id, revision.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+pub fn knowledge_cancel(
+    state: tauri::State<'_, KnowledgeState>,
+    operation_id: String,
+) -> Result<(), String> {
+    if let Ok(map) = state.cancels.lock() {
+        if let Some(flag) = map.get(&operation_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 单元测试
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "feathermark-kb-test-{}-{}",
+            name,
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn chunking_preserves_fences_and_crlf_line_numbers() {
+        let md = "# 标题一\r\n第一行\r\n```rust\r\n# not heading\r\nlet x = 1;\r\n```\r\n## 二节\r\n末尾";
+        let chunks = chunk_text("src-1", "rev-1", md, true);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].line_start, 1);
+        assert_eq!(chunks[0].line_end, 6);
+        assert_eq!(chunks[0].heading_path, "标题一");
+        assert!(chunks[0].text.contains("# not heading"));
+        assert_eq!(chunks[1].line_start, 7);
+        assert_eq!(chunks[1].line_end, 8);
+        assert_eq!(chunks[1].heading_path, "标题一 / 二节");
+    }
+
+    #[test]
+    fn overlapping_scopes_dedup_and_remove_preserves_remaining_scope() {
+        let work = temp_dir("overlap");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        let sub = docs.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file_a = sub.join("a.md");
+        fs::write(&file_a, "# Alpha\n关键词内容测试").unwrap();
+
+        let s_parent = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        let s_child = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: sub.to_string_lossy().to_string(),
+        })
+        .unwrap();
+
+        let manifest = KnowledgeManifest {
+            bases: vec![BaseMeta {
+                id: "kb-1".into(),
+                name: "测试库".into(),
+                status: "draft".into(),
+                generation: 0,
+                last_sync_at: None,
+                scopes: vec![s_parent.clone(), s_child.clone()],
+                last_error: None,
+            }],
+        };
+        save_manifest(&root, &manifest).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r1 = run_sync_impl(&root, "kb-1", "op-1", &cancel, None).unwrap();
+        assert_eq!(r1.added, 1);
+        assert_eq!(r1.generation, 1);
+
+        let snap = load_snapshot(&root, "kb-1", 1).unwrap();
+        assert_eq!(snap.sources.len(), 1);
+        assert_eq!(snap.sources[0].scope_ids.len(), 2);
+
+        // 模拟移除子目录 scope：文件仍属于父目录 scope，应保留
+        let mut m2 = load_manifest(&root).unwrap();
+        m2.bases[0].scopes.retain(|s| s.id != s_child.id);
+        save_manifest(&root, &m2).unwrap();
+        let r2 = run_sync_impl(&root, "kb-1", "op-2", &cancel, None).unwrap();
+        assert_eq!(r2.removed, 0);
+        let snap2 = load_snapshot(&root, "kb-1", r2.generation).unwrap();
+        assert_eq!(snap2.sources.len(), 1);
+        assert_eq!(snap2.sources[0].scope_ids, vec![s_parent.id]);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn unchanged_file_resync_keeps_generation_and_cancel_discards() {
+        let work = temp_dir("sync");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("note.md"), "# 笔记\nRust 本地知识库检索验证").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-2".into(),
+                    name: "笔记库".into(),
+                    status: "draft".into(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let sync_started = Instant::now();
+        let r1 = run_sync_impl(&root, "kb-2", "op-1", &cancel, None).unwrap();
+        eprintln!("KB_BASELINE_SYNC_MS={}", sync_started.elapsed().as_millis());
+        assert_eq!(r1.generation, 1);
+
+        // 未变更重同步：不递增代际
+        let r2 = run_sync_impl(&root, "kb-2", "op-2", &cancel, None).unwrap();
+        assert_eq!(r2.generation, 1);
+
+        // 取消态：不发布新代际
+        fs::write(docs.join("note.md"), "# 笔记\n新内容").unwrap();
+        let cancel_on = AtomicBool::new(true);
+        let r3 = run_sync_impl(&root, "kb-2", "op-3", &cancel_on, None).unwrap();
+        assert_eq!(r3.status, "cancelled");
+        assert_eq!(r3.generation, 1);
+
+        // 检索命中与回链校验
+        let query_started = Instant::now();
+        let q = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "知识库检索".into(),
+                base_ids: vec!["kb-2".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        eprintln!("KB_BASELINE_QUERY_MS={}", query_started.elapsed().as_millis());
+        assert!(!q.hits.is_empty());
+        assert_eq!(q.hits[0].citation_id, "K1");
+
+        // 源文件已改，resolve 应返回 stale
+        let res = resolve_impl(&root, &q.hits[0].source_id, &q.hits[0].revision).unwrap();
+        assert_eq!(res.status, "stale");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_skipped() {
+        let work = temp_dir("symlink");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        let secret = work.join("secret.md");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(&secret, "# Secret\n绝密内容").unwrap();
+        std::os::unix::fs::symlink(&secret, docs.join("escape.md")).unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-sym".into(),
+                    name: "符号链接测试".into(),
+                    status: "draft".into(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r = run_sync_impl(&root, "kb-sym", "op-1", &cancel, None).unwrap();
+        assert_eq!(r.added, 0);
+        assert!(r.skipped_sources.iter().any(|s| s.reason == "SYMLINK_SKIPPED"));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+}

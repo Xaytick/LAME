@@ -18,7 +18,7 @@ const module_ = { exports: {} };
 new Function('module', 'exports', 'require', built.code)(module_, module_.exports, (id) => {
   throw new Error('unexpected require: ' + id);
 });
-const { contentSignature, parseEdits, applyEdits, fencesBalanced, cleanOutput } = module_.exports;
+const { contentSignature, parseEdits, applyEdits, fencesBalanced, cleanOutput, buildUserMessage } = module_.exports;
 
 // citations.js 纯函数模块：同样用 esbuild transform 加载，避免 ESM 警告
 const citeSrc = fs.readFileSync(path.join(root, 'src/app/citations.js'), 'utf8');
@@ -27,12 +27,30 @@ const citeModule = { exports: {} };
 new Function('module', 'exports', 'require', citeBuilt.code)(citeModule, citeModule.exports, () => {
   throw new Error('unexpected require');
 });
-const { extractCitations, linkCitationMarks } = citeModule.exports;
+const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, splitKnowledgeMarks } = citeModule.exports;
 const tokenSrc = fs.readFileSync(path.join(root, 'src/app/token-budget.js'), 'utf8');
 const tokenBuilt = await esbuild.transform(tokenSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const tokenModule = { exports: {} };
 new Function('module', 'exports', 'require', tokenBuilt.code)(tokenModule, tokenModule.exports, () => { throw new Error('unexpected require'); });
-const { estimateTokens, outputBudget, selectHistory } = tokenModule.exports;
+const { estimateTokens, outputBudget, selectHistory, allocateContextBudgets, trimTextToTokens } = tokenModule.exports;
+
+// context-builder.js：把 ./token-budget.js 映射为内存里已加载的 tokenModule
+const ctxSrc = fs.readFileSync(path.join(root, 'src/app/context-builder.js'), 'utf8');
+const ctxBuilt = await esbuild.transform(ctxSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+const ctxModule = { exports: {} };
+new Function('module', 'exports', 'require', ctxBuilt.code)(ctxModule, ctxModule.exports, (id) => {
+  if (id === './token-budget.js') return tokenModule.exports;
+  throw new Error('unexpected require: ' + id);
+});
+const { buildContext } = ctxModule.exports;
+
+const kpSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-path.js'), 'utf8');
+const kpBuilt = await esbuild.transform(kpSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+const kpModule = { exports: {} };
+new Function('module', 'exports', 'require', kpBuilt.code)(kpModule, kpModule.exports, () => {
+  throw new Error('unexpected require');
+});
+const { scopeMatchesPath, scopeRootWithin } = kpModule.exports;
 
 let passed = 0;
 function test(name, fn) {
@@ -174,6 +192,90 @@ test('历史按预算保留最近消息', () => {
   const kept = selectHistory(history, 100);
   assert.ok(kept.length >= 1);
   assert.equal(kept[kept.length - 1].content, '新问题');
+});
+
+console.log('\nknowledge citations / context-builder — 知识库引用与上下文预算');
+test('normalizeKnowledgeHits 去重并过滤非法条目', () => {
+  const norm = normalizeKnowledgeHits([
+    { citationId: 'K1', sourceId: 'src-1', title: 'Doc A', displayPath: 'a.md', lineRange: [1, 10] },
+    { citationId: 'k1', sourceId: 'src-2', title: 'Duplicate' },
+    { citationId: 'bad', sourceId: 'src-3' },
+  ]);
+  assert.equal(norm.length, 1);
+  assert.equal(norm[0].citationId, 'K1');
+});
+
+test('splitKnowledgeMarks 只识别有效编号，忽略伪造 [K99] 且不冲突 [1]', () => {
+  const valid = new Set(['K1', 'K2']);
+  const parts = splitKnowledgeMarks('参考[K1, K2]和联网[1]以及伪造[K99]。', valid);
+  assert.deepEqual(
+    parts.filter((p) => p.type === 'kb').map((p) => p.id),
+    ['K1', 'K2']
+  );
+  assert.ok(parts.some((p) => p.type === 'text' && p.value.includes('[1]')));
+  assert.ok(parts.some((p) => p.type === 'text' && p.value.includes('[K99]')));
+});
+
+test('buildContext 无知识命中时不注入知识块，保持原上下文行为', () => {
+  const res = buildContext({
+    currentDoc: { path: '/tmp/a.md', name: 'a.md', doc: '# Hello\nWorld' },
+    knowledgeHits: [],
+    history: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(res.usedSources.length, 0);
+  assert.ok(!res.ctxText.includes('只读参考资料'));
+  assert.ok(res.ctxText.includes('1|# Hello'));
+});
+
+test('buildContext 知识命中按预算裁剪，仅实际注入条目进 usedSources', () => {
+  const hits = [
+    { citationId: 'K1', sourceId: 's1', displayPath: 'a.md', lineRange: [1, 5], excerpt: '短摘要一' },
+    { citationId: 'K2', sourceId: 's2', displayPath: 'b.md', lineRange: [10, 20], excerpt: '长'.repeat(600) },
+  ];
+  const res = buildContext({
+    currentDoc: { path: '/tmp/a.md', name: 'a.md', doc: '# Doc' },
+    knowledgeHits: hits,
+    budget: { totalBudget: 2200, kbBudget: 120 },
+  });
+  assert.equal(res.usedSources.length, 1);
+  assert.equal(res.usedSources[0].citationId, 'K1');
+  assert.ok(res.droppedSections.includes('knowledge:1'));
+  assert.ok(res.ctxText.includes('【只读参考资料'));
+});
+
+test('allocateContextBudgets 关闭知识库时分配 0 知识配额', () => {
+  const bOff = allocateContextBudgets({ hasKnowledge: false });
+  const bOn = allocateContextBudgets({ hasKnowledge: true });
+  assert.equal(bOff.knowledge, 0);
+  assert.ok(bOn.knowledge > 0 && bOn.knowledge <= 2400);
+  assert.equal(trimTextToTokens('一二三四五六七八九十', 4).truncated, true);
+});
+
+console.log('\nknowledge path / template context — 自动更新与模板编辑接入');
+test('scopeMatchesPath 区分文件范围与目录范围', () => {
+  assert.equal(scopeMatchesPath({ kind: 'file', canonicalRoot: '/tmp/A.md' }, '/tmp/A.md'), true);
+  assert.equal(scopeMatchesPath({ kind: 'file', canonicalRoot: '/tmp/A.md' }, '/tmp/A.md/b'), false);
+  assert.equal(scopeMatchesPath({ kind: 'dir', canonicalRoot: '/tmp/docs' }, '/tmp/docs/sub/a.md'), true);
+  assert.equal(scopeMatchesPath({ kind: 'dir', canonicalRoot: '/tmp/docs' }, '/tmp/other/a.md'), false);
+  assert.equal(scopeMatchesPath({ kind: 'dir', canonicalRoot: '/tmp/docs' }, '/tmp/docs-old/a.md'), false);
+});
+test('scopeRootWithin 只匹配位于给定工作区内的来源', () => {
+  assert.equal(scopeRootWithin({ kind: 'dir', canonicalRoot: '/tmp/ws/docs' }, '/tmp/ws'), true);
+  assert.equal(scopeRootWithin({ kind: 'dir', canonicalRoot: '/tmp/other' }, '/tmp/ws'), false);
+});
+test('buildUserMessage 注入只读知识资料且不改写补丁协议', () => {
+  const msg = buildUserMessage({
+    task: '改写标题',
+    docLines: ['# 旧标题', '正文'],
+    fromLine: 1,
+    toLine: 2,
+    isSelection: false,
+    knowledgeContext: '[K1] 风格指南：标题用名词短语',
+  });
+  assert.ok(msg.includes('【只读参考资料】'));
+  assert.ok(msg.includes('[K1] 风格指南'));
+  assert.ok(msg.includes('REPLACE/DELETE/INSERT') === false);
+  assert.ok(msg.includes('按约定格式输出编辑指令，最后写 END。'));
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));
