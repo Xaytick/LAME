@@ -27,7 +27,7 @@ const citeModule = { exports: {} };
 new Function('module', 'exports', 'require', citeBuilt.code)(citeModule, citeModule.exports, () => {
   throw new Error('unexpected require');
 });
-const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, splitKnowledgeMarks } = citeModule.exports;
+const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, splitKnowledgeMarks } = citeModule.exports;
 const tokenSrc = fs.readFileSync(path.join(root, 'src/app/token-budget.js'), 'utf8');
 const tokenBuilt = await esbuild.transform(tokenSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const tokenModule = { exports: {} };
@@ -197,12 +197,26 @@ test('历史按预算保留最近消息', () => {
 console.log('\nknowledge citations / context-builder — 知识库引用与上下文预算');
 test('normalizeKnowledgeHits 去重并过滤非法条目', () => {
   const norm = normalizeKnowledgeHits([
-    { citationId: 'K1', sourceId: 'src-1', title: 'Doc A', displayPath: 'a.md', lineRange: [1, 10] },
+    { citationId: 'K1', sourceId: 'src-1', title: 'Doc A', displayPath: 'a.md', lineRange: [1, 10], noteId: 'nt-abc', anchorHash: 'h1', matchedTerms: ['知识库', '锚点'] },
     { citationId: 'k1', sourceId: 'src-2', title: 'Duplicate' },
     { citationId: 'bad', sourceId: 'src-3' },
   ]);
   assert.equal(norm.length, 1);
   assert.equal(norm[0].citationId, 'K1');
+  assert.deepEqual(norm[0].matchedTerms, ['知识库', '锚点']);
+  assert.equal(norm[0].noteId, 'nt-abc');
+  assert.equal(norm[0].anchorHash, 'h1');
+});
+
+test('normalizeRelatedHits 去重并保留可回链字段', () => {
+  const related = normalizeRelatedHits([
+    { sourceId: 's1', noteId: 'nt-1', title: '同主题片段', displayPath: 'a.md', lineRange: [3, 8], reason: '同主题' },
+    { sourceId: 's1', noteId: 'nt-1', title: '重复', displayPath: 'a.md' },
+    { sourceId: 's2', noteId: '', title: '无效' },
+  ]);
+  assert.equal(related.length, 1);
+  assert.equal(related[0].noteId, 'nt-1');
+  assert.equal(related[0].reason, '同主题');
 });
 
 test('splitKnowledgeMarks 只识别有效编号，忽略伪造 [K99] 且不冲突 [1]', () => {

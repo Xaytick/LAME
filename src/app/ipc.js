@@ -51,15 +51,22 @@ export const historyStoragePath = () => call('history_storage_path');
 
 /* ------------------------------------------------------------------ 知识库 */
 export const knowledgeList = () => call('knowledge_list');
-export const knowledgeCreate = (name, sources = []) => call('knowledge_create', { name, sources });
-export const knowledgeUpdate = (baseId, name) => call('knowledge_update', { baseId, name });
+export const knowledgeCreate = (name, sources = [], usageStatus = null) => call('knowledge_create', { name, sources, usageStatus });
+export const knowledgeUpdate = (baseId, name, usageStatus = null) => call('knowledge_update', { baseId, name, usageStatus });
 export const knowledgeDelete = (baseId) => call('knowledge_delete', { baseId });
 export const knowledgeClearAll = () => call('knowledge_clear_all');
 export const knowledgeAddSources = (baseId, sources) => call('knowledge_add_sources', { baseId, sources });
 export const knowledgeRemoveSource = (baseId, scopeId) => call('knowledge_remove_source', { baseId, scopeId });
 export const knowledgeSync = (baseId, operationId = null) => call('knowledge_sync', { baseId, operationId });
 export const knowledgeQuery = (input) => call('knowledge_query', { input });
-export const knowledgeResolve = (sourceId, revision = '') => call('knowledge_resolve', { sourceId, revision });
+export const knowledgeResolve = (sourceId, revision = '', options = {}) => call('knowledge_resolve', {
+  sourceId,
+  revision,
+  noteId: options.noteId || null,
+  anchorHash: options.anchorHash || null,
+  line: options.line ?? null,
+});
+export const knowledgeFeedback = (noteId, action) => call('knowledge_feedback', { noteId, action });
 export const knowledgeCancel = (operationId) => call('knowledge_cancel', { operationId });
 
 /* ------------------------------------------------------------------ 其他 */

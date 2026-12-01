@@ -84,11 +84,39 @@ export function normalizeKnowledgeHits(hits) {
       baseId: String(h.baseId || ''),
       sourceId: sid,
       revision: String(h.revision || ''),
+      noteId: String(h.noteId || ''),
+      anchorTitle: String(h.anchorTitle || ''),
+      anchorHash: String(h.anchorHash || ''),
       title: cleanTitle(h.title) || cleanTitle(h.displayPath) || cid,
       displayPath: String(h.displayPath || ''),
       lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
       freshness: h.freshness === 'stale' ? 'stale' : 'fresh',
+      matchedTerms: Array.isArray(h.matchedTerms) ? h.matchedTerms.slice(0, 6).map((x) => String(x)) : [],
     });
+  }
+  return out;
+}
+
+/** 规范化相关片段：只保留可回链的最小字段，最多 6 条。 */
+export function normalizeRelatedHits(hits) {
+  const out = [];
+  const seen = new Set();
+  for (const h of Array.isArray(hits) ? hits : []) {
+    if (!h || typeof h !== 'object') continue;
+    const noteId = String(h.noteId || '').trim();
+    const sourceId = String(h.sourceId || '').trim();
+    if (!noteId || !sourceId || seen.has(noteId)) continue;
+    seen.add(noteId);
+    out.push({
+      sourceId,
+      noteId,
+      title: cleanTitle(h.title) || cleanTitle(h.displayPath) || noteId,
+      displayPath: String(h.displayPath || ''),
+      anchorTitle: String(h.anchorTitle || ''),
+      lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
+      reason: String(h.reason || ''),
+    });
+    if (out.length >= 6) break;
   }
   return out;
 }

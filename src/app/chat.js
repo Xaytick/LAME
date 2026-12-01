@@ -14,7 +14,7 @@ import { createAgentEdit } from './agent-edit.js';
 import { buildDiffView } from './diff-view.js';
 import { getModels, onModelsChange } from './model-list.js';
 import { parseEdits, applyEdits, fencesBalanced, contentSignature } from './agent.js';
-import { extractCitations, linkCitationMarks, normalizeKnowledgeHits, annotateKnowledgeMarks } from './citations.js';
+import { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, annotateKnowledgeMarks } from './citations.js';
 import { estimateTokens, outputBudget, DEFAULT_KB_BUDGET } from './token-budget.js';
 import { buildContext } from './context-builder.js';
 import { t as tr } from './i18n.js';
@@ -548,6 +548,12 @@ function numberedLines(lines, startNo) {
         line.className = 'cs-line';
         line.textContent = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
         btn.append(idx, ttl, line);
+        if (Array.isArray(c.matchedTerms) && c.matchedTerms.length) {
+          const mt = document.createElement('span');
+          mt.className = 'cs-match';
+          mt.textContent = tr('chat.kbMatched', { terms: c.matchedTerms.slice(0, 3).join('、') });
+          btn.appendChild(mt);
+        }
         if (c.freshness === 'stale') {
           const st = document.createElement('span');
           st.className = 'cs-stale';
@@ -556,8 +562,59 @@ function numberedLines(lines, startNo) {
         }
         btn.addEventListener('click', () => openKbCitation(c));
         list.appendChild(btn);
+        const copy = document.createElement('button');
+        copy.type = 'button';
+        copy.className = 'mini-btn kb-copy-cite';
+        copy.textContent = tr('chat.kbCopyCitation');
+        copy.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyKbCitation(c);
+        });
+        list.appendChild(copy);
+        if (knowledgeService && c.noteId) {
+          const useful = document.createElement('button');
+          useful.type = 'button';
+          useful.className = 'mini-btn kb-feedback';
+          useful.textContent = tr('chat.kbUseful');
+          useful.addEventListener('click', (e) => {
+            e.stopPropagation();
+            knowledgeService.feedback(c.noteId, 'useful').then(() => toast(tr('chat.kbFeedbackSaved'))).catch(() => {});
+          });
+          const irrelevant = document.createElement('button');
+          irrelevant.type = 'button';
+          irrelevant.className = 'mini-btn kb-feedback';
+          irrelevant.textContent = tr('chat.kbIrrelevant');
+          irrelevant.addEventListener('click', (e) => {
+            e.stopPropagation();
+            knowledgeService.feedback(c.noteId, 'irrelevant').then(() => toast(tr('chat.kbFeedbackSaved'))).catch(() => {});
+          });
+          list.append(useful, irrelevant);
+        }
       }
       src.appendChild(list);
+      if (Array.isArray(msg.kbRelated) && msg.kbRelated.length) {
+        const rel = document.createElement('div');
+        rel.className = 'kb-related';
+        const relLabel = document.createElement('div');
+        relLabel.className = 'chat-sources-label';
+        relLabel.textContent = tr('chat.kbRelated');
+        rel.appendChild(relLabel);
+        for (const r of msg.kbRelated) {
+          const rb = document.createElement('button');
+          rb.type = 'button';
+          rb.className = 'kb-related-item';
+          rb.title = `${r.displayPath || r.title} · ${r.reason}`;
+          rb.textContent = `${r.title}${r.reason ? ` · ${r.reason}` : ''}`;
+          rb.addEventListener('click', () => openKbCitation({
+            sourceId: r.sourceId,
+            noteId: r.noteId,
+            displayPath: r.displayPath,
+            lineRange: r.lineRange,
+          }));
+          rel.appendChild(rb);
+        }
+        src.appendChild(rel);
+      }
       body.appendChild(src);
     }
 
@@ -936,15 +993,34 @@ function numberedLines(lines, startNo) {
     if (paths.length) await addPaths(paths);
   }
 
+  async function copyKbCitation(cite) {
+    if (!cite) return;
+    const title = String(cite.title || cite.displayPath || '知识资料').replace(/[\[\]]/g, '');
+    const file = String(cite.displayPath || '').trim().replace(/\s+/g, '%20');
+    const anchor = String(cite.anchorTitle || '').trim();
+    const target = `${file}${anchor ? `#${encodeURIComponent(anchor)}` : ''}`;
+    const markdown = `[${title}](${target})`;
+    try {
+      await navigator.clipboard.writeText(markdown);
+      toast(tr('chat.kbCitationCopied'));
+    } catch (_) {
+      toast(tr('chat.kbCitationCopyFailed'), { error: true });
+    }
+  }
+
   async function openKbCitation(cite) {
     if (!knowledgeService || !cite || !cite.sourceId) return;
     try {
-      const res = await knowledgeService.resolve(cite.sourceId, cite.revision || '');
+      const startLine = Array.isArray(cite.lineRange) ? Number(cite.lineRange[0] || 0) : 0;
+      const res = await knowledgeService.resolve(cite.sourceId, cite.revision || '', {
+        noteId: cite.noteId || '',
+        anchorHash: cite.anchorHash || '',
+        line: startLine,
+      });
       if (res.status === 'unavailable' || !res.path) {
         toast(res.message || tr('chat.kbFailedTag'), { error: true });
         return;
       }
-      const startLine = Array.isArray(cite.lineRange) ? Number(cite.lineRange[0] || 0) : 0;
       if (res.status === 'stale') {
         toast(tr('chat.kbStaleWarn'), { duration: 4000 });
         if (onOpenPath) await onOpenPath(res.path, { line: 0 });
@@ -953,7 +1029,9 @@ function numberedLines(lines, startNo) {
       if (isPathDirty && isPathDirty(res.path)) {
         toast(tr('chat.kbDirtyWarn'), { duration: 4000 });
       }
-      if (onOpenPath) await onOpenPath(res.path, { line: startLine });
+      const targetLine = Number.isInteger(res.line) ? res.line : startLine;
+      if (res.message && /锚点/.test(res.message)) toast(res.message, { duration: 3000 });
+      if (onOpenPath) await onOpenPath(res.path, { line: targetLine });
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
     }
@@ -1089,6 +1167,7 @@ function numberedLines(lines, startNo) {
     try {
       const selectedKbIds = knowledgeService ? knowledgeService.getSelectedIds() : [];
       let kbHits = [];
+      let kbRelated = [];
       let kbState = 'off';
       let kbError = '';
       let kbTrace = null;
@@ -1114,6 +1193,7 @@ function numberedLines(lines, startNo) {
             return;
           }
           kbHits = Array.isArray(kbRes.hits) ? kbRes.hits : [];
+          kbRelated = normalizeRelatedHits(kbRes.relatedHits);
           kbState = kbRes.status || (kbHits.length ? 'ok' : 'empty');
           kbTrace = {
             traceId: kbRes.traceId || `tr-${turnId}`,
@@ -1276,6 +1356,7 @@ function numberedLines(lines, startNo) {
         }
         const normKb = normalizeKnowledgeHits(ctxBuilt.usedSources);
         if (normKb.length) assistantMsg.kbCitations = normKb;
+        if (kbRelated.length) assistantMsg.kbRelated = kbRelated;
       }
       userMsg.status = res.cancelled ? 'stopped' : 'sent';
       userMsg.attachments.forEach((a) => (a.status = res.cancelled ? 'ready' : 'sent'));

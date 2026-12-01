@@ -255,6 +255,27 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
           toolbar.appendChild(addWsBtn);
         }
 
+        const usageSel = document.createElement('select');
+        usageSel.className = 'mini-select';
+        usageSel.title = tr('kb.usageTitle');
+        for (const value of ['enabled', 'disabled', 'archived']) {
+          const opt = document.createElement('option');
+          opt.value = value;
+          opt.textContent = tr(`kb.usage.${value}`);
+          usageSel.appendChild(opt);
+        }
+        usageSel.value = base.usageStatus || 'enabled';
+        usageSel.addEventListener('change', async () => {
+          try {
+            await knowledgeService.setUsageStatus(base.id, usageSel.value);
+            toast(tr('kb.usageUpdated'));
+          } catch (e) {
+            usageSel.value = base.usageStatus || 'enabled';
+            toast(ipc.describeError(e), { error: true });
+          }
+        });
+        toolbar.appendChild(usageSel);
+
         const delBtn = document.createElement('button');
         delBtn.className = 'mini-btn danger';
         delBtn.textContent = tr('delete');

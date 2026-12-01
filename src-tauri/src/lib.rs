@@ -909,6 +909,7 @@ pub fn run() {
             knowledge::knowledge_sync,
             knowledge::knowledge_query,
             knowledge::knowledge_resolve,
+            knowledge::knowledge_feedback,
             knowledge::knowledge_cancel,
         ])
         .run(tauri::generate_context!())

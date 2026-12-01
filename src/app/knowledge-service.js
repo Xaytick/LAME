@@ -129,6 +129,17 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     return updated;
   }
 
+  async function setUsageStatus(baseId, usageStatus) {
+    const updated = await ipc.knowledgeUpdate(baseId, (bases.find((b) => b.id === baseId) || {}).name || '', usageStatus);
+    await refresh();
+    return updated;
+  }
+
+  async function feedback(noteId, action) {
+    if (!noteId) return;
+    await ipc.knowledgeFeedback(noteId, action);
+  }
+
   async function deleteBase(baseId) {
     await ipc.knowledgeDelete(baseId);
     await refresh();
@@ -222,8 +233,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     });
   }
 
-  async function resolve(sourceId, revision = '') {
-    return ipc.knowledgeResolve(sourceId, revision);
+  async function resolve(sourceId, revision = '', options = {}) {
+    return ipc.knowledgeResolve(sourceId, revision, options);
   }
 
   async function clearAll() {
@@ -245,6 +256,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     markDisclosed,
     createBase,
     renameBase,
+    setUsageStatus,
+    feedback,
     deleteBase,
     addSources,
     removeSource,
