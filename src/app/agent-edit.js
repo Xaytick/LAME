@@ -246,6 +246,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
             tokenBudget: DEFAULT_KB_BUDGET,
             operationId: activeKbOpId,
           });
+          if (genSeq !== generationSeq || kbRes.status === 'cancelled') return;
           const built = buildKnowledgeReference(kbRes.hits || [], DEFAULT_KB_BUDGET);
           knowledgeContext = built.text;
           usedKnowledgeCount = (built.usedSources || []).length;

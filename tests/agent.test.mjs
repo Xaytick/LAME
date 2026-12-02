@@ -216,14 +216,19 @@ test('normalizeKnowledgeHits 去重并过滤非法条目', () => {
   assert.equal(norm[0].anchorHash, 'h1');
 });
 
-test('normalizeRelatedHits 去重并保留可回链字段', () => {
+test('normalizeRelatedHits 去重、保留可回链字段并限制最多 3 条', () => {
   const related = normalizeRelatedHits([
-    { sourceId: 's1', noteId: 'nt-1', title: '同主题片段', displayPath: 'a.md', lineRange: [3, 8], reason: '同主题' },
-    { sourceId: 's1', noteId: 'nt-1', title: '重复', displayPath: 'a.md' },
+    { sourceId: 's1', revision: 'r1', noteId: 'nt-1', anchorHash: 'h1', title: '同主题片段', displayPath: 'a.md', lineRange: [3, 8], reason: '同主题' },
+    { sourceId: 's1', revision: 'r1', noteId: 'nt-1', anchorHash: 'h1', title: '重复', displayPath: 'a.md' },
+    { sourceId: 's2', revision: 'r2', noteId: 'nt-2', anchorHash: 'h2', title: '片段二', displayPath: 'b.md' },
+    { sourceId: 's3', revision: 'r3', noteId: 'nt-3', anchorHash: 'h3', title: '片段三', displayPath: 'c.md' },
+    { sourceId: 's4', revision: 'r4', noteId: 'nt-4', anchorHash: 'h4', title: '片段四', displayPath: 'd.md' },
     { sourceId: 's2', noteId: '', title: '无效' },
   ]);
-  assert.equal(related.length, 1);
+  assert.equal(related.length, 3);
   assert.equal(related[0].noteId, 'nt-1');
+  assert.equal(related[0].revision, 'r1');
+  assert.equal(related[0].anchorHash, 'h1');
   assert.equal(related[0].reason, '同主题');
 });
 
@@ -301,14 +306,15 @@ test('buildUserMessage 注入只读知识资料且不改写补丁协议', () => 
 });
 
 console.log('\nknowledge browser — 内容清单与三栏浏览');
-test('normalizeInventory 保留来源、标题、片段与新鲜度', () => {
+test('normalizeInventory 保留来源、标题、片段、锚点哈希与新鲜度', () => {
   const inv = normalizeInventory({
     base: { name: 'KB', generation: 2, status: 'ready' },
     sources: [{ id: 's1', displayName: 'a.md', freshness: 'fresh', chunkCount: 1, headings: [{ title: '标题', lineStart: 3, chunkCount: 1 }] }],
-    chunks: [{ noteId: 'nt-1', sourceId: 's1', title: 'a.md · 标题', headingPath: '标题', anchorTitle: '标题', excerpt: '正文', lineRange: [3, 8] }],
+    chunks: [{ noteId: 'nt-1', sourceId: 's1', title: 'a.md · 标题', headingPath: '标题', anchorTitle: '标题', anchorHash: 'ah-123', excerpt: '正文', lineRange: [3, 8] }],
   });
   assert.equal(inv.sources.length, 1);
   assert.equal(inv.sources[0].headings[0].title, '标题');
+  assert.equal(inv.chunks[0].anchorHash, 'ah-123');
   assert.equal(inv.chunks[0].freshness, 'fresh');
   assert.deepEqual(inv.chunks[0].lineRange, [3, 8]);
 });

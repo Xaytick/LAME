@@ -34,6 +34,7 @@ export function normalizeInventory(raw) {
     title: String(c.title || ''),
     headingPath: String(c.headingPath || ''),
     anchorTitle: String(c.anchorTitle || ''),
+    anchorHash: String(c.anchorHash || ''),
     excerpt: String(c.excerpt || ''),
     lineRange: Array.isArray(c.lineRange) ? c.lineRange.map(Number) : [1, 1],
     freshness: String(c.freshness || sourceMap.get(String(c.sourceId || ''))?.freshness || 'fresh'),
@@ -101,9 +102,13 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
   function filteredChunks() {
     const q = search.value.trim().toLowerCase();
     const fresh = freshness.value;
+    const sourceById = new Map(inventory.sources.map((s) => [s.id, s]));
     return inventory.chunks.filter((c) => {
       if (selectedSourceId && c.sourceId !== selectedSourceId) return false;
-      if (selectedHeading && c.headingPath !== selectedHeading) return false;
+      if (selectedHeading) {
+        const effectiveHeading = c.headingPath || sourceById.get(c.sourceId)?.displayName || '';
+        if (effectiveHeading !== selectedHeading) return false;
+      }
       if (fresh !== 'all' && c.freshness !== fresh) return false;
       if (q && !`${c.title}\n${c.headingPath}\n${c.excerpt}`.toLowerCase().includes(q)) return false;
       return true;
@@ -131,6 +136,7 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
       selectedHeading = '';
       renderTree();
       renderList();
+      renderPreview();
     });
     tree.appendChild(allBtn);
 
@@ -148,6 +154,7 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
         selectedHeading = '';
         renderTree();
         renderList();
+        renderPreview();
       });
       tree.appendChild(row);
 
@@ -164,6 +171,7 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
             selectedHeading = selectedHeading === heading.title ? '' : heading.title;
             renderTree();
             renderList();
+            renderPreview();
           });
           tree.appendChild(headingBtn);
         }
@@ -234,11 +242,16 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
     try {
       const res = await knowledgeService.resolve(chunk.sourceId, '', {
         noteId: chunk.noteId,
-        anchorHash: chunk.anchorTitle,
+        anchorHash: chunk.anchorHash || '',
         line: chunk.lineRange[0],
       });
       if (!res.path || res.status === 'unavailable') {
         toast(res.message || tr('kbBrowser.openFailed'), { error: true });
+        return;
+      }
+      if (res.status === 'stale') {
+        toast(res.message || tr('chat.kbStaleWarn'), { duration: 4000 });
+        if (onOpenPath) await onOpenPath(res.path, { line: 0 });
         return;
       }
       if (onOpenPath) await onOpenPath(res.path, { line: Number.isInteger(res.line) ? res.line : chunk.lineRange[0] });
@@ -250,7 +263,7 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
   async function copyCitation(chunk, source) {
     const title = (chunk.title || source?.displayName || '').replace(/[\[\]]/g, '');
     const file = String(source?.displayName || '').replace(/\s+/g, '%20');
-    const anchor = String(chunk.anchorTitle || '').trim();
+    const anchor = String(chunk.anchorTitle || '').split(' / ').pop().trim();
     const md = `[${title}](${file}${anchor ? `#${encodeURIComponent(anchor)}` : ''})`;
     try {
       await navigator.clipboard.writeText(md);

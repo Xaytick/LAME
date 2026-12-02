@@ -42,15 +42,19 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     }
   }
 
+  function isBaseEnabled(b) {
+    return Boolean(b) && (!b.usageStatus || b.usageStatus === 'enabled');
+  }
+
   function getSelectedIds() {
     const raw = selectedByWs[wsKey()];
     if (!Array.isArray(raw)) return [];
-    const valid = new Set(bases.map((b) => b.id));
+    const valid = new Set(bases.filter(isBaseEnabled).map((b) => b.id));
     return raw.filter((id) => valid.has(id));
   }
 
   function setSelectedIds(ids) {
-    const valid = new Set(bases.map((b) => b.id));
+    const valid = new Set(bases.filter(isBaseEnabled).map((b) => b.id));
     const clean = Array.from(new Set((Array.isArray(ids) ? ids : []).filter((id) => valid.has(id))));
     selectedByWs[wsKey()] = clean;
     saveMap(SELECTED_KEY, selectedByWs);
@@ -131,6 +135,16 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
 
   async function setUsageStatus(baseId, usageStatus) {
     const updated = await ipc.knowledgeUpdate(baseId, (bases.find((b) => b.id === baseId) || {}).name || '', usageStatus);
+    if (usageStatus !== 'enabled') {
+      let changed = false;
+      for (const [k, list] of Object.entries(selectedByWs)) {
+        if (Array.isArray(list) && list.includes(baseId)) {
+          selectedByWs[k] = list.filter((id) => id !== baseId);
+          changed = true;
+        }
+      }
+      if (changed) saveMap(SELECTED_KEY, selectedByWs);
+    }
     await refresh();
     return updated;
   }
@@ -191,6 +205,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
       pendingPaths.clear();
       await refresh();
       for (const base of bases) {
+        if (!isBaseEnabled(base)) continue;
         const scopes = Array.isArray(base.scopes) ? base.scopes : [];
         if (scopes.some((scope) => paths.some((p) => scopeMatchesPath(scope, p) || scopeRootWithin(scope, p)))) {
           await syncBaseQuiet(base.id);
@@ -207,6 +222,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
       if (!ws) return;
       await refresh();
       for (const base of bases) {
+        if (!isBaseEnabled(base)) continue;
         const scopes = Array.isArray(base.scopes) ? base.scopes : [];
         if (scopes.some((scope) => scopeRootWithin(scope, ws))) {
           await syncBaseQuiet(base.id);

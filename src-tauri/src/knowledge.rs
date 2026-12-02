@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
@@ -30,7 +30,8 @@ const ENABLE_CJK_SINGLE_FALLBACK: bool = false;
 const STOPWORDS: &[&str] = &[
     "的", "了", "是", "在", "我", "有", "和", "就", "不", "人", "都", "一", "个", "上", "也",
     "很", "到", "说", "要", "去", "你", "会", "着", "没", "看", "好", "自", "己", "这", "那",
-    "与", "等", "及", "或", "一个", "什么", "怎么", "可以", "是否", "the", "and", "for", "with",
+    "与", "等", "及", "或", "一个", "什么", "怎么", "可以", "是否", "如何", "为什么", "哪些",
+    "请问", "一下", "介绍", "说明", "the", "and", "for", "with",
     "this", "that", "not", "you", "are", "was", "were", "from", "have", "has", "had",
 ];
 
@@ -174,7 +175,10 @@ pub struct SkippedSource {
 #[serde(rename_all = "camelCase")]
 pub struct RelatedHit {
     pub source_id: String,
+    pub revision: String,
     pub note_id: String,
+    pub anchor_title: String,
+    pub anchor_hash: String,
     pub title: String,
     pub display_path: String,
     pub line_range: [usize; 2],
@@ -210,6 +214,7 @@ pub struct InventoryChunk {
     pub title: String,
     pub heading_path: String,
     pub anchor_title: String,
+    pub anchor_hash: String,
     pub excerpt: String,
     pub line_range: [usize; 2],
     pub freshness: String,
@@ -279,7 +284,7 @@ pub struct KnowledgeQueryInput {
 // ---------------------------------------------------------------- 运行时状态
 
 pub struct KnowledgeState {
-    pub manifest_lock: Mutex<()>,
+    pub manifest_lock: Arc<Mutex<()>>,
     pub feedback_lock: Mutex<()>,
     pub active_syncs: Mutex<HashSet<String>>,
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -288,7 +293,7 @@ pub struct KnowledgeState {
 impl Default for KnowledgeState {
     fn default() -> Self {
         Self {
-            manifest_lock: Mutex::new(()),
+            manifest_lock: Arc::new(Mutex::new(())),
             feedback_lock: Mutex::new(()),
             active_syncs: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
@@ -416,12 +421,15 @@ fn snapshot_path(root: &Path, base_id: &str, generation: u64) -> PathBuf {
     base_dir(root, base_id).join(format!("gen-{}.json", generation))
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| knowledge_err("WRITE_FAILED", "Io", "", &e.to_string(), true))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", now_ms()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{}", now_ms(), seq));
     fs::write(&tmp, bytes)
         .map_err(|e| knowledge_err("WRITE_FAILED", "Io", "", &e.to_string(), true))?;
     fs::rename(&tmp, path).map_err(|e| {
@@ -644,12 +652,12 @@ fn push_windowed_chunks(
     lines: &[&str],
     start_line_1: usize,
     heading_path: &str,
+    ordinal: &mut usize,
 ) {
     if lines.is_empty() {
         return;
     }
     let (anchor_title, anchor_hash) = chunk_anchor(lines, heading_path);
-    let mut ordinal = 0usize;
     let mut idx = 0usize;
     while idx < lines.len() {
         let mut end = idx;
@@ -670,8 +678,8 @@ fn push_windowed_chunks(
             let ls = start_line_1 + idx;
             let le = start_line_1 + end - 1;
             let chunk_id = format!("ck-{}", &short_hash(&format!("{}:{}:{}-{}", source_id, revision, ls, le))[..14]);
-            let note_id = chunk_note_id(source_id, &anchor_title, &anchor_hash, ordinal);
-            ordinal += 1;
+            let note_id = chunk_note_id(source_id, &anchor_title, &anchor_hash, *ordinal);
+            *ordinal += 1;
             out.push(KnowledgeChunk {
                 chunk_id,
                 note_id,
@@ -712,7 +720,8 @@ pub fn chunk_text(
 
     let mut chunks = Vec::new();
     if !markdown {
-        push_windowed_chunks(&mut chunks, source_id, revision, &lines, 1, "");
+        let mut ordinal = 0usize;
+        push_windowed_chunks(&mut chunks, source_id, revision, &lines, 1, "", &mut ordinal);
         return chunks;
     }
 
@@ -852,6 +861,7 @@ fn flush_markdown_section(
         blocks.push((block_start, lines.len()));
     }
 
+    let mut ordinal = 0usize;
     let mut acc_start: Option<usize> = None;
     let mut acc_end = 0usize;
     let mut acc_chars = 0usize;
@@ -871,6 +881,7 @@ fn flush_markdown_section(
                 &lines[s..acc_end],
                 start_line_1 + s,
                 heading_path,
+                &mut ordinal,
             );
             acc_start = None;
             acc_chars = 0;
@@ -887,6 +898,7 @@ fn flush_markdown_section(
                 &lines[bs..be],
                 start_line_1 + bs,
                 heading_path,
+                &mut ordinal,
             );
         }
     }
@@ -898,6 +910,7 @@ fn flush_markdown_section(
             &lines[s..acc_end],
             start_line_1 + s,
             heading_path,
+            &mut ordinal,
         );
     }
 }
@@ -1107,28 +1120,40 @@ fn tokenize_query(q: &str) -> Vec<String> {
         buf.clear();
     };
     let flush_cjk = |chars: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-        let kept: Vec<char> = chars.iter().copied().filter(|c| !is_stop(&c.to_string())).collect();
-        if kept.len() == 1 {
-            let s: String = kept.iter().collect();
-            if ENABLE_CJK_SINGLE_FALLBACK && seen.insert(s.clone()) {
-                terms.push(s);
-            }
-        } else if kept.len() >= 2 {
-            for w in kept.windows(2) {
-                let bg: String = w.iter().collect();
-                if !is_stop(&bg) && seen.insert(bg.clone()) {
-                    terms.push(bg);
+        // 按单字停用词切段，避免跨越停用词把不相邻字拼成伪二元组（如“项目的配置”不应拼出“目配”）。
+        let mut run: Vec<char> = Vec::new();
+        let flush_run = |segment: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if segment.len() == 1 {
+                let s: String = segment.iter().collect();
+                if ENABLE_CJK_SINGLE_FALLBACK && seen.insert(s.clone()) {
+                    terms.push(s);
                 }
-            }
-            if ENABLE_CJK_SINGLE_FALLBACK {
-                for ch in kept.iter() {
-                    let s = ch.to_string();
-                    if seen.insert(s.clone()) {
-                        terms.push(s);
+            } else if segment.len() >= 2 {
+                for w in segment.windows(2) {
+                    let bg: String = w.iter().collect();
+                    if !is_stop(&bg) && seen.insert(bg.clone()) {
+                        terms.push(bg);
+                    }
+                }
+                if ENABLE_CJK_SINGLE_FALLBACK {
+                    for ch in segment.iter() {
+                        let s = ch.to_string();
+                        if seen.insert(s.clone()) {
+                            terms.push(s);
+                        }
                     }
                 }
             }
+            segment.clear();
+        };
+        for &ch in chars.iter() {
+            if is_stop(&ch.to_string()) {
+                flush_run(&mut run, terms, seen);
+            } else {
+                run.push(ch);
+            }
         }
+        flush_run(&mut run, terms, seen);
         chars.clear();
     };
 
@@ -1149,24 +1174,51 @@ fn tokenize_query(q: &str) -> Vec<String> {
     terms
 }
 
+fn count_term_matches(haystack: &str, term: &str, cap: usize) -> usize {
+    if term.is_empty() || cap == 0 {
+        return 0;
+    }
+    if !term.is_ascii() {
+        return haystack.matches(term).count().min(cap);
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut count = 0usize;
+    for (idx, _) in haystack.match_indices(term) {
+        let before_ok = idx == 0 || !is_word(bytes[idx - 1]);
+        let after_idx = idx + term.len();
+        let after_ok = after_idx >= bytes.len() || !is_word(bytes[after_idx]);
+        if before_ok && after_ok {
+            count += 1;
+            if count >= cap {
+                break;
+            }
+        }
+    }
+    count
+}
+
 fn score_chunk(query_lower: &str, terms: &[String], chunk: &KnowledgeChunk, title: &str) -> (f64, Vec<String>) {
     let text_lower = chunk.text.to_lowercase();
     let heading_lower = chunk.heading_path.to_lowercase();
     let title_lower = title.to_lowercase();
 
     let mut score = 0.0;
-    if query_lower.chars().count() >= 3 && text_lower.contains(query_lower) {
+    if query_lower.chars().count() >= 3 && count_term_matches(&text_lower, query_lower, 1) > 0 {
         score += 8.0;
     }
-    if query_lower.chars().count() >= 3 && (heading_lower.contains(query_lower) || title_lower.contains(query_lower)) {
+    if query_lower.chars().count() >= 3
+        && (count_term_matches(&heading_lower, query_lower, 1) > 0
+            || count_term_matches(&title_lower, query_lower, 1) > 0)
+    {
         score += 6.0;
     }
     let mut matched: Vec<String> = Vec::new();
     for term in terms {
         let len_weight = if term.chars().count() >= 2 { 2.2 } else { 0.45 };
-        let body_hits = text_lower.matches(term).count().min(5);
-        let head_hits = heading_lower.matches(term).count().min(2);
-        let title_hits = title_lower.matches(term).count().min(2);
+        let body_hits = count_term_matches(&text_lower, term, 5);
+        let head_hits = count_term_matches(&heading_lower, term, 2);
+        let title_hits = count_term_matches(&title_lower, term, 2);
         if body_hits > 0 || head_hits > 0 || title_hits > 0 {
             matched.push(term.clone());
             score += (body_hits as f64) * len_weight + (head_hits as f64) * 3.0 + (title_hits as f64) * 2.5;
@@ -1204,6 +1256,7 @@ fn summary_from(meta: &BaseMeta, snap: Option<&BaseSnapshot>) -> KnowledgeBaseSu
 
 // ---------------------------------------------------------------- 核心操作实现（可单独单测）
 
+#[cfg(test)]
 fn run_sync_impl(
     root: &Path,
     base_id: &str,
@@ -1211,7 +1264,21 @@ fn run_sync_impl(
     cancel: &AtomicBool,
     app: Option<&tauri::AppHandle>,
 ) -> Result<SyncReport, String> {
-    let manifest = load_manifest(root)?;
+    run_sync_with_lock(root, base_id, operation_id, cancel, app, None)
+}
+
+fn run_sync_with_lock(
+    root: &Path,
+    base_id: &str,
+    operation_id: &str,
+    cancel: &AtomicBool,
+    app: Option<&tauri::AppHandle>,
+    manifest_lock: Option<&Mutex<()>>,
+) -> Result<SyncReport, String> {
+    let manifest = {
+        let _guard = manifest_lock.map(|m| m.lock().map_err(|e| e.to_string())).transpose()?;
+        load_manifest(root)?
+    };
     let meta = manifest
         .bases
         .iter()
@@ -1458,18 +1525,21 @@ fn run_sync_impl(
         meta.generation
     };
 
-    let mut latest = load_manifest(root)?;
-    if let Some(entry) = latest.bases.iter_mut().find(|b| b.id == base_id) {
-        entry.generation = next_gen;
-        entry.status = status.into();
-        entry.last_sync_at = Some(now_ms());
-        entry.last_error = if status == "failed" {
-            Some("所有来源读取失败，已保留上一可用代际".into())
-        } else {
-            None
-        };
+    {
+        let _guard = manifest_lock.map(|m| m.lock().map_err(|e| e.to_string())).transpose()?;
+        let mut latest = load_manifest(root)?;
+        if let Some(entry) = latest.bases.iter_mut().find(|b| b.id == base_id) {
+            entry.generation = next_gen;
+            entry.status = status.into();
+            entry.last_sync_at = Some(now_ms());
+            entry.last_error = if status == "failed" {
+                Some("所有来源读取失败，已保留上一可用代际".into())
+            } else {
+                None
+            };
+        }
+        save_manifest(root, &latest)?;
     }
-    save_manifest(root, &latest)?;
 
     if let Some(a) = app {
         emit_progress(a, operation_id, base_id, "done", total, total, None);
@@ -1663,7 +1733,7 @@ fn query_impl(
     }
 
     let mut related_hits: Vec<RelatedHit> = Vec::new();
-    for hit in &hits {
+    'outer: for hit in &hits {
         let mut candidates: Vec<(u8, RelatedHit)> = Vec::new();
         let mut seen_notes: HashSet<String> = HashSet::new();
         for (_, matched, _bid, src, ck, _) in &related_pool {
@@ -1692,7 +1762,10 @@ fn query_impl(
                 priority,
                 RelatedHit {
                     source_id: src.id.clone(),
+                    revision: ck.source_revision.clone(),
                     note_id: ck.note_id.clone(),
+                    anchor_title: ck.anchor_title.clone(),
+                    anchor_hash: ck.anchor_hash.clone(),
                     title,
                     display_path: src.display_name.clone(),
                     line_range: [ck.line_start, ck.line_end],
@@ -1704,6 +1777,9 @@ fn query_impl(
         for (_, related) in candidates.into_iter().take(3) {
             if !related_hits.iter().any(|r| r.note_id == related.note_id) {
                 related_hits.push(related);
+                if related_hits.len() >= 3 {
+                    break 'outer;
+                }
             }
         }
     }
@@ -1812,6 +1888,7 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
                 title,
                 heading_path: ck.heading_path.clone(),
                 anchor_title: ck.anchor_title.clone(),
+                anchor_hash: ck.anchor_hash.clone(),
                 excerpt: build_excerpt(&ck.text, 1600),
                 line_range: [ck.line_start, ck.line_end],
                 freshness: freshness_by_source.get(&ck.source_id).cloned().unwrap_or_else(|| "unavailable".into()),
@@ -2163,9 +2240,17 @@ pub async fn knowledge_sync(
     let bid_clone = base_id.clone();
     let op_clone = op_id.clone();
     let cancel_clone = cancel.clone();
+    let lock_clone = Arc::clone(&state.manifest_lock);
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        run_sync_impl(&root, &bid_clone, &op_clone, &cancel_clone, Some(&app_clone))
+        run_sync_with_lock(
+            &root,
+            &bid_clone,
+            &op_clone,
+            &cancel_clone,
+            Some(&app_clone),
+            Some(lock_clone.as_ref()),
+        )
     })
     .await;
 
@@ -2670,6 +2755,116 @@ mod tests {
         let r = run_sync_impl(&root, "kb-sym", "op-1", &cancel, None).unwrap();
         assert_eq!(r.added, 0);
         assert!(r.skipped_sources.iter().any(|s| s.reason == "SYMLINK_SKIPPED"));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn tokenize_cjk_splits_on_stopwords_without_cross_bigrams() {
+        let terms = tokenize_query("项目的配置如何说明");
+        assert!(terms.iter().any(|t| t == "项目"));
+        assert!(terms.iter().any(|t| t == "配置"));
+        assert!(!terms.iter().any(|t| t == "目配"), "unexpected cross-stopword bigram: {:?}", terms);
+        assert!(!terms.iter().any(|t| t == "如何"));
+        assert!(!terms.iter().any(|t| t == "说明"));
+    }
+
+    #[test]
+    fn ascii_word_boundary_blocks_substring_false_positives() {
+        let terms = tokenize_query("go");
+        let chunk_good = KnowledgeChunk {
+            chunk_id: "ck-1".into(),
+            note_id: "nt-1".into(),
+            anchor_title: "Notes".into(),
+            anchor_hash: "h1".into(),
+            source_id: "src-1".into(),
+            source_revision: "rev-1".into(),
+            text: "This is a good example without the target language.".into(),
+            line_start: 1,
+            line_end: 1,
+            heading_path: "Notes".into(),
+        };
+        let (s_good, m_good) = score_chunk("go", &terms, &chunk_good, "notes.md");
+        assert_eq!(s_good, 0.0);
+        assert!(m_good.is_empty());
+
+        let chunk_go = KnowledgeChunk {
+            text: "使用 go语言 编写服务".into(),
+            ..chunk_good
+        };
+        let (s_go, m_go) = score_chunk("go", &terms, &chunk_go, "notes.md");
+        assert!(s_go >= MIN_HIT_SCORE);
+        assert_eq!(m_go, vec!["go".to_string()]);
+    }
+
+    #[test]
+    fn long_section_assigns_unique_note_ids_across_blocks() {
+        let mut md = String::from("# 重复段落\n\n");
+        let para = "重复内容行 ".repeat(80);
+        for _ in 0..4 {
+            md.push_str(&para);
+            md.push_str("\n\n");
+        }
+        let chunks = chunk_text("src-dup", "rev-1", &md, true);
+        assert!(chunks.len() >= 2);
+        let unique: HashSet<&str> = chunks.iter().map(|c| c.note_id.as_str()).collect();
+        assert_eq!(unique.len(), chunks.len());
+    }
+
+    #[test]
+    fn inventory_and_related_hits_carry_anchor_hash_and_cap_related_at_three() {
+        let work = temp_dir("rel-inv");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let mut md = String::from("# 主文档\n\n");
+        for i in 0..8 {
+            md.push_str(&format!("## 小节{}\n\n知识库检索验证内容 {}\n\n", i, i));
+        }
+        fs::write(docs.join("a.md"), md).unwrap();
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-rel".into(),
+                    name: "关联测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-rel", "op-1", &cancel, None).unwrap();
+        let inv = inventory_impl(&root, "kb-rel").unwrap();
+        assert!(!inv.chunks.is_empty());
+        assert!(inv.chunks.iter().all(|c| !c.anchor_hash.is_empty()));
+
+        let q = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "知识库检索".into(),
+                base_ids: vec!["kb-rel".into()],
+                max_hits: Some(4),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(!q.related_hits.is_empty());
+        assert!(q.related_hits.len() <= 3);
+        assert!(q.related_hits.iter().all(|r| !r.revision.is_empty() && !r.anchor_hash.is_empty()));
 
         let _ = fs::remove_dir_all(&work);
     }

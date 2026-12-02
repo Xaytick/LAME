@@ -1790,6 +1790,7 @@ html[data-mode='dark'] {
 .kb-copy-cite { font-size: 10px; padding: 1px 5px; margin-top: -2px; align-self: flex-start; }
 .mini-select { font-size: 10.5px; padding: 1px 3px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-panel); color: var(--text-dim); }
 .kb-feedback { font-size: 10px; padding: 1px 5px; }
+.kb-feedback.active { background: var(--accent-soft, rgba(37, 99, 235, 0.14)); color: var(--accent); border-color: var(--accent); }
 .kb-related { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
 .kb-related-item { text-align: left; font-size: 10.5px; color: var(--text-dim); padding: 2px 4px; border-radius: 4px; }
 .kb-related-item:hover { background: var(--bg-hover); color: var(--accent); }

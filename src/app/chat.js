@@ -574,19 +574,29 @@ function numberedLines(lines, startNo) {
         if (knowledgeService && c.noteId) {
           const useful = document.createElement('button');
           useful.type = 'button';
-          useful.className = 'mini-btn kb-feedback';
+          useful.className = 'mini-btn kb-feedback' + (c.feedback === 'useful' ? ' active' : '');
           useful.textContent = tr('chat.kbUseful');
-          useful.addEventListener('click', (e) => {
-            e.stopPropagation();
-            knowledgeService.feedback(c.noteId, 'useful').then(() => toast(tr('chat.kbFeedbackSaved'))).catch(() => {});
-          });
           const irrelevant = document.createElement('button');
           irrelevant.type = 'button';
-          irrelevant.className = 'mini-btn kb-feedback';
+          irrelevant.className = 'mini-btn kb-feedback' + (c.feedback === 'irrelevant' ? ' active' : '');
           irrelevant.textContent = tr('chat.kbIrrelevant');
+          useful.addEventListener('click', (e) => {
+            e.stopPropagation();
+            knowledgeService.feedback(c.noteId, 'useful').then(() => {
+              c.feedback = 'useful';
+              useful.classList.add('active');
+              irrelevant.classList.remove('active');
+              toast(tr('chat.kbFeedbackSaved'));
+            }).catch(() => {});
+          });
           irrelevant.addEventListener('click', (e) => {
             e.stopPropagation();
-            knowledgeService.feedback(c.noteId, 'irrelevant').then(() => toast(tr('chat.kbFeedbackSaved'))).catch(() => {});
+            knowledgeService.feedback(c.noteId, 'irrelevant').then(() => {
+              c.feedback = 'irrelevant';
+              irrelevant.classList.add('active');
+              useful.classList.remove('active');
+              toast(tr('chat.kbFeedbackSaved'));
+            }).catch(() => {});
           });
           list.append(useful, irrelevant);
         }
@@ -607,7 +617,9 @@ function numberedLines(lines, startNo) {
           rb.textContent = `${r.title}${r.reason ? ` · ${r.reason}` : ''}`;
           rb.addEventListener('click', () => openKbCitation({
             sourceId: r.sourceId,
+            revision: r.revision || '',
             noteId: r.noteId,
+            anchorHash: r.anchorHash || '',
             displayPath: r.displayPath,
             lineRange: r.lineRange,
           }));
@@ -997,7 +1009,7 @@ function numberedLines(lines, startNo) {
     if (!cite) return;
     const title = String(cite.title || cite.displayPath || '知识资料').replace(/[\[\]]/g, '');
     const file = String(cite.displayPath || '').trim().replace(/\s+/g, '%20');
-    const anchor = String(cite.anchorTitle || '').trim();
+    const anchor = String(cite.anchorTitle || '').split(' / ').pop().trim();
     const target = `${file}${anchor ? `#${encodeURIComponent(anchor)}` : ''}`;
     const markdown = `[${title}](${target})`;
     try {
@@ -1727,7 +1739,8 @@ function numberedLines(lines, startNo) {
   function showKbMenu(anchor) {
     if (!knowledgeService) return;
     const { bases, selectedIds } = knowledgeService.getState();
-    const items = bases.map((b) => ({
+    const enabledBases = bases.filter((b) => !b.usageStatus || b.usageStatus === 'enabled');
+    const items = enabledBases.map((b) => ({
       label: `${selectedIds.includes(b.id) ? '✓ ' : ''}${b.name}`,
       hint: tr('chat.kbFileCount', { n: b.sourceCount || 0 }),
       onClick: () => toggleKbFromMenu(b.id),

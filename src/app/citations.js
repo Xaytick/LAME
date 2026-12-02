@@ -97,7 +97,7 @@ export function normalizeKnowledgeHits(hits) {
   return out;
 }
 
-/** 规范化相关片段：只保留可回链的最小字段，最多 6 条。 */
+/** 规范化相关片段：只保留可回链的最小字段，最多 3 条。 */
 export function normalizeRelatedHits(hits) {
   const out = [];
   const seen = new Set();
@@ -109,14 +109,16 @@ export function normalizeRelatedHits(hits) {
     seen.add(noteId);
     out.push({
       sourceId,
+      revision: String(h.revision || ''),
       noteId,
       title: cleanTitle(h.title) || cleanTitle(h.displayPath) || noteId,
       displayPath: String(h.displayPath || ''),
       anchorTitle: String(h.anchorTitle || ''),
+      anchorHash: String(h.anchorHash || ''),
       lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
       reason: String(h.reason || ''),
     });
-    if (out.length >= 6) break;
+    if (out.length >= 3) break;
   }
   return out;
 }

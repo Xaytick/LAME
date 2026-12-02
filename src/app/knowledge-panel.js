@@ -167,12 +167,15 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       const head = document.createElement('div');
       head.className = 'kb-card-head';
 
+      const isEnabled = !base.usageStatus || base.usageStatus === 'enabled';
       const chk = document.createElement('input');
       chk.type = 'checkbox';
-      chk.checked = selectedIds.includes(base.id);
-      chk.title = tr('kb.useInChat');
+      chk.checked = isEnabled && selectedIds.includes(base.id);
+      chk.disabled = !isEnabled;
+      chk.title = isEnabled ? tr('kb.useInChat') : tr(`kb.usage.${base.usageStatus}`);
       chk.addEventListener('change', (e) => {
         e.preventDefault();
+        if (!isEnabled) return;
         chk.checked = selectedIds.includes(base.id);
         ensureDisclosureIfSelecting(base.id);
       });
