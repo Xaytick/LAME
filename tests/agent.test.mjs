@@ -28,7 +28,7 @@ const citeModule = { exports: {} };
 new Function('module', 'exports', 'require', citeBuilt.code)(citeModule, citeModule.exports, () => {
   throw new Error('unexpected require');
 });
-const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, splitKnowledgeMarks } = citeModule.exports;
+const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, formatKnowledgeHitCopy, splitKnowledgeMarks } = citeModule.exports;
 const tokenSrc = fs.readFileSync(path.join(root, 'src/app/token-budget.js'), 'utf8');
 const tokenBuilt = await esbuild.transform(tokenSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const tokenModule = { exports: {} };
@@ -56,8 +56,9 @@ const { scopeMatchesPath, scopeRootWithin } = kpModule.exports;
 const browserSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-browser.js'), 'utf8');
 const browserBuilt = await esbuild.transform(browserSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const browserModule = { exports: {} };
-new Function('module', 'exports', 'require', browserBuilt.code)(browserModule, browserModule.exports, () => {
-  throw new Error('unexpected require');
+new Function('module', 'exports', 'require', browserBuilt.code)(browserModule, browserModule.exports, (id) => {
+  if (id === './citations.js') return citeModule.exports;
+  throw new Error('unexpected require: ' + id);
 });
 const { normalizeInventory } = browserModule.exports;
 
@@ -440,6 +441,24 @@ await asyncTest('knowledgeService 路径对账仅同步工作区内启用库，�
   // 停用已选中知识库后自动退出选中态
   await svc.setUsageStatus('kb-in', 'disabled');
   assert.deepEqual(svc.getSelectedIds(), []);
+});
+
+test('formatKnowledgeHitCopy 默认不含绝对路径，开启配置后可输出绝对路径与末级锚点', () => {
+  const hit = {
+    title: 'guide.md · 发布 / 校验',
+    displayPath: 'docs/guide.md',
+    lineRange: [12, 20],
+    anchorTitle: '发布 / 校验',
+    excerpt: '第一行摘要\n第二行摘要',
+  };
+  const rel = formatKnowledgeHitCopy(hit, { includeAbsolutePath: false, absolutePath: '/Users/alice/ws/docs/guide.md' });
+  assert.ok(rel.includes('> **guide.md · 发布 / 校验**'));
+  assert.ok(rel.includes('`docs/guide.md` · L12–20 · #校验'));
+  assert.ok(!rel.includes('/Users/alice'));
+  assert.ok(rel.includes('> 第一行摘要\n> 第二行摘要'));
+
+  const abs = formatKnowledgeHitCopy(hit, { includeAbsolutePath: true, absolutePath: '/Users/alice/ws/docs/guide.md' });
+  assert.ok(abs.includes('`/Users/alice/ws/docs/guide.md` · L12–20 · #校验'));
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));

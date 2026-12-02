@@ -1048,6 +1048,11 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     /* ---------------------------------------------------------- AI */
     const gAi = group(tr('set.aiGroup'), 'ai');
     gAi.appendChild(buildAiSection());
+    gAi.appendChild(row(
+      tr('set.kbCopyAbsTitle'),
+      tr('set.kbCopyAbsDesc'),
+      toggle(Boolean(prefs.kbCopyAbsolutePath), (v) => apply('kbCopyAbsolutePath', v, false))
+    ));
     if (onClearKnowledge) {
       const clearKbBtn = document.createElement('button');
       clearKbBtn.className = 'btn ghost';

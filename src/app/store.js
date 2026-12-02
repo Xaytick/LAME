@@ -28,6 +28,7 @@ export const DEFAULT_PREFS = {
   sidebarVisible: true,
   sidebarWidth: 248,
   sidebarPane: 'files',
+  kbCopyAbsolutePath: false,
   chatVisible: false,
   chatWidth: 380,
   lineWrap: true,

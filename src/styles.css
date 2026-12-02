@@ -1787,7 +1787,9 @@ html[data-mode='dark'] {
 .chat-kb-source .cs-line { flex: 0 0 auto; font-size: 10.5px; color: var(--text-faint); }
 .chat-kb-source .cs-match { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--text-faint); }
 .chat-kb-source .cs-stale { flex: 0 0 auto; font-size: 10px; color: #c87b00; }
-.kb-copy-cite { font-size: 10px; padding: 1px 5px; margin-top: -2px; align-self: flex-start; }
+.kb-source-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: -1px 0 4px; }
+.kb-source-act { font-size: 10px; padding: 1px 5px; }
+.kb-copy-cite { font-size: 10px; padding: 1px 5px; }
 .mini-select { font-size: 10.5px; padding: 1px 3px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-panel); color: var(--text-dim); }
 .kb-feedback { font-size: 10px; padding: 1px 5px; }
 .kb-feedback.active { background: var(--accent-soft, rgba(37, 99, 235, 0.14)); color: var(--accent); border-color: var(--accent); }

@@ -266,16 +266,22 @@ async function activateTab(id, { line = 0 } = {}) {
   if (prefs.viewMode !== 'preview') editor.focus();
 }
 
-async function openPath(path, { line = 0 } = {}) {
+async function openPath(path, { line = 0, viewMode = '' } = {}) {
   if (!path) return;
   try {
     if (await ipc.isDirectory(path)) {
       await setWorkspace(path);
       return;
     }
+    if (viewMode === 'split' && prefs.viewMode !== 'split') {
+      setViewMode('split');
+    } else if (viewMode === 'editor' && prefs.viewMode === 'preview') {
+      setViewMode('editor');
+    }
     const existing = state.tabs.find((t) => t.path === path);
     if (existing) {
       await activateTab(existing.id, { line });
+      if (viewMode === 'editor') editor.focus();
       return;
     }
     const content = await ipc.readFile(path);
@@ -283,6 +289,7 @@ async function openPath(path, { line = 0 } = {}) {
     const tab = createTab({ path, name: basename(path), doc: content });
     tab.mtime = meta ? meta.mtime : 0;
     await activateTab(tab.id, { line });
+    if (viewMode === 'editor') editor.focus();
     pushRecent(path);
   } catch (e) {
     ui.toast(ipc.describeError(e), { error: true });
@@ -1183,6 +1190,7 @@ async function boot() {
   const knowledgeBrowser = createKnowledgeBrowser({
     knowledgeService,
     onOpenPath: (path, options) => openPath(path, options),
+    getCopyAbsolutePath: () => Boolean(prefs.kbCopyAbsolutePath),
     toast: ui.toast,
     tr,
     ipc,

@@ -1,3 +1,5 @@
+import { formatKnowledgeHitCopy } from './citations.js';
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -46,7 +48,7 @@ export function normalizeInventory(raw) {
   };
 }
 
-export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr, ipc }) {
+export function createKnowledgeBrowser({ knowledgeService, onOpenPath, getCopyAbsolutePath = () => false, toast, tr, ipc }) {
   const overlay = el('div', 'kb-browser-overlay hidden');
   overlay.setAttribute('role', 'presentation');
   const dialog = el('div', 'kb-browser');
@@ -231,14 +233,23 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
     const openBtn = el('button', 'mini-btn', tr('kbBrowser.openOriginal'));
     openBtn.type = 'button';
     openBtn.addEventListener('click', () => openOriginal(chunk));
+    const sideBtn = el('button', 'mini-btn', tr('kbBrowser.openToSide'));
+    sideBtn.type = 'button';
+    sideBtn.addEventListener('click', () => openOriginal(chunk, { viewMode: 'split', closeAfter: true }));
+    const editorBtn = el('button', 'mini-btn', tr('kbBrowser.openInEditor'));
+    editorBtn.type = 'button';
+    editorBtn.addEventListener('click', () => openOriginal(chunk, { viewMode: 'editor', closeAfter: true }));
     const copyBtn = el('button', 'mini-btn', tr('kbBrowser.copyCitation'));
     copyBtn.type = 'button';
     copyBtn.addEventListener('click', () => copyCitation(chunk, source));
-    actions.append(openBtn, copyBtn);
+    const copyHitBtn = el('button', 'mini-btn', tr('kbBrowser.copyHit'));
+    copyHitBtn.type = 'button';
+    copyHitBtn.addEventListener('click', () => copyHit(chunk, source));
+    actions.append(openBtn, sideBtn, editorBtn, copyBtn, copyHitBtn);
     preview.append(head, note, content, actions);
   }
 
-  async function openOriginal(chunk) {
+  async function openOriginal(chunk, { viewMode = '', closeAfter = false } = {}) {
     try {
       const res = await knowledgeService.resolve(chunk.sourceId, '', {
         noteId: chunk.noteId,
@@ -251,12 +262,36 @@ export function createKnowledgeBrowser({ knowledgeService, onOpenPath, toast, tr
       }
       if (res.status === 'stale') {
         toast(res.message || tr('chat.kbStaleWarn'), { duration: 4000 });
-        if (onOpenPath) await onOpenPath(res.path, { line: 0 });
+        if (onOpenPath) await onOpenPath(res.path, { line: 0, viewMode });
+        if (closeAfter) close();
         return;
       }
-      if (onOpenPath) await onOpenPath(res.path, { line: Number.isInteger(res.line) ? res.line : chunk.lineRange[0] });
+      if (onOpenPath) await onOpenPath(res.path, { line: Number.isInteger(res.line) ? res.line : chunk.lineRange[0], viewMode });
+      if (closeAfter) close();
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
+    }
+  }
+
+  async function copyHit(chunk, source) {
+    const md = formatKnowledgeHitCopy(
+      {
+        title: chunk.title || source?.displayName || '',
+        displayPath: source?.displayName || '',
+        lineRange: chunk.lineRange,
+        anchorTitle: chunk.anchorTitle,
+        excerpt: chunk.excerpt,
+      },
+      {
+        includeAbsolutePath: Boolean(getCopyAbsolutePath && getCopyAbsolutePath()),
+        absolutePath: source?.canonicalPath || '',
+      }
+    );
+    try {
+      await navigator.clipboard.writeText(md);
+      toast(tr('kbBrowser.hitCopied'));
+    } catch (_) {
+      toast(tr('kbBrowser.copyFailed'), { error: true });
     }
   }
 

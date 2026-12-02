@@ -89,6 +89,7 @@ export function normalizeKnowledgeHits(hits) {
       anchorHash: String(h.anchorHash || ''),
       title: cleanTitle(h.title) || cleanTitle(h.displayPath) || cid,
       displayPath: String(h.displayPath || ''),
+      excerpt: String(h.excerpt || '').trim().slice(0, 600),
       lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
       freshness: h.freshness === 'stale' ? 'stale' : 'fresh',
       matchedTerms: Array.isArray(h.matchedTerms) ? h.matchedTerms.slice(0, 6).map((x) => String(x)) : [],
@@ -121,6 +122,36 @@ export function normalizeRelatedHits(hits) {
     if (out.length >= 3) break;
   }
   return out;
+}
+
+/**
+ * 格式化知识库命中结果为可粘贴到 Markdown 文档的引用块：包含标题、路径、行号/锚点与摘要。
+ * 默认使用相对路径 displayPath；仅当 includeAbsolutePath 为 true 且提供 absolutePath 时输出绝对路径。
+ */
+export function formatKnowledgeHitCopy(hit, { includeAbsolutePath = false, absolutePath = '' } = {}) {
+  if (!hit || typeof hit !== 'object') return '';
+  const title = cleanTitle(hit.title || hit.displayPath || '知识资料');
+  const chosenPath = includeAbsolutePath && String(absolutePath || '').trim()
+    ? String(absolutePath).trim()
+    : String(hit.displayPath || '').trim();
+  const range = Array.isArray(hit.lineRange) && hit.lineRange.length >= 2
+    ? `L${Number(hit.lineRange[0] || 1)}–${Number(hit.lineRange[1] || hit.lineRange[0] || 1)}`
+    : '';
+  const anchor = String(hit.anchorTitle || '').split(' / ').pop().trim();
+  const metaParts = [];
+  if (chosenPath) metaParts.push(`\`${chosenPath}\``);
+  if (range) metaParts.push(range);
+  if (anchor) metaParts.push(`#${anchor}`);
+  const lines = [`> **${title}**`];
+  if (metaParts.length) lines.push(`> 来源：${metaParts.join(' · ')}`);
+  const excerpt = String(hit.excerpt || '').trim();
+  if (excerpt) {
+    lines.push('>');
+    for (const line of excerpt.split(/\r?\n/)) {
+      lines.push(`> ${line}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 /**
