@@ -52,6 +52,14 @@ new Function('module', 'exports', 'require', kpBuilt.code)(kpModule, kpModule.ex
 });
 const { scopeMatchesPath, scopeRootWithin } = kpModule.exports;
 
+const browserSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-browser.js'), 'utf8');
+const browserBuilt = await esbuild.transform(browserSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+const browserModule = { exports: {} };
+new Function('module', 'exports', 'require', browserBuilt.code)(browserModule, browserModule.exports, () => {
+  throw new Error('unexpected require');
+});
+const { normalizeInventory } = browserModule.exports;
+
 let passed = 0;
 function test(name, fn) {
   try { fn(); passed++; console.log('  ✓ ' + name); }
@@ -290,6 +298,19 @@ test('buildUserMessage 注入只读知识资料且不改写补丁协议', () => 
   assert.ok(msg.includes('[K1] 风格指南'));
   assert.ok(msg.includes('REPLACE/DELETE/INSERT') === false);
   assert.ok(msg.includes('按约定格式输出编辑指令，最后写 END。'));
+});
+
+console.log('\nknowledge browser — 内容清单与三栏浏览');
+test('normalizeInventory 保留来源、标题、片段与新鲜度', () => {
+  const inv = normalizeInventory({
+    base: { name: 'KB', generation: 2, status: 'ready' },
+    sources: [{ id: 's1', displayName: 'a.md', freshness: 'fresh', chunkCount: 1, headings: [{ title: '标题', lineStart: 3, chunkCount: 1 }] }],
+    chunks: [{ noteId: 'nt-1', sourceId: 's1', title: 'a.md · 标题', headingPath: '标题', anchorTitle: '标题', excerpt: '正文', lineRange: [3, 8] }],
+  });
+  assert.equal(inv.sources.length, 1);
+  assert.equal(inv.sources[0].headings[0].title, '标题');
+  assert.equal(inv.chunks[0].freshness, 'fresh');
+  assert.deepEqual(inv.chunks[0].lineRange, [3, 8]);
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));

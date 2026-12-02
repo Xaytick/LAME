@@ -51,6 +51,7 @@ export const historyStoragePath = () => call('history_storage_path');
 
 /* ------------------------------------------------------------------ 知识库 */
 export const knowledgeList = () => call('knowledge_list');
+export const knowledgeInventory = (baseId) => call('knowledge_inventory', { baseId });
 export const knowledgeCreate = (name, sources = [], usageStatus = null) => call('knowledge_create', { name, sources, usageStatus });
 export const knowledgeUpdate = (baseId, name, usageStatus = null) => call('knowledge_update', { baseId, name, usageStatus });
 export const knowledgeDelete = (baseId) => call('knowledge_delete', { baseId });

@@ -18,6 +18,7 @@ import { createChat } from './chat.js';
 import { createHistoryPanel } from './history-panel.js';
 import { createKnowledgeService } from './knowledge-service.js';
 import { createKnowledgePanel } from './knowledge-panel.js';
+import { createKnowledgeBrowser } from './knowledge-browser.js';
 import * as exporters from './exporters.js';
 import * as ui from './ui.js';
 import { t as tr, locale as uiLocale, setLocale, applyStatic } from './i18n.js';
@@ -1179,11 +1180,19 @@ async function boot() {
   });
 
   knowledgeService = createKnowledgeService({ getWorkspace: () => state.workspace });
+  const knowledgeBrowser = createKnowledgeBrowser({
+    knowledgeService,
+    onOpenPath: (path, options) => openPath(path, options),
+    toast: ui.toast,
+    tr,
+    ipc,
+  });
   knowledgePanel = createKnowledgePanel({
     container: $('kb-panel'),
     newBtn: $('kb-new'),
     knowledgeService,
     getWorkspace: () => state.workspace,
+    onBrowseBase: (baseId) => knowledgeBrowser.open(baseId),
   });
 
   // 设置

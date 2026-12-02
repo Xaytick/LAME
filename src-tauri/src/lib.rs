@@ -900,6 +900,7 @@ pub fn run() {
             history::history_clear_all,
             history::history_storage_path,
             knowledge::knowledge_list,
+            knowledge::knowledge_inventory,
             knowledge::knowledge_create,
             knowledge::knowledge_update,
             knowledge::knowledge_delete,

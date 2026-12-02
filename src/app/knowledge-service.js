@@ -220,6 +220,10 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     await ipc.knowledgeCancel(operationId);
   }
 
+  async function inventory(baseId) {
+    return ipc.knowledgeInventory(baseId);
+  }
+
   async function query({ query: q, baseIds = getSelectedIds(), maxHits = 6, tokenBudget = 2400, operationId = null }) {
     if (!baseIds || !baseIds.length || !String(q || '').trim()) {
       return { status: 'empty', hits: [], skippedSources: [], warnings: [], traceId: '' };
@@ -265,6 +269,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     syncAffectedPath,
     syncWorkspaceChanges,
     cancel,
+    inventory,
     query,
     resolve,
     clearAll,

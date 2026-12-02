@@ -32,7 +32,7 @@ function progressText(p) {
   return p.total > 0 ? `${label} ${p.done}/${p.total}` : label;
 }
 
-export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace }) {
+export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace, onBrowseBase }) {
   const progressMap = new Map(); // baseId -> { done, total, type }
   const reportMap = new Map(); // baseId -> SyncReport
 
@@ -230,6 +230,11 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         cancelBtn.addEventListener('click', () => knowledgeService.cancel(opId));
         toolbar.appendChild(cancelBtn);
       } else {
+        const browseBtn = document.createElement('button');
+        browseBtn.className = 'mini-btn';
+        browseBtn.textContent = tr('kb.browse');
+        browseBtn.addEventListener('click', () => onBrowseBase && onBrowseBase(base.id));
+
         const syncBtn = document.createElement('button');
         syncBtn.className = 'mini-btn';
         syncBtn.textContent = tr('kb.sync');
@@ -245,7 +250,7 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         addDirBtn.textContent = tr('kb.addFolder');
         addDirBtn.addEventListener('click', () => addFolderTo(base.id));
 
-        toolbar.append(syncBtn, addFileBtn, addDirBtn);
+        toolbar.append(browseBtn, syncBtn, addFileBtn, addDirBtn);
 
         if (getWorkspace()) {
           const addWsBtn = document.createElement('button');

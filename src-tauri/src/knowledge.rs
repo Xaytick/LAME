@@ -181,6 +181,48 @@ pub struct RelatedHit {
     pub reason: String, // "sameSection" | "sameFile" | "sharedTerm"
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryHeading {
+    pub title: String,
+    pub line_start: usize,
+    pub chunk_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventorySource {
+    pub id: String,
+    pub display_name: String,
+    pub canonical_path: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub freshness: String, // "fresh" | "stale" | "unavailable"
+    pub chunk_count: usize,
+    pub headings: Vec<InventoryHeading>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryChunk {
+    pub note_id: String,
+    pub source_id: String,
+    pub title: String,
+    pub heading_path: String,
+    pub anchor_title: String,
+    pub excerpt: String,
+    pub line_range: [usize; 2],
+    pub freshness: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeInventory {
+    pub base: KnowledgeBaseSummary,
+    pub sources: Vec<InventorySource>,
+    pub chunks: Vec<InventoryChunk>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetrievalResult {
@@ -1690,6 +1732,100 @@ fn query_impl(
     })
 }
 
+fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, String> {
+    let manifest = load_manifest(root)?;
+    let meta = manifest
+        .bases
+        .iter()
+        .find(|b| b.id == base_id)
+        .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
+    let snap = if meta.generation == 0 {
+        BaseSnapshot { generation: 0, sources: Vec::new(), chunks: Vec::new() }
+    } else {
+        load_snapshot(root, base_id, meta.generation)?
+    };
+
+    let mut freshness_by_source: HashMap<String, String> = HashMap::new();
+    let mut sources = Vec::with_capacity(snap.sources.len());
+    for src in &snap.sources {
+        let p = Path::new(&src.canonical_path);
+        let freshness = if is_symlink(p) || !p.is_file() {
+            "unavailable".to_string()
+        } else {
+            match fs::canonicalize(p) {
+                Ok(canon) if path_authorized(&canon, &meta.scopes) => match fs::metadata(&canon) {
+                    Ok(m) if mtime_ms(&m) == src.mtime && m.len() == src.size => "fresh".to_string(),
+                    _ => "stale".to_string(),
+                },
+                _ => "unavailable".to_string(),
+            }
+        };
+        let mut headings: Vec<InventoryHeading> = Vec::new();
+        let mut chunk_count = 0usize;
+        for ck in snap.chunks.iter().filter(|c| c.source_id == src.id) {
+            chunk_count += 1;
+            let title = if ck.heading_path.is_empty() {
+                src.display_name.clone()
+            } else {
+                ck.heading_path.clone()
+            };
+            if let Some(existing) = headings.iter_mut().find(|h| h.title == title) {
+                existing.chunk_count += 1;
+                if ck.line_start < existing.line_start {
+                    existing.line_start = ck.line_start;
+                }
+            } else {
+                headings.push(InventoryHeading {
+                    title,
+                    line_start: ck.line_start,
+                    chunk_count: 1,
+                });
+            }
+        }
+        freshness_by_source.insert(src.id.clone(), freshness.clone());
+        sources.push(InventorySource {
+            id: src.id.clone(),
+            display_name: src.display_name.clone(),
+            canonical_path: src.canonical_path.clone(),
+            size: src.size,
+            mtime: src.mtime,
+            freshness,
+            chunk_count,
+            headings,
+        });
+    }
+
+    let chunks = snap
+        .chunks
+        .iter()
+        .map(|ck| {
+            let src = snap.sources.iter().find(|s| s.id == ck.source_id);
+            let display_name = src.map(|s| s.display_name.clone()).unwrap_or_default();
+            let title = if ck.heading_path.is_empty() {
+                display_name.clone()
+            } else {
+                format!("{} · {}", display_name, ck.heading_path)
+            };
+            InventoryChunk {
+                note_id: ck.note_id.clone(),
+                source_id: ck.source_id.clone(),
+                title,
+                heading_path: ck.heading_path.clone(),
+                anchor_title: ck.anchor_title.clone(),
+                excerpt: build_excerpt(&ck.text, 1600),
+                line_range: [ck.line_start, ck.line_end],
+                freshness: freshness_by_source.get(&ck.source_id).cloned().unwrap_or_else(|| "unavailable".into()),
+            }
+        })
+        .collect();
+
+    Ok(KnowledgeInventory {
+        base: summary_from(meta, Some(&snap)),
+        sources,
+        chunks,
+    })
+}
+
 fn resolve_impl(
     root: &Path,
     source_id: &str,
@@ -2041,6 +2177,17 @@ pub async fn knowledge_sync(
 }
 
 #[tauri::command]
+pub fn knowledge_inventory(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    base_id: String,
+) -> Result<KnowledgeInventory, String> {
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let root = root_dir(&app)?;
+    inventory_impl(&root, &base_id)
+}
+
+#[tauri::command]
 pub async fn knowledge_query(
     app: tauri::AppHandle,
     state: tauri::State<'_, KnowledgeState>,
@@ -2272,6 +2419,11 @@ mod tests {
         let migrated = load_snapshot(&root, "kb-2", 1).unwrap();
         assert!(!migrated.chunks.is_empty());
         assert!(!migrated.chunks[0].note_id.is_empty());
+        let inventory = inventory_impl(&root, "kb-2").unwrap();
+        assert_eq!(inventory.sources.len(), 1);
+        assert_eq!(inventory.sources[0].freshness, "fresh");
+        assert!(!inventory.sources[0].headings.is_empty());
+        assert_eq!(inventory.chunks.len(), migrated.chunks.len());
 
         // 未变更重同步：不递增代际
         let r2 = run_sync_impl(&root, "kb-2", "op-2", &cancel, None).unwrap();
