@@ -1,7 +1,76 @@
-// 左侧边栏「知识库」管理面板：创建、授权来源、手动同步、进度取消与删除。
+// 左侧边栏「知识库」管理面板：创建、授权来源、手动同步、进度取消、删除与卡片/说明区折叠收起。
 import * as ipc from './ipc.js';
 import { promptDialog, toast } from './ui.js';
 import { t as tr } from './i18n.js';
+
+const COLLAPSE_KEY = 'feathermark.kb.panelCollapse.v1';
+
+/** 管理知识库面板的折叠状态（只读说明条 + 单个知识库卡片），支持 localStorage 持久化。 */
+export function createCollapseState(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  let noteCollapsed = false;
+  let collapsedCards = new Set();
+
+  function load() {
+    if (!storage) return;
+    try {
+      const raw = JSON.parse(storage.getItem(COLLAPSE_KEY) || '{}');
+      if (raw && typeof raw === 'object') {
+        noteCollapsed = Boolean(raw.noteCollapsed);
+        if (Array.isArray(raw.collapsedCards)) {
+          collapsedCards = new Set(raw.collapsedCards.map((id) => String(id)).filter(Boolean));
+        }
+      }
+    } catch (_) {}
+  }
+
+  function save() {
+    if (!storage) return;
+    try {
+      storage.setItem(COLLAPSE_KEY, JSON.stringify({
+        noteCollapsed,
+        collapsedCards: Array.from(collapsedCards),
+      }));
+    } catch (_) {}
+  }
+
+  load();
+
+  return {
+    isNoteCollapsed: () => noteCollapsed,
+    toggleNote() {
+      noteCollapsed = !noteCollapsed;
+      save();
+      return noteCollapsed;
+    },
+    isCardCollapsed: (baseId) => collapsedCards.has(baseId),
+    toggleCard(baseId) {
+      if (!baseId) return false;
+      if (collapsedCards.has(baseId)) collapsedCards.delete(baseId);
+      else collapsedCards.add(baseId);
+      save();
+      return collapsedCards.has(baseId);
+    },
+    setAllCards(baseIds, collapsed) {
+      for (const id of Array.isArray(baseIds) ? baseIds : []) {
+        if (!id) continue;
+        if (collapsed) collapsedCards.add(id);
+        else collapsedCards.delete(id);
+      }
+      save();
+    },
+    prune(validIds) {
+      const valid = new Set(Array.isArray(validIds) ? validIds : []);
+      let changed = false;
+      for (const id of Array.from(collapsedCards)) {
+        if (!valid.has(id)) {
+          collapsedCards.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) save();
+    },
+  };
+}
 
 function statusText(status) {
   const map = {
@@ -35,6 +104,7 @@ function progressText(p) {
 export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace, onBrowseBase }) {
   const progressMap = new Map(); // baseId -> { done, total, type }
   const reportMap = new Map(); // baseId -> SyncReport
+  const collapse = createCollapseState();
 
   async function ensureDisclosureIfSelecting(baseId) {
     const selected = knowledgeService.getSelectedIds();
@@ -129,12 +199,52 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
   function render() {
     if (!container) return;
     const { bases, selectedIds, activeOps } = knowledgeService.getState();
+    collapse.prune(bases.map((b) => b.id));
     container.innerHTML = '';
 
-    const note = document.createElement('div');
-    note.className = 'kb-note';
-    note.textContent = tr('kb.readOnlyNote');
-    container.appendChild(note);
+    const noteCollapsed = collapse.isNoteCollapsed();
+    const noteWrap = document.createElement('div');
+    noteWrap.className = 'kb-note' + (noteCollapsed ? ' collapsed' : '');
+    const noteToggle = document.createElement('button');
+    noteToggle.type = 'button';
+    noteToggle.className = 'kb-note-toggle';
+    noteToggle.setAttribute('aria-expanded', String(!noteCollapsed));
+    noteToggle.title = noteCollapsed ? tr('kb.expand') : tr('kb.collapse');
+    const noteCaret = document.createElement('span');
+    noteCaret.className = 'kb-caret';
+    noteCaret.textContent = noteCollapsed ? '▸' : '▾';
+    const noteHeading = document.createElement('span');
+    noteHeading.className = 'kb-note-label';
+    noteHeading.textContent = tr('kb.readOnlyTitle');
+    noteToggle.append(noteCaret, noteHeading);
+    noteToggle.addEventListener('click', () => {
+      collapse.toggleNote();
+      render();
+    });
+    noteWrap.appendChild(noteToggle);
+    if (!noteCollapsed) {
+      const noteBody = document.createElement('div');
+      noteBody.className = 'kb-note-body';
+      noteBody.textContent = tr('kb.readOnlyNote');
+      noteWrap.appendChild(noteBody);
+    }
+    container.appendChild(noteWrap);
+
+    if (bases.length >= 2) {
+      const bulkBar = document.createElement('div');
+      bulkBar.className = 'kb-bulk-bar';
+      const allCollapsed = bases.every((b) => collapse.isCardCollapsed(b.id));
+      const bulkBtn = document.createElement('button');
+      bulkBtn.type = 'button';
+      bulkBtn.className = 'mini-btn kb-bulk-toggle';
+      bulkBtn.textContent = allCollapsed ? tr('kb.expandAll') : tr('kb.collapseAll');
+      bulkBtn.addEventListener('click', () => {
+        collapse.setAllCards(bases.map((b) => b.id), !allCollapsed);
+        render();
+      });
+      bulkBar.appendChild(bulkBtn);
+      container.appendChild(bulkBar);
+    }
 
     if (!bases.length) {
       const empty = document.createElement('div');
@@ -161,11 +271,25 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     }
 
     for (const base of bases) {
+      const isCollapsed = collapse.isCardCollapsed(base.id);
       const card = document.createElement('div');
-      card.className = 'kb-card' + (selectedIds.includes(base.id) ? ' active' : '');
+      card.className = 'kb-card' + (selectedIds.includes(base.id) ? ' active' : '') + (isCollapsed ? ' collapsed' : '');
 
       const head = document.createElement('div');
       head.className = 'kb-card-head';
+
+      const foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'kb-card-toggle';
+      foldBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      foldBtn.setAttribute('aria-label', isCollapsed ? tr('kb.expand') : tr('kb.collapse'));
+      foldBtn.title = isCollapsed ? tr('kb.expand') : tr('kb.collapse');
+      foldBtn.textContent = isCollapsed ? '▸' : '▾';
+      foldBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        collapse.toggleCard(base.id);
+        render();
+      });
 
       const isEnabled = !base.usageStatus || base.usageStatus === 'enabled';
       const chk = document.createElement('input');
@@ -183,14 +307,18 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       const title = document.createElement('span');
       title.className = 'kb-card-title';
       title.textContent = base.name;
-      title.title = base.name;
+      title.title = `${base.name} (${isCollapsed ? tr('kb.expand') : tr('kb.collapse')})`;
+      title.addEventListener('click', () => {
+        collapse.toggleCard(base.id);
+        render();
+      });
 
       const opId = activeOps.get(base.id);
       const badge = document.createElement('span');
       badge.className = `kb-badge st-${opId ? 'indexing' : base.status}`;
       badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
 
-      head.append(chk, title, badge);
+      head.append(foldBtn, chk, title, badge);
       card.appendChild(head);
 
       const meta = document.createElement('div');
@@ -213,6 +341,11 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         err.className = 'kb-error';
         err.textContent = base.lastError;
         card.appendChild(err);
+      }
+
+      if (isCollapsed && !opId) {
+        container.appendChild(card);
+        continue;
       }
 
       const report = reportMap.get(base.id);

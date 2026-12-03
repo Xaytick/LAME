@@ -18,6 +18,7 @@ const DICT = {
     'side.caseSensitive': '区分大小写',
     // 知识库
     'kb.title': '知识库', 'kb.new': '新建知识库',
+    'kb.readOnlyTitle': '只读说明', 'kb.expand': '展开', 'kb.collapse': '收起', 'kb.expandAll': '全部展开', 'kb.collapseAll': '全部收起',
     'kb.readOnlyNote': '原始文档保持只读；派生索引保存在应用数据目录，不会修改你的源文件。',
     'kb.empty': '还没有本地知识库。新建后可添加文件、文件夹或当前工作区。',
     'kb.createBtn': '新建知识库', 'kb.createFromWorkspace': '从当前工作区创建',
@@ -449,6 +450,7 @@ const DICT = {
     'side.workspaceSearch': 'Search in Workspace', 'side.searchPlaceholder': 'Search content…',
     'side.caseSensitive': 'Match case',
     'kb.title': 'Knowledge Base', 'kb.new': 'New Knowledge Base',
+    'kb.readOnlyTitle': 'Read-only notice', 'kb.expand': 'Expand', 'kb.collapse': 'Collapse', 'kb.expandAll': 'Expand all', 'kb.collapseAll': 'Collapse all',
     'kb.readOnlyNote': 'Source files remain read-only; derived indexes are stored in app data only.',
     'kb.empty': 'No local knowledge bases yet. Create one and add files, folders, or the workspace.',
     'kb.createBtn': 'New Knowledge Base', 'kb.createFromWorkspace': 'Create from Workspace',

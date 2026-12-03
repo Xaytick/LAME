@@ -16,7 +16,13 @@ import { getModels, onModelsChange } from './model-list.js';
 import { parseEdits, applyEdits, fencesBalanced, contentSignature } from './agent.js';
 import { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, formatKnowledgeHitCopy, annotateKnowledgeMarks } from './citations.js';
 import { estimateTokens, outputBudget, DEFAULT_KB_BUDGET } from './token-budget.js';
-import { buildContext } from './context-builder.js';
+import {
+  buildContext,
+  buildSourceSystemPrompt,
+  mergeReferenceIntoLastUser,
+  resolveRetrievalQuery,
+  shouldSkipWebSearch,
+} from './context-builder.js';
 import { t as tr } from './i18n.js';
 import { listSkills, getSkill, upsertSkill, deleteSkill, parseSkillMarkdown, toSkillMarkdown, skillVariables, fillSkillVariables, MAX_SKILLS } from './skills.js';
 
@@ -1227,6 +1233,9 @@ function numberedLines(lines, startNo) {
     turnCancelled = false;
 
     try {
+      const prevHistory = s.messages
+        .filter((m) => m.status !== 'error' && m !== assistantMsg && m !== userMsg)
+        .map((m) => ({ role: m.role, content: m.content }));
       const selectedKbIds = knowledgeService ? knowledgeService.getSelectedIds() : [];
       let kbHits = [];
       let kbRelated = [];
@@ -1240,9 +1249,10 @@ function numberedLines(lines, startNo) {
         assistantMsg.status = 'searching_kb';
         renderMessages();
         updateSendState();
+        const kbQuery = resolveRetrievalQuery(content, prevHistory) || content;
         try {
           const kbRes = await knowledgeService.query({
-            query: content,
+            query: kbQuery,
             baseIds: selectedKbIds,
             maxHits: 6,
             tokenBudget: DEFAULT_KB_BUDGET,
@@ -1260,7 +1270,7 @@ function numberedLines(lines, startNo) {
           kbTrace = {
             traceId: kbRes.traceId || `tr-${turnId}`,
             baseIds: selectedKbIds.slice(),
-            query: content,
+            query: kbQuery,
             createdAt: Date.now(),
           };
         } catch (err) {
@@ -1301,6 +1311,15 @@ function numberedLines(lines, startNo) {
         skillBudget -= chunk.length;
       }
       const skill = skillPrompts.length ? { name: activeSkills[0].name } : null;
+      const hasSelection = contextMode === 'selection'
+        || Boolean(editor && editor.cm && typeof editor.cm.somethingSelected === 'function' && editor.cm.somethingSelected());
+      const effectiveWebSearch = webSearch && !shouldSkipWebSearch(content, { hasSelection });
+      const ctxBuilt = buildContextMessage(usedAttachments, kbHits, rawHistory);
+      const sourceProtocol = buildSourceSystemPrompt({
+        webSearch: effectiveWebSearch,
+        kbState,
+        kbHitCount: (ctxBuilt.usedSources || []).length,
+      });
       const system = [
         '你是 FeatherMark 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',
         '默认使用简体中文；用户用英文提问时用英文回答。',
@@ -1308,17 +1327,17 @@ function numberedLines(lines, startNo) {
         '当用户要求修改文档/选区时，只输出编辑指令，不要输出解释或整篇文档：',
         'REPLACE 起-止\n新内容（可多行）\nDELETE 起-止\nINSERT N\n新内容（可多行）\nEND',
         '行号必须取自带行号的原文；只输出改动行，没改的行不要重复。只是问问题时正常回答，不要输出编辑指令。',
-        webSearch ? '\n本次已开启联网搜索：事实性、时效性或需要查证的问题请先联网检索再回答，并在相关句子后给出来源链接。' : '',
+        sourceProtocol,
         skillPrompts.join(''),
       ]
         .filter(Boolean)
         .join('\n');
-      const ctxBuilt = buildContextMessage(usedAttachments, kbHits, rawHistory);
-      const ctx = ctxBuilt.ctxText;
       const history = ctxBuilt.history;
-      const messages = [{ role: 'system', content: system }];
-      if (ctx) messages.push({ role: 'user', content: ctx });
-      // 多模态图片：把以 data URL 发送的图片作为独立 content part 附在同一条 user 消息上。
+      let messages = [{ role: 'system', content: system }, ...history];
+      if (ctxBuilt.ctxText) {
+        messages = mergeReferenceIntoLastUser(messages, ctxBuilt.ctxText);
+      }
+      // 多模态图片：把以 data URL 发送的图片作为独立 content part 附在最后一条 user 消息上。
       // 没有图片时保持纯字符串 content，兼容所有 OpenAI 兼容服务商。
       const visionParts = usedAttachments
         .filter((a) => a.isImage && a.mode === 'dataurl' && a.dataUrl)
@@ -1326,15 +1345,18 @@ function numberedLines(lines, startNo) {
       if (visionParts.length) {
         const last = messages[messages.length - 1];
         if (last && last.role === 'user') {
-          last.content = [
-            { type: 'text', text: String(last.content || content) },
-            ...visionParts,
-          ];
+          if (Array.isArray(last.content)) {
+            last.content = [...last.content, ...visionParts];
+          } else {
+            last.content = [
+              { type: 'text', text: String(last.content || content) },
+              ...visionParts,
+            ];
+          }
         } else {
           messages.push({ role: 'user', content: [{ type: 'text', text: content }, ...visionParts] });
         }
       }
-      messages.push(...history);
 
       if (ctxBuilt.warnings.includes('doc_clipped')) {
         toast(tr('chat.ctxTruncated'), { duration: 3200 });
@@ -1342,9 +1364,9 @@ function numberedLines(lines, startNo) {
 
       const requestId = uid();
       streamRequestId = requestId;
-      assistantMsg.status = webSearch ? 'searching' : 'streaming';
+      assistantMsg.status = effectiveWebSearch ? 'searching' : 'streaming';
       renderMessages();
-      let searchState = webSearch ? 'pending' : 'off';
+      let searchState = effectiveWebSearch ? 'pending' : 'off';
       let searchError = '';
       const unlisten = await listen('ai-chat-stream', (event) => {
         const p = event.payload || {};
@@ -1380,7 +1402,7 @@ function numberedLines(lines, startNo) {
         const writeIntent = /(写|创作|扩写|续写|翻译|rewrite|translate|写一篇|起草)/i.test(content);
         const budgetKind = writeIntent ? 'write' : 'chat';
         res = await ipc.aiChatStream(requestId, messages, {
-          maxTokens: outputBudget(budgetKind), temperature: 0.3, webSearch,
+          maxTokens: outputBudget(budgetKind), temperature: 0.3, webSearch: effectiveWebSearch,
         });
       } finally {
         unlisten();
@@ -1402,7 +1424,7 @@ function numberedLines(lines, startNo) {
         assistantMsg.content = linkCitationMarks(assistantMsg.content, cites);
       }
       // 固化联网状态：失败或未联网时明确标记，避免用户误以为已查证
-      if (webSearch) {
+      if (effectiveWebSearch) {
         assistantMsg.searchState = searchState;
         if (searchState === 'failed') assistantMsg.searchError = searchError;
       }
