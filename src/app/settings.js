@@ -745,6 +745,21 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     searchKeyInput.spellcheck = false;
     searchKeyInput.title = tr('set.searchKeyHint');
 
+    // 可选语义向量检索（Embedding）：兼容 OpenAI / Ollama /v1/embeddings
+    const embToggle = toggle(false, () => {});
+    const embBaseInput = document.createElement('input');
+    embBaseInput.type = 'text';
+    embBaseInput.placeholder = tr('set.embBaseUrlPlaceholder');
+    embBaseInput.spellcheck = false;
+    const embModelInput = document.createElement('input');
+    embModelInput.type = 'text';
+    embModelInput.placeholder = tr('set.embModelPlaceholder');
+    embModelInput.spellcheck = false;
+    const embKeyInput = document.createElement('input');
+    embKeyInput.type = 'password';
+    embKeyInput.placeholder = tr('set.embKeyPlaceholder');
+    embKeyInput.spellcheck = false;
+
     const saveBtn = document.createElement('button');
     saveBtn.className = 'btn';
     saveBtn.textContent = tr('set.saveAndTest');
@@ -790,6 +805,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       wideRow(tr('set.extraBody'), tr('set.extraBodyDesc'), extraInput)
     );
     wrap.appendChild(wideRow(tr('set.skipTemp'), tr('set.skipTempDesc'), skipToggle));
+    wrap.appendChild(wideRow(tr('set.embEnable'), tr('set.embEnableDesc'), embToggle));
+    wrap.appendChild(wideRow(tr('set.embBaseUrl'), tr('set.embBaseUrlDesc'), embBaseInput));
+    wrap.appendChild(wideRow(tr('set.embModel'), tr('set.embModelDesc'), embModelInput));
+    wrap.appendChild(wideRow(tr('set.embKey'), tr('set.embKeyDesc'), embKeyInput));
     wrap.appendChild(result);
     wrap.appendChild(status);
 
@@ -875,6 +894,12 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
           ? tr('set.keySaved', { k: aiCfg.search_key_hint }) : tr('set.searchKeyPlaceholder');
         extraInput.value = aiCfg.extra_body || '{}';
         skipToggle.classList.toggle('on', !!aiCfg.skip_temperature);
+        embToggle.classList.toggle('on', !!aiCfg.embedding_enabled);
+        embBaseInput.value = aiCfg.embedding_base_url || '';
+        embModelInput.value = aiCfg.embedding_model || '';
+        embKeyInput.value = '';
+        embKeyInput.placeholder = aiCfg.has_embedding_key
+          ? tr('set.keySaved', { k: aiCfg.embedding_key_hint }) : tr('set.embKeyPlaceholder');
         syncModelsFromConfig(aiCfg.model);
         renderModelChips();
         status.textContent = '';
@@ -900,6 +925,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
           maxTokens: 4096,
           extraBody: extraInput.value || '{}',
           skipTemperature: skipToggle.classList.contains('on'),
+          embeddingEnabled: embToggle.classList.contains('on'),
+          embeddingBaseUrl: embBaseInput.value,
+          embeddingModel: embModelInput.value,
+          embeddingApiKey: embKeyInput.value || null,
         });
         const list = await ipc.aiModels();
         modelList.innerHTML = '';
@@ -935,13 +964,27 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
           maxTokens: 4096,
           extraBody: extraInput.value || '{}',
           skipTemperature: skipToggle.classList.contains('on'),
+          embeddingEnabled: embToggle.classList.contains('on'),
+          embeddingBaseUrl: embBaseInput.value,
+          embeddingModel: embModelInput.value,
+          embeddingApiKey: embKeyInput.value || null,
         });
         addModel(modelInput.value.trim());
         const r = await ipc.aiTest();
         result.style.color = 'var(--accent)';
-        result.textContent = tr('set.connectionOk', { m: r.model, ms: r.latency_ms });
+        let msg = tr('set.connectionOk', { m: r.model, ms: r.latency_ms });
+        if (embToggle.classList.contains('on')) {
+          try {
+            const er = await ipc.aiEmbeddingTest();
+            msg += tr('set.embTestOk', { m: er.model, d: er.dim, ms: er.latency_ms });
+          } catch (embErr) {
+            msg += tr('set.embTestFail', { e: ipc.describeError(embErr) });
+          }
+        }
+        result.textContent = msg;
         keyInput.value = '';
         searchKeyInput.value = '';
+        embKeyInput.value = '';
         load();
       } catch (e) {
         result.style.color = '#e5484d';

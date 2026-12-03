@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
@@ -25,6 +25,12 @@ const MAX_CHUNK_LINES: usize = 48;
 const CHUNK_OVERLAP_LINES: usize = 6;
 const MIN_HIT_SCORE: f64 = 1.5;
 const ENABLE_CJK_SINGLE_FALLBACK: bool = false;
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+const BM25_DELTA: f64 = 0.5;
+const RRF_K: f64 = 60.0;
+const MIN_SEMANTIC_SIM: f32 = 0.35;
+const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 // 只用于弱匹配护栏：这些词本身不足以证明片段与问题相关。
 const STOPWORDS: &[&str] = &[
@@ -83,6 +89,14 @@ pub struct KnowledgeSourceRecord {
     pub mtime: u64,
     pub size: u64,
     pub status: String, // "ready" | "unavailable"
+    #[serde(default)]
+    pub doc_title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +121,8 @@ pub struct KnowledgeChunk {
 #[serde(rename_all = "camelCase")]
 struct BaseSnapshot {
     generation: u64,
+    #[serde(default)]
+    schema_version: u32,
     sources: Vec<KnowledgeSourceRecord>,
     chunks: Vec<KnowledgeChunk>,
 }
@@ -204,6 +220,8 @@ pub struct InventorySource {
     pub freshness: String, // "fresh" | "stale" | "unavailable"
     pub chunk_count: usize,
     pub headings: Vec<InventoryHeading>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,11 +301,33 @@ pub struct KnowledgeQueryInput {
 
 // ---------------------------------------------------------------- 运行时状态
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VectorIndex {
+    generation: u64,
+    model: String,
+    dim: usize,
+    vectors: HashMap<String, Vec<f32>>,
+}
+
+pub struct CachedBaseIndex {
+    generation: u64,
+    snapshot: BaseSnapshot,
+    doc_freq: HashMap<String, usize>,
+    avg_chunk_len: f64,
+    chunk_lens: Vec<usize>,
+    chunk_text_lower: Vec<String>,
+    chunk_heading_lower: Vec<String>,
+    source_meta_lower: HashMap<String, (String, String)>,
+}
+
 pub struct KnowledgeState {
     pub manifest_lock: Arc<Mutex<()>>,
     pub feedback_lock: Mutex<()>,
     pub active_syncs: Mutex<HashSet<String>>,
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub index_cache: Arc<Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
+    pub vector_cache: Arc<Mutex<HashMap<String, Arc<VectorIndex>>>>,
 }
 
 impl Default for KnowledgeState {
@@ -297,6 +337,8 @@ impl Default for KnowledgeState {
             feedback_lock: Mutex::new(()),
             active_syncs: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
+            index_cache: Arc::new(Mutex::new(HashMap::new())),
+            vector_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -459,6 +501,7 @@ fn load_snapshot(root: &Path, base_id: &str, generation: u64) -> Result<BaseSnap
     if generation == 0 {
         return Ok(BaseSnapshot {
             generation: 0,
+            schema_version: 0,
             sources: Vec::new(),
             chunks: Vec::new(),
         });
@@ -491,13 +534,96 @@ fn save_snapshot(root: &Path, base_id: &str, snap: &BaseSnapshot) -> Result<(), 
     write_atomic(&snapshot_path(root, base_id, snap.generation), &bytes)
 }
 
-fn cleanup_old_snapshots(root: &Path, base_id: &str, keep_gen: u64) {
+fn vector_index_path(root: &Path, base_id: &str, generation: u64) -> PathBuf {
+    base_dir(root, base_id).join(format!("vec-{}.json", generation))
+}
+
+fn load_vector_index(root: &Path, base_id: &str, generation: u64) -> Option<VectorIndex> {
+    if generation == 0 {
+        return None;
+    }
+    let p = vector_index_path(root, base_id, generation);
+    let raw = fs::read_to_string(&p).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_vector_index(root: &Path, base_id: &str, idx: &VectorIndex) -> Result<(), String> {
+    let bytes = serde_json::to_vec(idx)
+        .map_err(|e| knowledge_err("SERIALIZE_FAILED", "Io", "", &e.to_string(), false))?;
+    write_atomic(&vector_index_path(root, base_id, idx.generation), &bytes)
+}
+
+fn load_cached_vector_index(
+    root: &Path,
+    base_id: &str,
+    generation: u64,
+    model: &str,
+    cache: Option<&Mutex<HashMap<String, Arc<VectorIndex>>>>,
+) -> Option<Arc<VectorIndex>> {
+    if generation == 0 || model.is_empty() {
+        return None;
+    }
+    if let Some(c) = cache {
+        if let Ok(map) = c.lock() {
+            if let Some(entry) = map.get(base_id) {
+                if entry.generation == generation && entry.model == model {
+                    return Some(Arc::clone(entry));
+                }
+            }
+        }
+    }
+    let loaded = load_vector_index(root, base_id, generation).filter(|v| v.model == model)?;
+    let arc = Arc::new(loaded);
+    if let Some(c) = cache {
+        if let Ok(mut map) = c.lock() {
+            map.insert(base_id.to_string(), Arc::clone(&arc));
+        }
+    }
+    Some(arc)
+}
+
+fn reconcile_vector_reuse(
+    snap: &BaseSnapshot,
+    prev_vec: Option<&VectorIndex>,
+) -> (HashMap<String, Vec<f32>>, Vec<String>, Vec<String>) {
+    let mut next_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut missing_ids: Vec<String> = Vec::new();
+    let mut missing_texts: Vec<String> = Vec::new();
+    for ck in &snap.chunks {
+        if let Some(existing) = prev_vec.and_then(|v| v.vectors.get(&ck.chunk_id)) {
+            next_vectors.insert(ck.chunk_id.clone(), existing.clone());
+        } else {
+            missing_ids.push(ck.chunk_id.clone());
+            missing_texts.push(if ck.heading_path.is_empty() {
+                ck.text.clone()
+            } else {
+                format!("{}\n{}", ck.heading_path, ck.text)
+            });
+        }
+    }
+    (next_vectors, missing_ids, missing_texts)
+}
+
+fn cleanup_old_gen_snapshots(root: &Path, base_id: &str, keep_gen: u64) {
     let dir = base_dir(root, base_id);
     if let Ok(entries) = fs::read_dir(&dir) {
         let keep_name = format!("gen-{}.json", keep_gen);
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("gen-") && name.ends_with(".json") && name != keep_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn cleanup_old_vector_indexes(root: &Path, base_id: &str, keep_gen: u64) {
+    let dir = base_dir(root, base_id);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let keep_vec = format!("vec-{}.json", keep_gen);
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("vec-") && name.ends_with(".json") && name != keep_vec {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -607,6 +733,201 @@ fn is_markdown_path(path: &Path) -> bool {
         .unwrap_or("")
         .to_lowercase();
     matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd")
+}
+
+#[derive(Debug, Default, Clone)]
+struct DocMetadata {
+    doc_title: String,
+    tags: Vec<String>,
+    aliases: Vec<String>,
+    links: Vec<String>,
+}
+
+fn push_unique_capped(list: &mut Vec<String>, item: String, cap: usize) {
+    let clean = item.trim().to_string();
+    if clean.is_empty() || list.len() >= cap {
+        return;
+    }
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+        list.push(clean);
+    }
+}
+
+fn strip_quotes(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        t[1..t.len() - 1].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_yaml_inline_list(val: &str) -> Vec<String> {
+    let trimmed = val.trim();
+    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    inner
+        .split(|c| c == ',' || c == '，')
+        .map(|s| strip_quotes(s).trim_start_matches('#').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_hex_color(s: &str) -> bool {
+    matches!(s.len(), 3 | 6 | 8) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn normalize_link_target(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return None;
+    }
+    let no_frag = t.split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("").trim();
+    if no_query.is_empty() {
+        return None;
+    }
+    let norm = no_query.replace('\\', "/").trim_start_matches("./").to_string();
+    if norm.is_empty() { None } else { Some(norm) }
+}
+
+fn tag_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?:^|[\s(（\[])#([\p{L}\p{N}_\-/]{2,32})").unwrap())
+}
+
+fn md_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[[^\]]+\]\(([^)\s]+)\)").unwrap())
+}
+
+fn wiki_link_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap())
+}
+
+/// 解析 Markdown 元数据：YAML Frontmatter（title/tags/aliases）、正文 #标签 以及相对链接 / [[双链]]。
+fn parse_markdown_metadata(raw_text: &str) -> DocMetadata {
+    let mut meta = DocMetadata::default();
+    let normalized = normalize_newlines(raw_text);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.is_empty() {
+        return meta;
+    }
+
+    let mut body_start = 0usize;
+    if lines[0].trim() == "---" {
+        let mut active_list_key: Option<&str> = None;
+        let max_end = lines.len().min(80);
+        for i in 1..max_end {
+            let trimmed = lines[i].trim();
+            if trimmed == "---" || trimmed == "..." {
+                body_start = i + 1;
+                break;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let clean = strip_quotes(item).trim_start_matches('#').trim().to_string();
+                match active_list_key {
+                    Some("tags") => push_unique_capped(&mut meta.tags, clean, 32),
+                    Some("aliases") => push_unique_capped(&mut meta.aliases, clean, 32),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim().to_lowercase();
+                let val = v.trim();
+                active_list_key = None;
+                match key.as_str() {
+                    "title" => {
+                        let t = strip_quotes(val);
+                        if !t.is_empty() {
+                            meta.doc_title = t;
+                        }
+                    }
+                    "tags" | "tag" => {
+                        if val.is_empty() {
+                            active_list_key = Some("tags");
+                        } else {
+                            for t in parse_yaml_inline_list(val) {
+                                push_unique_capped(&mut meta.tags, t, 32);
+                            }
+                        }
+                    }
+                    "aliases" | "alias" => {
+                        if val.is_empty() {
+                            active_list_key = Some("aliases");
+                        } else {
+                            for a in parse_yaml_inline_list(val) {
+                                push_unique_capped(&mut meta.aliases, a, 32);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let tag_re = tag_regex();
+    let md_link_re = md_link_regex();
+    let wiki_link_re = wiki_link_regex();
+
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    for line in &lines[body_start..] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if parse_atx_heading(trimmed).is_none() {
+            for cap in tag_re.captures_iter(line) {
+                if let Some(m) = cap.get(1) {
+                    let tag = m.as_str();
+                    if !is_hex_color(tag) {
+                        push_unique_capped(&mut meta.tags, tag.to_string(), 32);
+                    }
+                }
+            }
+        }
+        for cap in md_link_re.captures_iter(line) {
+            if let Some(m) = cap.get(1) {
+                if let Some(target) = normalize_link_target(m.as_str()) {
+                    push_unique_capped(&mut meta.links, target, 64);
+                }
+            }
+        }
+        for cap in wiki_link_re.captures_iter(line) {
+            if let Some(m) = cap.get(1) {
+                let raw_t = m.as_str().split('|').next().unwrap_or("").split('#').next().unwrap_or("").trim();
+                if !raw_t.is_empty() {
+                    push_unique_capped(&mut meta.links, raw_t.to_string(), 64);
+                }
+            }
+        }
+    }
+
+    meta
 }
 
 /// 片段锚点：优先用标题路径，非 Markdown 或裸文本用首个非空行。
@@ -1198,6 +1519,7 @@ fn count_term_matches(haystack: &str, term: &str, cap: usize) -> usize {
     count
 }
 
+#[cfg(test)]
 fn score_chunk(query_lower: &str, terms: &[String], chunk: &KnowledgeChunk, title: &str) -> (f64, Vec<String>) {
     let text_lower = chunk.text.to_lowercase();
     let heading_lower = chunk.heading_path.to_lowercase();
@@ -1228,6 +1550,251 @@ fn score_chunk(query_lower: &str, terms: &[String], chunk: &KnowledgeChunk, titl
         score += (matched.len() as f64) * 1.1;
     }
     (score, matched)
+}
+
+fn load_or_build_cached_index(
+    root: &Path,
+    base_id: &str,
+    generation: u64,
+    cache: Option<&Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
+) -> Result<Arc<CachedBaseIndex>, String> {
+    if let Some(c) = cache {
+        if let Ok(map) = c.lock() {
+            if let Some(entry) = map.get(base_id) {
+                if entry.generation == generation {
+                    return Ok(Arc::clone(entry));
+                }
+            }
+        }
+    }
+    let snapshot = load_snapshot(root, base_id, generation)?;
+    let src_map: HashMap<&str, &KnowledgeSourceRecord> = snapshot
+        .sources
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let mut doc_freq: HashMap<String, usize> = HashMap::new();
+    let mut chunk_lens: Vec<usize> = Vec::with_capacity(snapshot.chunks.len());
+    let mut chunk_text_lower: Vec<String> = Vec::with_capacity(snapshot.chunks.len());
+    let mut chunk_heading_lower: Vec<String> = Vec::with_capacity(snapshot.chunks.len());
+    let mut source_meta_lower: HashMap<String, (String, String)> = HashMap::with_capacity(snapshot.sources.len());
+    for src in &snapshot.sources {
+        let mut title_meta = src.display_name.to_lowercase();
+        if !src.doc_title.is_empty() {
+            title_meta.push(' ');
+            title_meta.push_str(&src.doc_title.to_lowercase());
+        }
+        for alias in &src.aliases {
+            title_meta.push(' ');
+            title_meta.push_str(&alias.to_lowercase());
+        }
+        let tags_lower = src
+            .tags
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        source_meta_lower.insert(src.id.clone(), (title_meta, tags_lower));
+    }
+
+    let mut total_len = 0usize;
+    for ck in &snapshot.chunks {
+        let len = ck.text.chars().count().max(1);
+        chunk_lens.push(len);
+        total_len += len;
+        let t_low = ck.text.to_lowercase();
+        let h_low = ck.heading_path.to_lowercase();
+        let mut combined = String::with_capacity(t_low.len() + h_low.len() + 64);
+        combined.push_str(&t_low);
+        combined.push(' ');
+        combined.push_str(&h_low);
+        if let Some((title_meta, tags_lower)) = source_meta_lower.get(&ck.source_id) {
+            combined.push(' ');
+            combined.push_str(title_meta);
+            if !tags_lower.is_empty() {
+                combined.push(' ');
+                combined.push_str(tags_lower);
+            }
+        } else if let Some(src) = src_map.get(ck.source_id.as_str()) {
+            combined.push(' ');
+            combined.push_str(&src.display_name);
+        }
+        for term in tokenize_query(&combined) {
+            *doc_freq.entry(term).or_insert(0) += 1;
+        }
+        chunk_text_lower.push(t_low);
+        chunk_heading_lower.push(h_low);
+    }
+    let avg_chunk_len = if chunk_lens.is_empty() {
+        1.0
+    } else {
+        (total_len as f64 / chunk_lens.len() as f64).max(1.0)
+    };
+    let built = Arc::new(CachedBaseIndex {
+        generation,
+        snapshot,
+        doc_freq,
+        avg_chunk_len,
+        chunk_lens,
+        chunk_text_lower,
+        chunk_heading_lower,
+        source_meta_lower,
+    });
+    if let Some(c) = cache {
+        if let Ok(mut map) = c.lock() {
+            map.insert(base_id.to_string(), Arc::clone(&built));
+        }
+    }
+    Ok(built)
+}
+
+fn score_chunk_bm25(
+    query_lower: &str,
+    terms: &[String],
+    text_lower: &str,
+    heading_lower: &str,
+    title_meta: &str,
+    tags_lower: &str,
+    chunk_len: usize,
+    avg_chunk_len: f64,
+    total_docs: usize,
+    doc_freq: &HashMap<String, usize>,
+) -> (f64, Vec<String>) {
+    let mut score = 0.0;
+    if query_lower.chars().count() >= 3 && count_term_matches(text_lower, query_lower, 1) > 0 {
+        score += 6.0;
+    }
+    if query_lower.chars().count() >= 3
+        && (count_term_matches(heading_lower, query_lower, 1) > 0
+            || count_term_matches(title_meta, query_lower, 1) > 0
+            || count_term_matches(tags_lower, query_lower, 1) > 0)
+    {
+        score += 4.5;
+    }
+
+    let n_docs = total_docs.max(1) as f64;
+    let dl_norm = 1.0 - BM25_B + BM25_B * (chunk_len as f64 / avg_chunk_len.max(1.0));
+    let mut matched: Vec<String> = Vec::new();
+    for term in terms {
+        let body_hits = count_term_matches(text_lower, term, 6);
+        let head_hits = count_term_matches(heading_lower, term, 2);
+        let title_hits = count_term_matches(title_meta, term, 2);
+        let tag_hits = count_term_matches(tags_lower, term, 2);
+        let tf = body_hits as f64
+            + (head_hits as f64) * 2.5
+            + (title_hits as f64) * 2.2
+            + (tag_hits as f64) * 2.8;
+        if tf > 0.0 {
+            let df = (*doc_freq.get(term).unwrap_or(&0)).min(total_docs) as f64;
+            let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.5);
+            let term_score = idf * (((tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * dl_norm)) + BM25_DELTA);
+            matched.push(term.clone());
+            score += term_score;
+        }
+    }
+    if matched.len() > 1 {
+        score += (matched.len() as f64) * 0.9;
+    }
+    (score, matched)
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let xf = *x as f64;
+        let yf = *y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-9 {
+        0.0
+    } else {
+        (dot / denom) as f32
+    }
+}
+
+fn fuse_rrf(bm25_ids: &[String], vec_ids: &[String], k: f64) -> HashMap<String, f64> {
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    for (rank, id) in bm25_ids.iter().enumerate() {
+        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k + (rank + 1) as f64);
+    }
+    for (rank, id) in vec_ids.iter().enumerate() {
+        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k + (rank + 1) as f64);
+    }
+    scores
+}
+
+fn build_contextual_excerpt(chunks: &[KnowledgeChunk], chunk_idx: usize, max_chars: usize) -> String {
+    let Some(cur) = chunks.get(chunk_idx) else {
+        return String::new();
+    };
+    let base = cur.text.trim();
+    if base.chars().count() >= 420 {
+        return build_excerpt(base, max_chars);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if chunk_idx > 0 {
+        let prev = &chunks[chunk_idx - 1];
+        if prev.source_id == cur.source_id && prev.heading_path == cur.heading_path {
+            let prev_tail = build_excerpt(prev.text.trim(), 180);
+            if !prev_tail.is_empty() {
+                parts.push(prev_tail);
+            }
+        }
+    }
+    parts.push(base.to_string());
+    if chunk_idx + 1 < chunks.len() {
+        let next = &chunks[chunk_idx + 1];
+        if next.source_id == cur.source_id && next.heading_path == cur.heading_path {
+            let next_head = build_excerpt(next.text.trim(), 180);
+            if !next_head.is_empty() {
+                parts.push(next_head);
+            }
+        }
+    }
+    build_excerpt(&parts.join("\n…\n"), max_chars)
+}
+
+fn source_matches_link(src: &KnowledgeSourceRecord, link: &str) -> bool {
+    let l = link.trim().to_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    let disp = src.display_name.to_lowercase();
+    let stem = Path::new(&src.display_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let link_stem = Path::new(&l)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    disp == l || disp.ends_with(&format!("/{}", l)) || (!stem.is_empty() && (stem == l || stem == link_stem))
+}
+
+fn sources_linked(a: &KnowledgeSourceRecord, b: &KnowledgeSourceRecord) -> bool {
+    if a.id == b.id {
+        return false;
+    }
+    a.links.iter().any(|l| source_matches_link(b, l)) || b.links.iter().any(|l| source_matches_link(a, l))
+}
+
+fn sources_share_tag(a: &KnowledgeSourceRecord, b: &KnowledgeSourceRecord) -> bool {
+    if a.id == b.id || a.tags.is_empty() || b.tags.is_empty() {
+        return false;
+    }
+    a.tags
+        .iter()
+        .any(|t| b.tags.iter().any(|bt| bt.eq_ignore_ascii_case(t)))
 }
 
 fn build_excerpt(text: &str, max_chars: usize) -> String {
@@ -1288,9 +1855,11 @@ fn run_sync_with_lock(
 
     let prev_snap = load_snapshot(root, base_id, meta.generation).unwrap_or(BaseSnapshot {
         generation: meta.generation,
+        schema_version: 0,
         sources: Vec::new(),
         chunks: Vec::new(),
     });
+    let needs_metadata_migration = meta.generation > 0 && prev_snap.schema_version < SNAPSHOT_SCHEMA_VERSION;
 
     if let Some(a) = app {
         emit_progress(a, operation_id, base_id, "discovering", 0, 0, None);
@@ -1365,28 +1934,31 @@ fn run_sync_with_lock(
             .map(|p| p.id.clone())
             .unwrap_or_else(|| format!("src-{}", &short_hash(&format!("{}:{}", base_id, df.canonical_path))[..14]));
 
-        // 快速跳过条件：mtime 与 size 均未变化则直接复用已有分块，不触发新代际内容变更
-        if let Some(p) = prev {
-            if p.mtime == df.mtime && p.size == df.size {
-                if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
-                    let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
-                    if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
-                        skipped_sources.push(SkippedSource {
-                            path: df.canonical_path.clone(),
-                            reason: "BASE_SIZE_EXCEEDED".into(),
-                        });
+        let is_md = is_markdown_path(Path::new(&df.canonical_path));
+        // 快速跳过条件：mtime 与 size 均未变化且无需元数据迁移，则直接复用已有分块
+        if !needs_metadata_migration || !is_md {
+            if let Some(p) = prev {
+                if p.mtime == df.mtime && p.size == df.size {
+                    if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
+                        let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
+                        if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
+                            skipped_sources.push(SkippedSource {
+                                path: df.canonical_path.clone(),
+                                reason: "BASE_SIZE_EXCEEDED".into(),
+                            });
+                            continue;
+                        }
+                        total_text_bytes += reused_bytes;
+                        let mut cloned = p.clone();
+                        cloned.scope_ids = df.scope_ids.clone();
+                        cloned.display_name = df.display_name.clone();
+                        if cloned.scope_ids != p.scope_ids {
+                            content_changed = true;
+                        }
+                        new_sources.push(cloned);
+                        new_chunks.extend(existing_chunks.clone());
                         continue;
                     }
-                    total_text_bytes += reused_bytes;
-                    let mut cloned = p.clone();
-                    cloned.scope_ids = df.scope_ids.clone();
-                    cloned.display_name = df.display_name.clone();
-                    if cloned.scope_ids != p.scope_ids {
-                        content_changed = true;
-                    }
-                    new_sources.push(cloned);
-                    new_chunks.extend(existing_chunks.clone());
-                    continue;
                 }
             }
         }
@@ -1411,26 +1983,28 @@ fn run_sync_with_lock(
             continue;
         }
         let rev = bytes_hash(&raw_bytes);
-        if let Some(p) = prev {
-            if p.revision == rev {
-                if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
-                    let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
-                    if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
-                        skipped_sources.push(SkippedSource {
-                            path: df.canonical_path.clone(),
-                            reason: "BASE_SIZE_EXCEEDED".into(),
-                        });
+        if !needs_metadata_migration || !is_md {
+            if let Some(p) = prev {
+                if p.revision == rev {
+                    if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
+                        let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
+                        if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
+                            skipped_sources.push(SkippedSource {
+                                path: df.canonical_path.clone(),
+                                reason: "BASE_SIZE_EXCEEDED".into(),
+                            });
+                            continue;
+                        }
+                        total_text_bytes += reused_bytes;
+                        let mut cloned = p.clone();
+                        cloned.mtime = df.mtime;
+                        cloned.size = df.size;
+                        cloned.scope_ids = df.scope_ids.clone();
+                        cloned.display_name = df.display_name.clone();
+                        new_sources.push(cloned);
+                        new_chunks.extend(existing_chunks.clone());
                         continue;
                     }
-                    total_text_bytes += reused_bytes;
-                    let mut cloned = p.clone();
-                    cloned.mtime = df.mtime;
-                    cloned.size = df.size;
-                    cloned.scope_ids = df.scope_ids.clone();
-                    cloned.display_name = df.display_name.clone();
-                    new_sources.push(cloned);
-                    new_chunks.extend(existing_chunks.clone());
-                    continue;
                 }
             }
         }
@@ -1447,6 +2021,11 @@ fn run_sync_with_lock(
 
         let markdown = is_markdown_path(Path::new(&df.canonical_path));
         let chunks = chunk_text(&source_id, &rev, &decoded, markdown);
+        let doc_meta = if markdown {
+            parse_markdown_metadata(&decoded)
+        } else {
+            DocMetadata::default()
+        };
         if prev.is_some() {
             updated += 1;
         } else {
@@ -1464,6 +2043,10 @@ fn run_sync_with_lock(
             mtime: df.mtime,
             size: df.size,
             status: "ready".into(),
+            doc_title: doc_meta.doc_title,
+            tags: doc_meta.tags,
+            aliases: doc_meta.aliases,
+            links: doc_meta.links,
         });
         new_chunks.extend(chunks);
     }
@@ -1508,18 +2091,19 @@ fn run_sync_with_lock(
         "ready"
     };
 
-    // 仅当内容变化或首次建立快照时发布新代际；否则保留原 generation 避免空转
+    // 仅当内容变化、首次建立快照或旧快照需要升级 schema 时发布新代际；不在此处删旧 vec 文件，留给向量增量复用
     let next_gen = if status == "failed" {
         meta.generation
-    } else if content_changed || meta.generation == 0 {
+    } else if content_changed || meta.generation == 0 || needs_metadata_migration {
         let g = meta.generation + 1;
         let snap = BaseSnapshot {
             generation: g,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             sources: new_sources,
             chunks: new_chunks,
         };
         save_snapshot(root, base_id, &snap)?;
-        cleanup_old_snapshots(root, base_id, g);
+        cleanup_old_gen_snapshots(root, base_id, g);
         g
     } else {
         meta.generation
@@ -1559,10 +2143,23 @@ fn run_sync_with_lock(
     })
 }
 
+#[cfg(test)]
 fn query_impl(
     root: &Path,
     input: &KnowledgeQueryInput,
     cancel: &AtomicBool,
+) -> Result<RetrievalResult, String> {
+    query_impl_with_index(root, input, cancel, None, None, None, None)
+}
+
+fn query_impl_with_index(
+    root: &Path,
+    input: &KnowledgeQueryInput,
+    cancel: &AtomicBool,
+    cache: Option<&Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
+    vector_cache: Option<&Mutex<HashMap<String, Arc<VectorIndex>>>>,
+    query_vec: Option<(&str, &[f32])>,
+    extra_warning: Option<String>,
 ) -> Result<RetrievalResult, String> {
     let trace_id = format!("tr-{}", &short_hash(&format!("{}:{}", input.query, now_ms()))[..14]);
     if cancel.load(Ordering::Relaxed) {
@@ -1591,7 +2188,7 @@ fn query_impl(
     let max_hits = input.max_hits.unwrap_or(6).clamp(1, 20);
     let q_lower = input.query.trim().to_lowercase();
     let terms = tokenize_query(&input.query);
-    if terms.is_empty() {
+    if terms.is_empty() && query_vec.is_none() {
         return Ok(RetrievalResult {
             status: "empty".into(),
             hits: Vec::new(),
@@ -1602,9 +2199,28 @@ fn query_impl(
         });
     }
 
+    struct LoadedBase {
+        base_id: String,
+        cached: Arc<CachedBaseIndex>,
+        authorized_sources: HashMap<String, (KnowledgeSourceRecord, String)>,
+    }
+    struct ScoredCandidate {
+        score: f64,
+        matched: Vec<String>,
+        base_idx: usize,
+        chunk_idx: usize,
+        freshness: String,
+    }
+
     let mut skipped_sources: Vec<SkippedSource> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut scored: Vec<(f64, Vec<String>, String, KnowledgeSourceRecord, KnowledgeChunk, String)> = Vec::new();
+    if let Some(w) = extra_warning {
+        warnings.push(w);
+    }
+
+    let mut loaded_bases: Vec<LoadedBase> = Vec::new();
+    let mut bm25_scored: Vec<ScoredCandidate> = Vec::new();
+    let mut vec_scored: Vec<(f32, usize, usize, String)> = Vec::new();
 
     for bid in &input.base_ids {
         if cancel.load(Ordering::Relaxed) {
@@ -1628,7 +2244,7 @@ fn query_impl(
             warnings.push(format!("知识库「{}」尚未完成同步", meta.name));
             continue;
         }
-        let snap = match load_snapshot(root, bid, meta.generation) {
+        let cached = match load_or_build_cached_index(root, bid, meta.generation, cache) {
             Ok(s) => s,
             Err(_) => {
                 warnings.push(format!("知识库「{}」索引异常，请重建", meta.name));
@@ -1636,8 +2252,8 @@ fn query_impl(
             }
         };
 
-        let mut source_map: HashMap<&str, (&KnowledgeSourceRecord, String)> = HashMap::new();
-        for src in &snap.sources {
+        let mut authorized_sources: HashMap<String, (KnowledgeSourceRecord, String)> = HashMap::new();
+        for src in &cached.snapshot.sources {
             let p = Path::new(&src.canonical_path);
             // 每次查询实时重检 Scope 与磁盘可用性
             if is_symlink(p) || !p.is_file() {
@@ -1665,19 +2281,74 @@ fn query_impl(
                 Ok(m) if mtime_ms(&m) == src.mtime && m.len() == src.size => "fresh".to_string(),
                 _ => "stale".to_string(),
             };
-            source_map.insert(src.id.as_str(), (src, freshness));
+            authorized_sources.insert(src.id.clone(), (src.clone(), freshness));
         }
 
-        for ck in &snap.chunks {
-            let Some((src, freshness)) = source_map.get(ck.source_id.as_str()) else {
+        let vec_index = query_vec.and_then(|(model, _)| {
+            load_cached_vector_index(root, bid, meta.generation, model, vector_cache)
+        });
+        let base_idx = loaded_bases.len();
+        let total_docs = cached.snapshot.chunks.len();
+
+        for (chunk_idx, ck) in cached.snapshot.chunks.iter().enumerate() {
+            let Some((_src, freshness)) = authorized_sources.get(ck.source_id.as_str()) else {
                 continue;
             };
-            let (mut s, matched) = score_chunk(&q_lower, &terms, ck, &src.display_name);
-            s += feedback_delta(&feedback, &ck.note_id);
-            if s >= MIN_HIT_SCORE && !matched.is_empty() {
-                scored.push((s, matched, bid.clone(), (*src).clone(), ck.clone(), freshness.clone()));
+            if !terms.is_empty() {
+                let chunk_len = cached.chunk_lens.get(chunk_idx).copied().unwrap_or(1);
+                let text_lower = cached
+                    .chunk_text_lower
+                    .get(chunk_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let heading_lower = cached
+                    .chunk_heading_lower
+                    .get(chunk_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let (title_meta, tags_lower) = cached
+                    .source_meta_lower
+                    .get(&ck.source_id)
+                    .map(|(a, b)| (a.as_str(), b.as_str()))
+                    .unwrap_or(("", ""));
+                let (mut s, matched) = score_chunk_bm25(
+                    &q_lower,
+                    &terms,
+                    text_lower,
+                    heading_lower,
+                    title_meta,
+                    tags_lower,
+                    chunk_len,
+                    cached.avg_chunk_len,
+                    total_docs,
+                    &cached.doc_freq,
+                );
+                s += feedback_delta(&feedback, &ck.note_id);
+                if s >= MIN_HIT_SCORE && !matched.is_empty() {
+                    bm25_scored.push(ScoredCandidate {
+                        score: s,
+                        matched,
+                        base_idx,
+                        chunk_idx,
+                        freshness: freshness.clone(),
+                    });
+                }
+            }
+            if let (Some((_, qv)), Some(vidx)) = (query_vec, vec_index.as_ref()) {
+                if let Some(cv) = vidx.vectors.get(&ck.chunk_id) {
+                    let sim = cosine_similarity(qv, cv);
+                    if sim >= MIN_SEMANTIC_SIM {
+                        vec_scored.push((sim, base_idx, chunk_idx, freshness.clone()));
+                    }
+                }
             }
         }
+
+        loaded_bases.push(LoadedBase {
+            base_id: bid.clone(),
+            cached,
+            authorized_sources,
+        });
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -1691,22 +2362,83 @@ fn query_impl(
         });
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let related_pool = scored.clone();
-    scored.truncate(max_hits);
+    bm25_scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut final_candidates: Vec<ScoredCandidate> = if !vec_scored.is_empty() {
+        vec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let bm25_ids: Vec<String> = bm25_scored
+            .iter()
+            .map(|c| loaded_bases[c.base_idx].cached.snapshot.chunks[c.chunk_idx].chunk_id.clone())
+            .collect();
+        let vec_ids: Vec<String> = vec_scored
+            .iter()
+            .map(|c| loaded_bases[c.1].cached.snapshot.chunks[c.2].chunk_id.clone())
+            .collect();
+        let rrf_scores = fuse_rrf(&bm25_ids, &vec_ids, RRF_K);
+
+        let mut merged: HashMap<String, ScoredCandidate> = HashMap::new();
+        for cand in bm25_scored {
+            let ck = &loaded_bases[cand.base_idx].cached.snapshot.chunks[cand.chunk_idx];
+            let rrf = *rrf_scores.get(&ck.chunk_id).unwrap_or(&0.0)
+                + feedback_delta(&feedback, &ck.note_id) * 0.0015;
+            merged.insert(
+                ck.chunk_id.clone(),
+                ScoredCandidate {
+                    score: rrf,
+                    ..cand
+                },
+            );
+        }
+        for (_sim, base_idx, chunk_idx, freshness) in vec_scored {
+            let ck = &loaded_bases[base_idx].cached.snapshot.chunks[chunk_idx];
+            merged.entry(ck.chunk_id.clone()).or_insert_with(|| {
+                let rrf = *rrf_scores.get(&ck.chunk_id).unwrap_or(&0.0)
+                    + feedback_delta(&feedback, &ck.note_id) * 0.0015;
+                ScoredCandidate {
+                    score: rrf,
+                    matched: vec!["语义相关".to_string()],
+                    base_idx,
+                    chunk_idx,
+                    freshness,
+                }
+            });
+        }
+        let mut list: Vec<ScoredCandidate> = merged.into_values().collect();
+        list.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        list
+    } else {
+        bm25_scored
+    };
+
+    let matched_by_note: HashMap<String, Vec<String>> = final_candidates
+        .iter()
+        .map(|c| {
+            let ck = &loaded_bases[c.base_idx].cached.snapshot.chunks[c.chunk_idx];
+            (ck.note_id.clone(), c.matched.clone())
+        })
+        .collect();
+
+    final_candidates.truncate(max_hits);
 
     let char_budget = input.token_budget.map(|t| t.saturating_mul(2)).unwrap_or(usize::MAX);
     let mut used_chars = 0usize;
     let mut any_stale = false;
     let mut hits: Vec<KnowledgeHit> = Vec::new();
-    for (score, matched_terms, base_id, src, ck, freshness) in scored {
-        let excerpt = build_excerpt(&ck.text, 900);
+    let mut hit_meta: Vec<(usize, usize, KnowledgeSourceRecord)> = Vec::new();
+
+    for cand in final_candidates {
+        let lb = &loaded_bases[cand.base_idx];
+        let ck = &lb.cached.snapshot.chunks[cand.chunk_idx];
+        let Some((src, _)) = lb.authorized_sources.get(ck.source_id.as_str()) else {
+            continue;
+        };
+        let excerpt = build_contextual_excerpt(&lb.cached.snapshot.chunks, cand.chunk_idx, 900);
         let cost = excerpt.chars().count();
         if !hits.is_empty() && used_chars + cost > char_budget {
             break;
         }
         used_chars += cost;
-        if freshness == "stale" {
+        if cand.freshness == "stale" {
             any_stale = true;
         }
         let title = if ck.heading_path.is_empty() {
@@ -1716,62 +2448,81 @@ fn query_impl(
         };
         hits.push(KnowledgeHit {
             citation_id: format!("K{}", hits.len() + 1),
-            base_id,
-            source_id: src.id,
-            revision: ck.source_revision,
+            base_id: lb.base_id.clone(),
+            source_id: src.id.clone(),
+            revision: ck.source_revision.clone(),
             title,
-            display_path: src.display_name,
+            display_path: src.display_name.clone(),
             excerpt,
             line_range: [ck.line_start, ck.line_end],
             note_id: ck.note_id.clone(),
             anchor_title: ck.anchor_title.clone(),
             anchor_hash: ck.anchor_hash.clone(),
-            freshness,
-            score,
-            matched_terms: matched_terms.iter().take(6).cloned().collect(),
+            freshness: cand.freshness,
+            score: cand.score,
+            matched_terms: cand.matched.iter().take(6).cloned().collect(),
         });
+        hit_meta.push((cand.base_idx, cand.chunk_idx, src.clone()));
     }
 
+    let hit_note_ids: HashSet<&str> = hits.iter().map(|h| h.note_id.as_str()).collect();
     let mut related_hits: Vec<RelatedHit> = Vec::new();
-    'outer: for hit in &hits {
+    'outer: for (hit, (h_base_idx, h_chunk_idx, hit_src)) in hits.iter().zip(hit_meta.iter()) {
         let mut candidates: Vec<(u8, RelatedHit)> = Vec::new();
         let mut seen_notes: HashSet<String> = HashSet::new();
-        for (_, matched, _bid, src, ck, _) in &related_pool {
-            if ck.note_id == hit.note_id || !seen_notes.insert(ck.note_id.clone()) {
-                continue;
+        for (b_idx, lb) in loaded_bases.iter().enumerate() {
+            for (c_idx, ck) in lb.cached.snapshot.chunks.iter().enumerate() {
+                if hit_note_ids.contains(ck.note_id.as_str()) || !seen_notes.insert(ck.note_id.clone()) {
+                    continue;
+                }
+                let Some((src, _)) = lb.authorized_sources.get(ck.source_id.as_str()) else {
+                    continue;
+                };
+                let same_file = b_idx == *h_base_idx && src.id == hit.source_id;
+                let adjacent_section = same_file
+                    && !hit.anchor_title.is_empty()
+                    && (ck.anchor_title == hit.anchor_title || ck.heading_path == hit.anchor_title)
+                    && c_idx.abs_diff(*h_chunk_idx) <= 2;
+                let linked = sources_linked(hit_src, src);
+                let shared_tag = sources_share_tag(hit_src, src);
+                let shared_term = matched_by_note
+                    .get(&ck.note_id)
+                    .map(|m| m.iter().any(|t| hit.matched_terms.contains(t)))
+                    .unwrap_or(false);
+
+                let (priority, reason) = if adjacent_section {
+                    (5u8, "同节相邻")
+                } else if linked {
+                    (4u8, "互链文档")
+                } else if shared_tag {
+                    (3u8, "同标签")
+                } else if same_file {
+                    (2u8, "同文件")
+                } else if shared_term {
+                    (1u8, "同命中词")
+                } else {
+                    continue;
+                };
+                let title = if ck.heading_path.is_empty() {
+                    src.display_name.clone()
+                } else {
+                    format!("{} · {}", src.display_name, ck.heading_path)
+                };
+                candidates.push((
+                    priority,
+                    RelatedHit {
+                        source_id: src.id.clone(),
+                        revision: ck.source_revision.clone(),
+                        note_id: ck.note_id.clone(),
+                        anchor_title: ck.anchor_title.clone(),
+                        anchor_hash: ck.anchor_hash.clone(),
+                        title,
+                        display_path: src.display_name.clone(),
+                        line_range: [ck.line_start, ck.line_end],
+                        reason: reason.into(),
+                    },
+                ));
             }
-            let same_section = !hit.anchor_title.is_empty()
-                && (ck.anchor_title == hit.anchor_title || ck.heading_path == hit.anchor_title);
-            let same_file = src.id == hit.source_id;
-            let shared = matched.iter().any(|t| hit.matched_terms.contains(t));
-            let (priority, reason) = if same_section {
-                (3u8, "同主题")
-            } else if same_file {
-                (2u8, "同文件")
-            } else if shared {
-                (1u8, "同命中词")
-            } else {
-                continue;
-            };
-            let title = if ck.heading_path.is_empty() {
-                src.display_name.clone()
-            } else {
-                format!("{} · {}", src.display_name, ck.heading_path)
-            };
-            candidates.push((
-                priority,
-                RelatedHit {
-                    source_id: src.id.clone(),
-                    revision: ck.source_revision.clone(),
-                    note_id: ck.note_id.clone(),
-                    anchor_title: ck.anchor_title.clone(),
-                    anchor_hash: ck.anchor_hash.clone(),
-                    title,
-                    display_path: src.display_name.clone(),
-                    line_range: [ck.line_start, ck.line_end],
-                    reason: reason.into(),
-                },
-            ));
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, related) in candidates.into_iter().take(3) {
@@ -1816,7 +2567,7 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
         .find(|b| b.id == base_id)
         .ok_or_else(|| knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false))?;
     let snap = if meta.generation == 0 {
-        BaseSnapshot { generation: 0, sources: Vec::new(), chunks: Vec::new() }
+        BaseSnapshot { generation: 0, schema_version: 0, sources: Vec::new(), chunks: Vec::new() }
     } else {
         load_snapshot(root, base_id, meta.generation)?
     };
@@ -1868,6 +2619,7 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
             freshness,
             chunk_count,
             headings,
+            tags: src.tags.clone(),
         });
     }
 
@@ -2114,6 +2866,12 @@ pub fn knowledge_delete(
         return Err(knowledge_err("BASE_NOT_FOUND", "NotFound", "", "知识库不存在", false));
     }
     save_manifest(&root, &manifest)?;
+    if let Ok(mut cache) = state.index_cache.lock() {
+        cache.remove(&base_id);
+    }
+    if let Ok(mut vcache) = state.vector_cache.lock() {
+        vcache.remove(&base_id);
+    }
     let dir = base_dir(&root, &base_id);
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
@@ -2136,6 +2894,12 @@ pub fn knowledge_clear_all(
     if root.exists() {
         fs::remove_dir_all(&root)
             .map_err(|e| knowledge_err("CLEAR_FAILED", "Io", "", &e.to_string(), false))?;
+    }
+    if let Ok(mut cache) = state.index_cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut vcache) = state.vector_cache.lock() {
+        vcache.clear();
     }
     Ok(())
 }
@@ -2203,7 +2967,14 @@ pub fn knowledge_remove_source(
                 let next_gen = meta.generation + 1;
                 snap.generation = next_gen;
                 save_snapshot(&root, &meta.id, &snap)?;
-                cleanup_old_snapshots(&root, &meta.id, next_gen);
+                cleanup_old_gen_snapshots(&root, &meta.id, next_gen);
+                cleanup_old_vector_indexes(&root, &meta.id, next_gen);
+                if let Ok(mut cache) = state.index_cache.lock() {
+                    cache.remove(&meta.id);
+                }
+                if let Ok(mut vcache) = state.vector_cache.lock() {
+                    vcache.remove(&meta.id);
+                }
                 meta.generation = next_gen;
             }
         }
@@ -2237,6 +3008,7 @@ pub async fn knowledge_sync(
     }
     let cancel = register_cancel(&state, &op_id);
     let app_clone = app.clone();
+    let root_clone = root.clone();
     let bid_clone = base_id.clone();
     let op_clone = op_id.clone();
     let cancel_clone = cancel.clone();
@@ -2244,7 +3016,7 @@ pub async fn knowledge_sync(
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         run_sync_with_lock(
-            &root,
+            &root_clone,
             &bid_clone,
             &op_clone,
             &cancel_clone,
@@ -2254,11 +3026,83 @@ pub async fn knowledge_sync(
     })
     .await;
 
+    let report_res = res.map_err(|e| knowledge_err("SYNC_FAILED", "Io", "", &e.to_string(), true))?;
+
+    // 可选语义向量增量更新：仅对新增/变更 chunk 调 Embedding API，支持取消与进度上报；失败时静默保留 BM25+。
+    if let Ok(ref report) = report_res {
+        if report.status != "cancelled" && report.status != "failed" && report.generation > 0 {
+            let emb_cfg = crate::ai::load_config_for_knowledge(&app)
+                .filter(|c| crate::ai::embedding_configured(c));
+            if let Some(cfg) = emb_cfg {
+                if !cancel.load(Ordering::Relaxed) {
+                    if let Ok(snap) = load_snapshot(&root, &base_id, report.generation) {
+                        let prev_vec = load_vector_index(&root, &base_id, report.generation)
+                            .or_else(|| {
+                                report
+                                    .generation
+                                    .checked_sub(1)
+                                    .and_then(|g| load_vector_index(&root, &base_id, g))
+                            })
+                            .filter(|v| v.model == cfg.embedding_model);
+                        let (mut next_vectors, missing_ids, missing_texts) =
+                            reconcile_vector_reuse(&snap, prev_vec.as_ref());
+                        let mut ok_to_save = missing_ids.is_empty() && prev_vec.is_some();
+                        if !missing_texts.is_empty() && !cancel.load(Ordering::Relaxed) {
+                            let total_missing = missing_texts.len();
+                            emit_progress(&app, &op_id, &base_id, "embedding", 0, total_missing, None);
+                            let mut done = 0usize;
+                            let mut embed_ok = true;
+                            for (id_batch, text_batch) in missing_ids.chunks(16).zip(missing_texts.chunks(16)) {
+                                if cancel.load(Ordering::Relaxed) {
+                                    embed_ok = false;
+                                    break;
+                                }
+                                match crate::ai::embed_texts(&cfg, text_batch, Some(&cancel)).await {
+                                    Ok(new_vecs) => {
+                                        for (cid, v) in id_batch.iter().zip(new_vecs.into_iter()) {
+                                            next_vectors.insert(cid.clone(), v);
+                                        }
+                                        done += id_batch.len();
+                                        emit_progress(&app, &op_id, &base_id, "embedding", done, total_missing, None);
+                                    }
+                                    Err(_) => {
+                                        embed_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if embed_ok {
+                                ok_to_save = true;
+                            }
+                        }
+                        if ok_to_save && !next_vectors.is_empty() {
+                            let dim = next_vectors.values().next().map(|v| v.len()).unwrap_or(0);
+                            let idx = VectorIndex {
+                                generation: report.generation,
+                                model: cfg.embedding_model.clone(),
+                                dim,
+                                vectors: next_vectors,
+                            };
+                            if save_vector_index(&root, &base_id, &idx).is_ok() {
+                                if let Ok(mut vcache) = state.vector_cache.lock() {
+                                    vcache.insert(base_id.clone(), Arc::new(idx));
+                                }
+                                cleanup_old_vector_indexes(&root, &base_id, report.generation);
+                            }
+                        }
+                    }
+                }
+            } else {
+                cleanup_old_vector_indexes(&root, &base_id, report.generation);
+            }
+        }
+    }
+
     if let Ok(mut active) = state.active_syncs.lock() {
         active.remove(&base_id);
     }
     cleanup_cancel(&state, &op_id);
-    res.map_err(|e| knowledge_err("SYNC_FAILED", "Io", "", &e.to_string(), true))?
+    report_res
 }
 
 #[tauri::command]
@@ -2285,8 +3129,69 @@ pub async fn knowledge_query(
     let cancel = register_cancel(&state, &op_id);
     let root = root_dir(&app)?;
     let cancel_clone = cancel.clone();
+    let cache_clone = Arc::clone(&state.index_cache);
+    let vcache_clone = Arc::clone(&state.vector_cache);
 
-    let res = tauri::async_runtime::spawn_blocking(move || query_impl(&root, &input, &cancel_clone)).await;
+    // 若已启用 Embedding 且目标库存在匹配模型的向量索引（经内存缓存检查，不重复读盘），先在异步上下文计算查询向量；失败则自动降级纯 BM25+。
+    let mut query_vec_owned: Option<(String, Vec<f32>)> = None;
+    let mut vec_warning: Option<String> = None;
+    if !input.query.trim().is_empty() && !input.base_ids.is_empty() {
+        if let Some(cfg) = crate::ai::load_config_for_knowledge(&app) {
+            if crate::ai::embedding_configured(&cfg) {
+                let has_any_vec = load_manifest(&root)
+                    .ok()
+                    .map(|m| {
+                        input.base_ids.iter().any(|bid| {
+                            m.bases
+                                .iter()
+                                .find(|b| b.id == *bid && b.usage_status == "enabled" && b.generation > 0)
+                                .and_then(|b| {
+                                    load_cached_vector_index(
+                                        &root,
+                                        bid,
+                                        b.generation,
+                                        &cfg.embedding_model,
+                                        Some(vcache_clone.as_ref()),
+                                    )
+                                })
+                                .map(|v| !v.vectors.is_empty())
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_any_vec && !cancel.load(Ordering::Relaxed) {
+                    match crate::ai::embed_texts(&cfg, &[input.query.trim().to_string()], Some(&cancel)).await {
+                        Ok(mut vecs) => {
+                            if let Some(v) = vecs.pop() {
+                                query_vec_owned = Some((cfg.embedding_model.clone(), v));
+                            }
+                        }
+                        Err(e) => {
+                            if e != "CANCELLED" {
+                                vec_warning = Some(format!("语义向量检索不可用，已降级为本地 BM25 检索：{}", e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let qv_ref = query_vec_owned
+            .as_ref()
+            .map(|(m, v)| (m.as_str(), v.as_slice()));
+        query_impl_with_index(
+            &root,
+            &input,
+            &cancel_clone,
+            Some(cache_clone.as_ref()),
+            Some(vcache_clone.as_ref()),
+            qv_ref,
+            vec_warning,
+        )
+    })
+    .await;
     cleanup_cancel(&state, &op_id);
     res.map_err(|e| knowledge_err("QUERY_FAILED", "Io", "", &e.to_string(), true))?
 }
@@ -3114,6 +4019,472 @@ mod tests {
         .unwrap();
         assert!(after_del.hits.is_empty());
         assert_eq!(after_del.status, "empty");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parse_markdown_metadata_extracts_frontmatter_tags_aliases_and_links() {
+        let md = r#"---
+title: "发布手册"
+tags: [发布, Rust]
+aliases:
+  - 上线流程
+  - Release Guide
+---
+# 正文
+
+请参考 [回滚指南](./rollback.md#步骤) 以及 [[安全规范|安全]]，打上 #灰度测试 标签，颜色 #fff 和 #1a2b3c 不算标签。
+```md
+#code_tag [[ignored]] [no](ignored.md)
+```
+"#;
+        let meta = parse_markdown_metadata(md);
+        assert_eq!(meta.doc_title, "发布手册");
+        assert!(meta.tags.contains(&"发布".to_string()));
+        assert!(meta.tags.contains(&"Rust".to_string()));
+        assert!(meta.tags.contains(&"灰度测试".to_string()));
+        assert!(!meta.tags.iter().any(|t| t == "fff" || t == "1a2b3c" || t == "code_tag"));
+        assert!(meta.aliases.contains(&"上线流程".to_string()));
+        assert!(meta.links.contains(&"rollback.md".to_string()));
+        assert!(meta.links.contains(&"安全规范".to_string()));
+        assert!(!meta.links.iter().any(|l| l.contains("ignored")));
+    }
+
+    #[test]
+    fn bm25_ranks_rare_domain_terms_above_common_filler_and_matches_aliases() {
+        let work = temp_dir("bm25-alias");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for i in 0..6 {
+            fs::write(
+                docs.join(format!("common-{}.md", i)),
+                format!("# 常规说明{}\n系统配置文档说明第 {} 份，包含系统配置与流程。", i, i),
+            )
+            .unwrap();
+        }
+        fs::write(
+            docs.join("target.md"),
+            "---\ntitle: 密钥管理\naliases: [上线暗号]\ntags: [鉴权]\n---\n# 凭据\n系统配置中包含量子签名密钥说明。",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-bm25".into(),
+                    name: "BM25测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-bm25", "op-1", &cancel, None).unwrap();
+
+        // 稀缺词「量子签名」应把 target.md 排第一
+        let q1 = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "系统配置 量子签名".into(),
+                base_ids: vec!["kb-bm25".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(!q1.hits.is_empty());
+        assert_eq!(q1.hits[0].display_path, "target.md");
+
+        // 通过 frontmatter alias「上线暗号」也能命中 target.md
+        let q2 = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "上线暗号".into(),
+                base_ids: vec!["kb-bm25".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(!q2.hits.is_empty());
+        assert_eq!(q2.hits[0].display_path, "target.md");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn contextual_expansion_and_link_tag_related_hits() {
+        let work = temp_dir("ctx-related");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(
+            docs.join("deploy.md"),
+            "---\ntags: [运维]\n---\n# 发布步骤\n执行蓝绿切流命令，详见 [回滚预案](./rollback.md)。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("rollback.md"),
+            "---\ntags: [应急]\n---\n# 回滚预案\n发生异常时立刻恢复旧镜像版本。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("monitor.md"),
+            "---\ntags: [运维]\n---\n# 监控告警\n观察错误率与延迟指标。",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-rel2".into(),
+                    name: "关联测试2".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-rel2", "op-1", &cancel, None).unwrap();
+
+        let q = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "蓝绿切流".into(),
+                base_ids: vec!["kb-rel2".into()],
+                max_hits: Some(3),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(q.hits.len(), 1);
+        assert_eq!(q.hits[0].display_path, "deploy.md");
+        // 即使 rollback.md 和 monitor.md 不含「蓝绿切流」，也应通过互链文档和同标签被推荐
+        assert!(q.related_hits.iter().any(|r| r.display_path == "rollback.md" && r.reason == "互链文档"));
+        assert!(q.related_hits.iter().any(|r| r.display_path == "monitor.md" && r.reason == "同标签"));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn rrf_hybrid_search_recalls_semantic_only_chunk_and_fuses_with_bm25() {
+        let work = temp_dir("rrf-hybrid");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("lexical.md"), "# 发布口令\n本文只包含发布口令字面词。").unwrap();
+        fs::write(docs.join("both.md"), "# 发布口令与密钥\n同时包含发布口令与语义信息。").unwrap();
+        fs::write(docs.join("semantic.md"), "# 密文凭据\n不含字面词但语义高度一致。").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-rrf".into(),
+                    name: "RRF测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-rrf", "op-1", &cancel, None).unwrap();
+        let snap = load_snapshot(&root, "kb-rrf", 1).unwrap();
+        let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        for ck in &snap.chunks {
+            let src = snap.sources.iter().find(|s| s.id == ck.source_id).unwrap();
+            let v = match src.display_name.as_str() {
+                "both.md" => vec![0.95, 0.05, 0.0],
+                "semantic.md" => vec![0.98, 0.02, 0.0],
+                _ => vec![0.0, 1.0, 0.0],
+            };
+            vectors.insert(ck.chunk_id.clone(), v);
+        }
+        save_vector_index(
+            &root,
+            "kb-rrf",
+            &VectorIndex {
+                generation: 1,
+                model: "mock-embed".into(),
+                dim: 3,
+                vectors,
+            },
+        )
+        .unwrap();
+
+        let qv = vec![1.0f32, 0.0, 0.0];
+        let q = query_impl_with_index(
+            &root,
+            &KnowledgeQueryInput {
+                query: "发布口令".into(),
+                base_ids: vec!["kb-rrf".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+            None,
+            None,
+            Some(("mock-embed", &qv)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(q.hits.len(), 3);
+        // 双路命中的 both.md 经 RRF 融合后应排第一
+        assert_eq!(q.hits[0].display_path, "both.md");
+        // 纯语义命中的 semantic.md 应被召回并标注「语义相关」
+        let sem = q.hits.iter().find(|h| h.display_path == "semantic.md").unwrap();
+        assert!(sem.matched_terms.contains(&"语义相关".to_string()));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn in_memory_index_cache_reuses_snapshot_for_same_generation() {
+        let work = temp_dir("cache-reuse");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("note.md"), "# 缓存\n内存索引缓存验证口令 CACHE77").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-cache".into(),
+                    name: "缓存测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-cache", "op-1", &cancel, None).unwrap();
+        let cache: Mutex<HashMap<String, Arc<CachedBaseIndex>>> = Mutex::new(HashMap::new());
+        let q1 = query_impl_with_index(
+            &root,
+            &KnowledgeQueryInput {
+                query: "CACHE77".into(),
+                base_ids: vec!["kb-cache".into()],
+                max_hits: Some(3),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+            Some(&cache),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(q1.hits.len(), 1);
+
+        // 破坏磁盘上的 gen-1.json 后再次查同一代际，命中内存缓存仍能正常返回
+        fs::write(snapshot_path(&root, "kb-cache", 1), "corrupt").unwrap();
+        let q2 = query_impl_with_index(
+            &root,
+            &KnowledgeQueryInput {
+                query: "CACHE77".into(),
+                base_ids: vec!["kb-cache".into()],
+                max_hits: Some(3),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+            Some(&cache),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(q2.hits.len(), 1);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn incremental_sync_preserves_prev_vector_index_for_reuse() {
+        let work = temp_dir("vec-reuse");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let keep_file = docs.join("keep.md");
+        let edit_file = docs.join("edit.md");
+        fs::write(&keep_file, "# 保持不变\n这份文档不会修改。").unwrap();
+        fs::write(&edit_file, "# 待修改\n第一版正文。").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-vec".into(),
+                    name: "向量复用测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r1 = run_sync_impl(&root, "kb-vec", "op-1", &cancel, None).unwrap();
+        assert_eq!(r1.generation, 1);
+        let snap1 = load_snapshot(&root, "kb-vec", 1).unwrap();
+        let mut vecs1: HashMap<String, Vec<f32>> = HashMap::new();
+        for ck in &snap1.chunks {
+            vecs1.insert(ck.chunk_id.clone(), vec![0.5, 0.5]);
+        }
+        save_vector_index(
+            &root,
+            "kb-vec",
+            &VectorIndex {
+                generation: 1,
+                model: "mock-embed".into(),
+                dim: 2,
+                vectors: vecs1,
+            },
+        )
+        .unwrap();
+
+        // 只修改其中一个文件后重同步到 gen-2
+        fs::write(&edit_file, "# 待修改\n第二版正文已变更。").unwrap();
+        let r2 = run_sync_impl(&root, "kb-vec", "op-2", &cancel, None).unwrap();
+        assert_eq!(r2.generation, 2);
+
+        // 关键断言：run_sync_impl 发布 gen-2 时不能提前删掉 vec-1.json
+        let prev_vec = load_vector_index(&root, "kb-vec", 1);
+        assert!(prev_vec.is_some(), "vec-1.json was prematurely deleted before vector reuse");
+
+        let snap2 = load_snapshot(&root, "kb-vec", 2).unwrap();
+        let (reused, missing_ids, _) = reconcile_vector_reuse(&snap2, prev_vec.as_ref());
+        assert_eq!(reused.len(), 1);
+        assert_eq!(missing_ids.len(), 1);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn legacy_schema_snapshot_triggers_metadata_backfill_on_resync() {
+        let work = temp_dir("schema-mig");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(
+            docs.join("legacy.md"),
+            "---\ntitle: 旧库迁移\ntags: [归档迁移]\n---\n# 标题\n正文内容",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-mig".into(),
+                    name: "迁移测试".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r1 = run_sync_impl(&root, "kb-mig", "op-1", &cancel, None).unwrap();
+        assert_eq!(r1.generation, 1);
+
+        // 模拟升级前的旧快照：去掉 schemaVersion 与 tags
+        let sp = snapshot_path(&root, "kb-mig", 1);
+        let mut raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sp).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("schemaVersion");
+        if let Some(srcs) = raw.get_mut("sources").and_then(|v| v.as_array_mut()) {
+            for s in srcs {
+                if let Some(obj) = s.as_object_mut() {
+                    obj.remove("tags");
+                    obj.remove("docTitle");
+                }
+            }
+        }
+        fs::write(&sp, serde_json::to_string(&raw).unwrap()).unwrap();
+
+        // 文件未改但因 schema_version < 2，重同步应自动补全元数据并升级代际
+        let r2 = run_sync_impl(&root, "kb-mig", "op-2", &cancel, None).unwrap();
+        assert_eq!(r2.generation, 2);
+        let snap2 = load_snapshot(&root, "kb-mig", 2).unwrap();
+        assert_eq!(snap2.schema_version, SNAPSHOT_SCHEMA_VERSION);
+        assert!(snap2.sources[0].tags.contains(&"归档迁移".to_string()));
+        assert_eq!(snap2.sources[0].doc_title, "旧库迁移");
 
         let _ = fs::remove_dir_all(&work);
     }

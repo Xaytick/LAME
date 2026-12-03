@@ -148,6 +148,22 @@ export function resolveRetrievalQuery(currentQuery, history = []) {
   return cur.slice(0, 160);
 }
 
+const KB_SKIP_GREETING_RE = /^(你好|您好|hi|hello|hey|谢谢|感谢|thanks|thank you|好的|ok|okay|收到|明白|嗯|哦)[！!。.~～\s]*$/i;
+const KB_SKIP_EDIT_RE = /(排版整理|修正错别字|只改错别字|把第?\s*\d+\s*[行段]改短)/i;
+const KB_FORCE_RE = /(知识库|参考|资料|规范|约定|口令|背景|引用|根据|查一下)/i;
+
+/**
+ * 知识库检索意图门控：纯寒暄或纯机械排版/错别字指令跳过无效检索，避免无意义等待与噪声。
+ */
+export function shouldSkipKnowledgeQuery(query) {
+  const q = String(query || '').trim();
+  if (!q) return true;
+  if (KB_FORCE_RE.test(q)) return false;
+  if (KB_SKIP_GREETING_RE.test(q)) return true;
+  if (KB_SKIP_EDIT_RE.test(q)) return true;
+  return false;
+}
+
 /**
  * 按需联网门控：明显属于纯本地文档编辑/排版/翻译且无事实查证意图时，跳过联网检索。
  */

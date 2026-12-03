@@ -892,6 +892,7 @@ pub fn run() {
             ai::ai_chat_stream,
             ai::ai_chat_stream_cancel,
             ai::ai_test,
+            ai::ai_embedding_test,
             ai::ai_models,
             history::history_record,
             history::history_list,

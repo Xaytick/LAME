@@ -103,6 +103,7 @@ export const aiChatStream = (requestId, messages, opts = {}) =>
   });
 export const aiChatStreamCancel = (requestId) => call('ai_chat_stream_cancel', { requestId });
 export const aiTest = () => call('ai_test');
+export const aiEmbeddingTest = () => call('ai_embedding_test');
 export const aiModels = () => call('ai_models');
 
 /* ------------------------------------------------------------------ 对话框 */

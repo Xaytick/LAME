@@ -96,6 +96,7 @@ function progressText(p) {
     discovering: tr('kb.progress.discovering'),
     reading: tr('kb.progress.reading'),
     publishing: tr('kb.progress.publishing'),
+    embedding: tr('kb.progress.embedding'),
   };
   const label = labels[p.type] || p.type;
   return p.total > 0 ? `${label} ${p.done}/${p.total}` : label;

@@ -21,6 +21,7 @@ import {
   buildSourceSystemPrompt,
   mergeReferenceIntoLastUser,
   resolveRetrievalQuery,
+  shouldSkipKnowledgeQuery,
   shouldSkipWebSearch,
 } from './context-builder.js';
 import { t as tr } from './i18n.js';
@@ -1243,7 +1244,8 @@ function numberedLines(lines, startNo) {
       let kbError = '';
       let kbTrace = null;
 
-      if (selectedKbIds.length > 0 && knowledgeService) {
+      const runKbQuery = selectedKbIds.length > 0 && knowledgeService && !shouldSkipKnowledgeQuery(content);
+      if (runKbQuery) {
         const kbOpId = `kbq-${turnId}`;
         activeKbOpId = kbOpId;
         assistantMsg.status = 'searching_kb';

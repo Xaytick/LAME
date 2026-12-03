@@ -42,6 +42,15 @@ pub struct AiConfig {
     /// 搜索 API 端点（默认 Tavily），可改自建 SearXNG 等兼容端点
     #[serde(default = "default_search_api_url")]
     pub search_api_url: String,
+    /// 可选语义向量检索（Embedding）：兼容 OpenAI / Ollama /v1/embeddings，默认关闭
+    #[serde(default)]
+    pub embedding_enabled: bool,
+    #[serde(default)]
+    pub embedding_base_url: String,
+    #[serde(default)]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub embedding_api_key: String,
 }
 
 fn default_search_api_url() -> String {
@@ -71,8 +80,151 @@ impl Default for AiConfig {
             skip_temperature: false,
             search_api_key: String::new(),
             search_api_url: default_search_api_url(),
+            embedding_enabled: false,
+            embedding_base_url: String::new(),
+            embedding_model: String::new(),
+            embedding_api_key: String::new(),
         }
     }
+}
+
+pub fn load_config_for_knowledge(app: &tauri::AppHandle) -> Option<AiConfig> {
+    load_config(app).ok()
+}
+
+pub fn embedding_configured(cfg: &AiConfig) -> bool {
+    if !cfg.embedding_enabled || cfg.embedding_model.trim().is_empty() {
+        return false;
+    }
+    let base = if cfg.embedding_base_url.trim().is_empty() {
+        cfg.base_url.trim()
+    } else {
+        cfg.embedding_base_url.trim()
+    };
+    !base.is_empty()
+}
+
+fn embedding_endpoint(cfg: &AiConfig) -> String {
+    let raw = if cfg.embedding_base_url.trim().is_empty() {
+        cfg.base_url.trim()
+    } else {
+        cfg.embedding_base_url.trim()
+    };
+    let clean = raw.trim_end_matches('/');
+    if clean.ends_with("/embeddings") {
+        clean.to_string()
+    } else {
+        format!("{}/embeddings", clean)
+    }
+}
+
+/// 调用 OpenAI / Ollama 兼容 `/embeddings` 接口批量生成向量；支持按批次检查取消标记。
+pub async fn embed_texts(
+    cfg: &AiConfig,
+    texts: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<f32>>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !embedding_configured(cfg) {
+        return Err("未启用或未完整配置 Embedding 模型".to_string());
+    }
+    let url = embedding_endpoint(cfg);
+    let key = if cfg.embedding_api_key.trim().is_empty() {
+        cfg.api_key.trim()
+    } else {
+        cfg.embedding_api_key.trim()
+    };
+    let cli = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("初始化 Embedding 客户端失败：{}", e))?;
+
+    let mut all: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(16) {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err("CANCELLED".to_string());
+        }
+        let truncated: Vec<String> = batch.iter().map(|t| truncate(t.trim(), 1600)).collect();
+        let body = serde_json::json!({
+            "model": cfg.embedding_model.trim(),
+            "input": truncated,
+        });
+        let mut req = cli.post(&url).json(&body);
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Embedding 请求失败：{}", friendly_error(&e)))?;
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "Embedding 接口返回 {} {} {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or(""),
+                truncate(raw.trim(), 180)
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Embedding 响应解析失败：{}", e))?;
+        let data = parsed
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Embedding 响应缺少 data 数组".to_string())?;
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        for (pos, item) in data.iter().enumerate() {
+            let idx = item
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(pos);
+            let vec_vals = item
+                .get("embedding")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "Embedding 条目缺少向量数据".to_string())?;
+            let vec_f32: Vec<f32> = vec_vals
+                .iter()
+                .filter_map(|v| v.as_f64().map(|x| x as f32))
+                .collect();
+            if vec_f32.is_empty() {
+                return Err("Embedding 返回了空向量".to_string());
+            }
+            indexed.push((idx, vec_f32));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        if indexed.len() != batch.len() {
+            return Err(format!(
+                "Embedding 返回数量不匹配：预期 {}，实际 {}",
+                batch.len(),
+                indexed.len()
+            ));
+        }
+        for (_, v) in indexed {
+            all.push(v);
+        }
+    }
+    Ok(all)
+}
+
+#[tauri::command]
+pub async fn ai_embedding_test(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let cfg = load_config(&app)?;
+    if !embedding_configured(&cfg) {
+        return Err("请先开启语义向量检索并填写 Embedding 模型与接口地址".to_string());
+    }
+    let started = Instant::now();
+    let vecs = embed_texts(&cfg, &[String::from("FeatherMark embedding ping")], None).await?;
+    let dim = vecs.first().map(|v| v.len()).unwrap_or(0);
+    Ok(serde_json::json!({
+        "model": cfg.embedding_model,
+        "dim": dim,
+        "latency_ms": started.elapsed().as_millis() as u64,
+    }))
 }
 
 fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -134,6 +286,13 @@ pub fn ai_config_get(app: tauri::AppHandle) -> Result<serde_json::Value, String>
         "search_key_hint": if cfg.search_api_key.len() >= 4 {
             format!("••••{}", &cfg.search_api_key[cfg.search_api_key.len() - 4..])
         } else { String::new() },
+        "embedding_enabled": cfg.embedding_enabled,
+        "embedding_base_url": cfg.embedding_base_url,
+        "embedding_model": cfg.embedding_model,
+        "has_embedding_key": !cfg.embedding_api_key.is_empty(),
+        "embedding_key_hint": if cfg.embedding_api_key.len() >= 4 {
+            format!("••••{}", &cfg.embedding_api_key[cfg.embedding_api_key.len() - 4..])
+        } else { String::new() },
         "config_dir": config_path(&app)?.to_string_lossy().to_string(),
     }))
 }
@@ -152,6 +311,10 @@ pub fn ai_config_set(
     skip_temperature: Option<bool>,
     search_api_key: Option<String>,
     search_api_url: Option<String>,
+    embedding_enabled: Option<bool>,
+    embedding_base_url: Option<String>,
+    embedding_model: Option<String>,
+    embedding_api_key: Option<String>,
 ) -> Result<(), String> {
     let mut cfg = load_config(&app)?;
     cfg.provider = provider;
@@ -197,6 +360,21 @@ pub fn ai_config_set(
         } else {
             u.to_string()
         };
+    }
+    if let Some(enabled) = embedding_enabled {
+        cfg.embedding_enabled = enabled;
+    }
+    if let Some(u) = embedding_base_url {
+        cfg.embedding_base_url = u.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(m) = embedding_model {
+        cfg.embedding_model = m.trim().to_string();
+    }
+    if let Some(k) = embedding_api_key {
+        let k = k.trim().to_string();
+        if !k.is_empty() {
+            cfg.embedding_api_key = k;
+        }
     }
     save_config(&app, &cfg)
 }
@@ -1186,6 +1364,22 @@ mod tests {
         assert!(q.contains("Rust Tauri 2.0"));
         assert!(q.contains("最新版本"));
         assert!(!q.contains("当前文档：a.md"));
+    }
+
+    #[test]
+    fn embedding_config_defaults_and_endpoint_resolution() {
+        let mut cfg = AiConfig::default();
+        assert!(!cfg.embedding_enabled);
+        assert!(!embedding_configured(&cfg));
+
+        cfg.embedding_enabled = true;
+        cfg.embedding_model = "bge-m3".into();
+        cfg.base_url = "http://127.0.0.1:11434/v1/".into();
+        assert!(embedding_configured(&cfg));
+        assert_eq!(embedding_endpoint(&cfg), "http://127.0.0.1:11434/v1/embeddings");
+
+        cfg.embedding_base_url = "https://api.openai.com/v1/embeddings".into();
+        assert_eq!(embedding_endpoint(&cfg), "https://api.openai.com/v1/embeddings");
     }
 
 }

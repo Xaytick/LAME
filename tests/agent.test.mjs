@@ -48,6 +48,7 @@ const {
   buildSourceSystemPrompt,
   mergeReferenceIntoLastUser,
   resolveRetrievalQuery,
+  shouldSkipKnowledgeQuery,
   shouldSkipWebSearch,
 } = ctxModule.exports;
 
@@ -545,6 +546,15 @@ test('shouldSkipWebSearch 跳过纯本地编辑指令，保留事实/时效查�
   assert.equal(shouldSkipWebSearch('排版整理当前文档'), true);
   assert.equal(shouldSkipWebSearch('查一下 2026 年最新的 Rust 版本'), false);
   assert.equal(shouldSkipWebSearch('DeepSeek 官网最新价格是多少？'), false);
+});
+
+test('shouldSkipKnowledgeQuery 跳过纯寒暄与机械排版，保留知识查询请求', () => {
+  assert.equal(shouldSkipKnowledgeQuery('你好！'), true);
+  assert.equal(shouldSkipKnowledgeQuery('thanks'), true);
+  assert.equal(shouldSkipKnowledgeQuery('排版整理当前文档'), true);
+  assert.equal(shouldSkipKnowledgeQuery('把这段翻译成英文'), false);
+  assert.equal(shouldSkipKnowledgeQuery('发布口令是什么？'), false);
+  assert.equal(shouldSkipKnowledgeQuery('根据知识库规范整理当前文档'), false);
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));
