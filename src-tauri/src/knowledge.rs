@@ -30,7 +30,7 @@ const BM25_B: f64 = 0.75;
 const BM25_DELTA: f64 = 0.5;
 const RRF_K: f64 = 60.0;
 const MIN_SEMANTIC_SIM: f32 = 0.35;
-const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 
 // 只用于弱匹配护栏：这些词本身不足以证明片段与问题相关。
 const STOPWORDS: &[&str] = &[
@@ -68,6 +68,10 @@ pub struct KnowledgeBaseSummary {
     pub status: String, // "draft" | "indexing" | "ready" | "partial" | "failed" | "cancelled"
     #[serde(default = "default_usage_status")]
     pub usage_status: String, // "enabled" | "disabled" | "archived"
+    #[serde(default = "default_profile")]
+    pub profile: String, // "general" | "tech" | "work" | "memory"
+    #[serde(default)]
+    pub global_pinned: bool,
     pub generation: u64,
     pub last_sync_at: Option<u64>,
     pub source_count: usize,
@@ -97,6 +101,10 @@ pub struct KnowledgeSourceRecord {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub links: Vec<String>,
+    #[serde(default)]
+    pub path_tags: Vec<String>,
+    #[serde(default)]
+    pub updated_date: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +143,10 @@ struct BaseMeta {
     status: String,
     #[serde(default = "default_usage_status")]
     usage_status: String,
+    #[serde(default = "default_profile")]
+    profile: String,
+    #[serde(default)]
+    global_pinned: bool,
     generation: u64,
     last_sync_at: Option<u64>,
     scopes: Vec<SourceScope>,
@@ -178,6 +190,10 @@ pub struct KnowledgeHit {
     pub freshness: String, // "fresh" | "stale"
     pub score: f64,
     pub matched_terms: Vec<String>,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub updated_date: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +238,10 @@ pub struct InventorySource {
     pub headings: Vec<InventoryHeading>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub path_tags: Vec<String>,
+    #[serde(default)]
+    pub updated_date: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,6 +256,10 @@ pub struct InventoryChunk {
     pub excerpt: String,
     pub line_range: [usize; 2],
     pub freshness: String,
+    #[serde(default)]
+    pub mtime: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,6 +369,58 @@ impl Default for KnowledgeState {
 
 fn default_usage_status() -> String {
     "enabled".to_string()
+}
+
+fn default_profile() -> String {
+    "general".to_string()
+}
+
+fn normalize_profile(p: Option<&str>) -> String {
+    match p.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("tech") => "tech".to_string(),
+        Some("work") => "work".to_string(),
+        Some("memory") => "memory".to_string(),
+        _ => "general".to_string(),
+    }
+}
+
+fn format_utc_date(mtime_ms: u64) -> String {
+    if mtime_ms == 0 {
+        return String::new();
+    }
+    let z = (mtime_ms / 86_400_000) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn extract_path_tags(display_name: &str) -> Vec<String> {
+    const IGNORED: &[&str] = &["docs", "doc", "src", "md", "files", "assets"];
+    let normalized = display_name.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in &segments[..segments.len() - 1] {
+        let clean = seg.trim();
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if IGNORED.contains(&lower.as_str()) {
+            continue;
+        }
+        push_unique_capped(&mut out, clean.to_string(), 6);
+    }
+    out
 }
 
 fn now_ms() -> u64 {
@@ -741,6 +817,7 @@ struct DocMetadata {
     tags: Vec<String>,
     aliases: Vec<String>,
     links: Vec<String>,
+    updated_date: String,
 }
 
 fn push_unique_capped(list: &mut Vec<String>, item: String, cap: usize) {
@@ -871,6 +948,18 @@ fn parse_markdown_metadata(raw_text: &str) -> DocMetadata {
                             for a in parse_yaml_inline_list(val) {
                                 push_unique_capped(&mut meta.aliases, a, 32);
                             }
+                        }
+                    }
+                    "updated" => {
+                        let d = strip_quotes(val);
+                        if !d.is_empty() {
+                            meta.updated_date = d.chars().take(10).collect();
+                        }
+                    }
+                    "date" => {
+                        let d = strip_quotes(val);
+                        if !d.is_empty() && meta.updated_date.is_empty() {
+                            meta.updated_date = d.chars().take(10).collect();
                         }
                     }
                     _ => {}
@@ -1026,12 +1115,59 @@ fn push_windowed_chunks(
     }
 }
 
+fn markdown_body_start_line(lines: &[&str]) -> usize {
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return 0;
+    }
+    let max_end = lines.len().min(80);
+    for i in 1..max_end {
+        let trimmed = lines[i].trim();
+        if trimmed == "---" || trimmed == "..." {
+            if lines[1..i].iter().any(|l| l.contains(':')) {
+                return i + 1;
+            }
+            return 0;
+        }
+    }
+    0
+}
+
+fn section_has_body_content(section_lines: &[&str]) -> bool {
+    let mut skipped_leading_heading = false;
+    for line in section_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !skipped_leading_heading && parse_atx_heading(trimmed).is_some() {
+            skipped_leading_heading = true;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// 纯文本/Markdown 分块：Markdown 按标题与代码围栏切分，超长段或非 Markdown 按滑窗兜底。
+#[allow(dead_code)]
 pub fn chunk_text(
     source_id: &str,
     revision: &str,
     raw_text: &str,
     markdown: bool,
+) -> Vec<KnowledgeChunk> {
+    chunk_text_for_profile(source_id, revision, raw_text, markdown, "general")
+}
+
+/// 按知识库场景（profile）分块：
+/// - `memory` + Markdown：提高单节软上限（80 行 / 1800 字符），尽量保持 `##` 经验条目原子性；
+/// - `work` + 纯文本：按空行自然段聚合，避免会议纪要/周报被生硬截断。
+pub fn chunk_text_for_profile(
+    source_id: &str,
+    revision: &str,
+    raw_text: &str,
+    markdown: bool,
+    profile: &str,
 ) -> Vec<KnowledgeChunk> {
     let normalized = normalize_newlines(raw_text);
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -1041,14 +1177,34 @@ pub fn chunk_text(
 
     let mut chunks = Vec::new();
     if !markdown {
-        let mut ordinal = 0usize;
-        push_windowed_chunks(&mut chunks, source_id, revision, &lines, 1, "", &mut ordinal);
+        if profile == "work" {
+            flush_markdown_section_with_limits(
+                &mut chunks,
+                source_id,
+                revision,
+                &lines,
+                1,
+                "",
+                MAX_CHUNK_LINES,
+                MAX_CHUNK_CHARS,
+            );
+        } else {
+            let mut ordinal = 0usize;
+            push_windowed_chunks(&mut chunks, source_id, revision, &lines, 1, "", &mut ordinal);
+        }
         return chunks;
     }
 
-    // Markdown：跟踪标题栈与代码围栏，不在代码围栏内部把 `# 注释` 当作标题切开
+    let (max_lines, max_chars) = if profile == "memory" {
+        (80usize, 1800usize)
+    } else {
+        (MAX_CHUNK_LINES, MAX_CHUNK_CHARS)
+    };
+
+    // Markdown：跳过顶部 YAML Frontmatter，跟踪标题栈与代码围栏，不在代码围栏内部把 `# 注释` 当作标题切开
+    let body_start = markdown_body_start_line(&lines);
     let mut headings: Vec<(usize, String)> = Vec::new();
-    let mut sec_start = 0usize;
+    let mut sec_start = body_start;
     let mut in_fence = false;
     let mut fence_char = '`';
 
@@ -1056,7 +1212,7 @@ pub fn chunk_text(
         stack.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" / ")
     };
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate().skip(body_start) {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let ch = trimmed.chars().next().unwrap_or('`');
@@ -1073,15 +1229,23 @@ pub fn chunk_text(
         }
         if let Some((level, title)) = parse_atx_heading(trimmed) {
             if i > sec_start {
-                let hp = format_heading_path(&headings);
-                flush_markdown_section(
-                    &mut chunks,
-                    source_id,
-                    revision,
-                    &lines[sec_start..i],
-                    sec_start + 1,
-                    &hp,
-                );
+                let slice = &lines[sec_start..i];
+                let skip_empty_container = !section_has_body_content(slice)
+                    && (headings.is_empty()
+                        || headings.last().map(|(l, _)| level > *l).unwrap_or(false));
+                if !skip_empty_container {
+                    let hp = format_heading_path(&headings);
+                    flush_markdown_section_with_limits(
+                        &mut chunks,
+                        source_id,
+                        revision,
+                        slice,
+                        sec_start + 1,
+                        &hp,
+                        max_lines,
+                        max_chars,
+                    );
+                }
             }
             while headings.last().map(|(l, _)| *l >= level).unwrap_or(false) {
                 headings.pop();
@@ -1093,13 +1257,15 @@ pub fn chunk_text(
 
     if sec_start < lines.len() {
         let hp = format_heading_path(&headings);
-        flush_markdown_section(
+        flush_markdown_section_with_limits(
             &mut chunks,
             source_id,
             revision,
             &lines[sec_start..],
             sec_start + 1,
             &hp,
+            max_lines,
+            max_chars,
         );
     }
 
@@ -1122,16 +1288,18 @@ fn parse_atx_heading(trimmed: &str) -> Option<(usize, String)> {
     Some((hashes, title.to_string()))
 }
 
-fn flush_markdown_section(
+fn flush_markdown_section_with_limits(
     out: &mut Vec<KnowledgeChunk>,
     source_id: &str,
     revision: &str,
     lines: &[&str],
     start_line_1: usize,
     heading_path: &str,
+    max_lines: usize,
+    max_chars: usize,
 ) {
     let total_chars: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
-    if lines.len() <= MAX_CHUNK_LINES && total_chars <= MAX_CHUNK_CHARS {
+    if lines.len() <= max_lines && total_chars <= max_chars {
         let joined = lines.join("\n");
         if !joined.trim().is_empty() {
             let ls = start_line_1;
@@ -1190,7 +1358,7 @@ fn flush_markdown_section(
         let b_chars: usize = lines[bs..be].iter().map(|l| l.chars().count() + 1).sum();
         let b_lines = be - bs;
         if let Some(s) = acc_start {
-            if (be - s) <= MAX_CHUNK_LINES && (acc_chars + b_chars) <= MAX_CHUNK_CHARS {
+            if (be - s) <= max_lines && (acc_chars + b_chars) <= max_chars {
                 acc_end = be;
                 acc_chars += b_chars;
                 continue;
@@ -1207,7 +1375,7 @@ fn flush_markdown_section(
             acc_start = None;
             acc_chars = 0;
         }
-        if b_lines <= MAX_CHUNK_LINES && b_chars <= MAX_CHUNK_CHARS {
+        if b_lines <= max_lines && b_chars <= max_chars {
             acc_start = Some(bs);
             acc_end = be;
             acc_chars = b_chars;
@@ -1591,6 +1759,7 @@ fn load_or_build_cached_index(
         let tags_lower = src
             .tags
             .iter()
+            .chain(src.path_tags.iter())
             .map(|t| t.to_lowercase())
             .collect::<Vec<_>>()
             .join(" ");
@@ -1648,6 +1817,25 @@ fn load_or_build_cached_index(
     Ok(built)
 }
 
+fn recency_boost(mtime_ms: u64, now_ms_val: u64) -> f64 {
+    if mtime_ms == 0 {
+        return 0.0;
+    }
+    if now_ms_val <= mtime_ms {
+        return 0.9;
+    }
+    let age_days = (now_ms_val - mtime_ms) / 86_400_000;
+    if age_days <= 7 {
+        0.9
+    } else if age_days <= 30 {
+        0.5
+    } else if age_days <= 90 {
+        0.2
+    } else {
+        0.0
+    }
+}
+
 fn score_chunk_bm25(
     query_lower: &str,
     terms: &[String],
@@ -1659,6 +1847,7 @@ fn score_chunk_bm25(
     avg_chunk_len: f64,
     total_docs: usize,
     doc_freq: &HashMap<String, usize>,
+    profile: &str,
 ) -> (f64, Vec<String>) {
     let mut score = 0.0;
     if query_lower.chars().count() >= 3 && count_term_matches(text_lower, query_lower, 1) > 0 {
@@ -1672,6 +1861,11 @@ fn score_chunk_bm25(
         score += 4.5;
     }
 
+    let (w_head, w_title, w_tag) = match profile {
+        "tech" => (2.8, 2.5, 2.8),
+        "memory" => (3.0, 2.5, 3.2),
+        _ => (2.5, 2.2, 2.8),
+    };
     let n_docs = total_docs.max(1) as f64;
     let dl_norm = 1.0 - BM25_B + BM25_B * (chunk_len as f64 / avg_chunk_len.max(1.0));
     let mut matched: Vec<String> = Vec::new();
@@ -1681,9 +1875,9 @@ fn score_chunk_bm25(
         let title_hits = count_term_matches(title_meta, term, 2);
         let tag_hits = count_term_matches(tags_lower, term, 2);
         let tf = body_hits as f64
-            + (head_hits as f64) * 2.5
-            + (title_hits as f64) * 2.2
-            + (tag_hits as f64) * 2.8;
+            + (head_hits as f64) * w_head
+            + (title_hits as f64) * w_title
+            + (tag_hits as f64) * w_tag;
         if tf > 0.0 {
             let df = (*doc_freq.get(term).unwrap_or(&0)).min(total_docs) as f64;
             let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.5);
@@ -1812,6 +2006,8 @@ fn summary_from(meta: &BaseMeta, snap: Option<&BaseSnapshot>) -> KnowledgeBaseSu
         name: meta.name.clone(),
         status: meta.status.clone(),
         usage_status: meta.usage_status.clone(),
+        profile: meta.profile.clone(),
+        global_pinned: meta.global_pinned,
         generation: meta.generation,
         last_sync_at: meta.last_sync_at,
         source_count: snap.map(|s| s.sources.len()).unwrap_or(0),
@@ -1934,9 +2130,8 @@ fn run_sync_with_lock(
             .map(|p| p.id.clone())
             .unwrap_or_else(|| format!("src-{}", &short_hash(&format!("{}:{}", base_id, df.canonical_path))[..14]));
 
-        let is_md = is_markdown_path(Path::new(&df.canonical_path));
         // 快速跳过条件：mtime 与 size 均未变化且无需元数据迁移，则直接复用已有分块
-        if !needs_metadata_migration || !is_md {
+        if !needs_metadata_migration {
             if let Some(p) = prev {
                 if p.mtime == df.mtime && p.size == df.size {
                     if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
@@ -1983,7 +2178,7 @@ fn run_sync_with_lock(
             continue;
         }
         let rev = bytes_hash(&raw_bytes);
-        if !needs_metadata_migration || !is_md {
+        if !needs_metadata_migration {
             if let Some(p) = prev {
                 if p.revision == rev {
                     if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
@@ -2020,11 +2215,17 @@ fn run_sync_with_lock(
         total_text_bytes += decoded.len();
 
         let markdown = is_markdown_path(Path::new(&df.canonical_path));
-        let chunks = chunk_text(&source_id, &rev, &decoded, markdown);
+        let chunks = chunk_text_for_profile(&source_id, &rev, &decoded, markdown, &meta.profile);
         let doc_meta = if markdown {
             parse_markdown_metadata(&decoded)
         } else {
             DocMetadata::default()
+        };
+        let path_tags = extract_path_tags(&df.display_name);
+        let updated_date = if !doc_meta.updated_date.is_empty() {
+            doc_meta.updated_date
+        } else {
+            format_utc_date(df.mtime)
         };
         if prev.is_some() {
             updated += 1;
@@ -2047,6 +2248,8 @@ fn run_sync_with_lock(
             tags: doc_meta.tags,
             aliases: doc_meta.aliases,
             links: doc_meta.links,
+            path_tags,
+            updated_date,
         });
         new_chunks.extend(chunks);
     }
@@ -2201,6 +2404,7 @@ fn query_impl_with_index(
 
     struct LoadedBase {
         base_id: String,
+        profile: String,
         cached: Arc<CachedBaseIndex>,
         authorized_sources: HashMap<String, (KnowledgeSourceRecord, String)>,
     }
@@ -2221,6 +2425,7 @@ fn query_impl_with_index(
     let mut loaded_bases: Vec<LoadedBase> = Vec::new();
     let mut bm25_scored: Vec<ScoredCandidate> = Vec::new();
     let mut vec_scored: Vec<(f32, usize, usize, String)> = Vec::new();
+    let query_now_ms = now_ms();
 
     for bid in &input.base_ids {
         if cancel.load(Ordering::Relaxed) {
@@ -2291,7 +2496,7 @@ fn query_impl_with_index(
         let total_docs = cached.snapshot.chunks.len();
 
         for (chunk_idx, ck) in cached.snapshot.chunks.iter().enumerate() {
-            let Some((_src, freshness)) = authorized_sources.get(ck.source_id.as_str()) else {
+            let Some((src, freshness)) = authorized_sources.get(ck.source_id.as_str()) else {
                 continue;
             };
             if !terms.is_empty() {
@@ -2322,7 +2527,11 @@ fn query_impl_with_index(
                     cached.avg_chunk_len,
                     total_docs,
                     &cached.doc_freq,
+                    &meta.profile,
                 );
+                if meta.profile == "work" && !matched.is_empty() {
+                    s += recency_boost(src.mtime, query_now_ms);
+                }
                 s += feedback_delta(&feedback, &ck.note_id);
                 if s >= MIN_HIT_SCORE && !matched.is_empty() {
                     bm25_scored.push(ScoredCandidate {
@@ -2346,6 +2555,7 @@ fn query_impl_with_index(
 
         loaded_bases.push(LoadedBase {
             base_id: bid.clone(),
+            profile: meta.profile.clone(),
             cached,
             authorized_sources,
         });
@@ -2461,6 +2671,8 @@ fn query_impl_with_index(
             freshness: cand.freshness,
             score: cand.score,
             matched_terms: cand.matched.iter().take(6).cloned().collect(),
+            profile: lb.profile.clone(),
+            updated_date: src.updated_date.clone(),
         });
         hit_meta.push((cand.base_idx, cand.chunk_idx, src.clone()));
     }
@@ -2620,6 +2832,8 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
             chunk_count,
             headings,
             tags: src.tags.clone(),
+            path_tags: src.path_tags.clone(),
+            updated_date: src.updated_date.clone(),
         });
     }
 
@@ -2634,6 +2848,12 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
             } else {
                 format!("{} · {}", display_name, ck.heading_path)
             };
+            let mut merged_tags: Vec<String> = Vec::new();
+            if let Some(s) = src {
+                for t in s.tags.iter().chain(s.path_tags.iter()) {
+                    push_unique_capped(&mut merged_tags, t.clone(), 38);
+                }
+            }
             InventoryChunk {
                 note_id: ck.note_id.clone(),
                 source_id: ck.source_id.clone(),
@@ -2644,6 +2864,8 @@ fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, Stri
                 excerpt: build_excerpt(&ck.text, 1600),
                 line_range: [ck.line_start, ck.line_end],
                 freshness: freshness_by_source.get(&ck.source_id).cloned().unwrap_or_else(|| "unavailable".into()),
+                mtime: src.map(|s| s.mtime).unwrap_or(0),
+                tags: merged_tags,
             }
         })
         .collect();
@@ -2789,6 +3011,8 @@ pub fn knowledge_create(
     name: String,
     sources: Option<Vec<ScopeInput>>,
     usage_status: Option<String>,
+    profile: Option<String>,
+    global_pinned: Option<bool>,
 ) -> Result<KnowledgeBaseSummary, String> {
     let clean = name.trim().to_string();
     if clean.is_empty() {
@@ -2811,6 +3035,8 @@ pub fn knowledge_create(
         name: clean,
         status: "draft".into(),
         usage_status: usage_status.filter(|s| ["enabled", "disabled", "archived"].contains(&s.as_str())).unwrap_or_else(default_usage_status),
+        profile: normalize_profile(profile.as_deref()),
+        global_pinned: global_pinned.unwrap_or(false),
         generation: 0,
         last_sync_at: None,
         scopes,
@@ -2828,6 +3054,8 @@ pub fn knowledge_update(
     base_id: String,
     name: String,
     usage_status: Option<String>,
+    profile: Option<String>,
+    global_pinned: Option<bool>,
 ) -> Result<KnowledgeBaseSummary, String> {
     let clean = name.trim().to_string();
     if clean.is_empty() {
@@ -2845,8 +3073,24 @@ pub fn knowledge_update(
     if let Some(status) = usage_status.filter(|s| ["enabled", "disabled", "archived"].contains(&s.as_str())) {
         meta.usage_status = status;
     }
+    let mut profile_changed = false;
+    if let Some(p) = profile {
+        let norm = normalize_profile(Some(&p));
+        if meta.profile != norm {
+            meta.profile = norm;
+            profile_changed = true;
+        }
+    }
+    if let Some(gp) = global_pinned {
+        meta.global_pinned = gp;
+    }
     let updated = meta.clone();
     save_manifest(&root, &manifest)?;
+    if profile_changed {
+        if let Ok(mut cache) = state.index_cache.lock() {
+            cache.remove(&base_id);
+        }
+    }
     let snap = load_snapshot(&root, &updated.id, updated.generation).ok();
     Ok(summary_from(&updated, snap.as_ref()))
 }
@@ -3258,6 +3502,22 @@ pub fn knowledge_cancel(
     Ok(())
 }
 
+#[tauri::command]
+pub fn knowledge_default_memory_dir() -> Result<Option<String>, String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
+    let Some(home_dir) = home else {
+        return Ok(None);
+    };
+    let candidate = PathBuf::from(home_dir).join("WorkBuddy").join("knowledge-base");
+    if candidate.is_dir() {
+        Ok(Some(candidate.to_string_lossy().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
 // ---------------------------------------------------------------- 单元测试
 
 #[cfg(test)]
@@ -3327,6 +3587,8 @@ mod tests {
                 name: "测试库".into(),
                 status: "draft".into(),
                 usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                 generation: 0,
                 last_sync_at: None,
                 scopes: vec![s_parent.clone(), s_child.clone()],
@@ -3378,6 +3640,8 @@ mod tests {
                     name: "笔记库".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3565,6 +3829,8 @@ mod tests {
                     name: "基线语料".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3647,6 +3913,8 @@ mod tests {
                     name: "符号链接测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3740,6 +4008,8 @@ mod tests {
                     name: "关联测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3794,6 +4064,8 @@ mod tests {
                     name: "异常态库".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3868,6 +4140,8 @@ mod tests {
                     name: "注入样本".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -3938,6 +4212,8 @@ mod tests {
                     name: "路径对账库".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4083,6 +4359,8 @@ aliases:
                     name: "BM25测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4165,6 +4443,8 @@ aliases:
                     name: "关联测试2".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4221,6 +4501,8 @@ aliases:
                     name: "RRF测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4303,6 +4585,8 @@ aliases:
                     name: "缓存测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4380,6 +4664,8 @@ aliases:
                     name: "向量复用测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4451,6 +4737,8 @@ aliases:
                     name: "迁移测试".into(),
                     status: "draft".into(),
                     usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
                     generation: 0,
                     last_sync_at: None,
                     scopes: vec![sc],
@@ -4487,5 +4775,144 @@ aliases:
         assert_eq!(snap2.sources[0].doc_title, "旧库迁移");
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn extract_path_tags_and_format_utc_date() {
+        assert_eq!(
+            extract_path_tags("docs/Rust/a/Tauri/guide.md"),
+            vec!["Rust".to_string(), "Tauri".to_string()]
+        );
+        assert!(extract_path_tags("README.md").is_empty());
+        assert_eq!(format_utc_date(0), "");
+        assert_eq!(format_utc_date(86_400_000), "1970-01-02");
+        assert_eq!(format_utc_date(1_704_067_200_000), "2024-01-01");
+    }
+
+    #[test]
+    fn memory_profile_chunks_h2_atomically_and_work_profile_boosts_recent() {
+        // 1) memory profile 保持 55 行 ## 经验条目为单个原子片段，general 则会拆分
+        let mut lesson = String::from("## 并发锁顺序规范\n");
+        for i in 1..=52 {
+            lesson.push_str(&format!("- 规则第 {} 条：先校验参数再拿锁。\n", i));
+        }
+        let mem_chunks = chunk_text_for_profile("s1", "r1", &lesson, true, "memory");
+        let gen_chunks = chunk_text_for_profile("s1", "r1", &lesson, true, "general");
+        assert_eq!(mem_chunks.len(), 1);
+        assert!(gen_chunks.len() >= 2);
+
+        // 2) work profile 下较新文档在同等词频时排在旧文档之前，且命中携带 profile 与 updated_date
+        let work = temp_dir("work-recency");
+        let root = work.join("kb");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let old_file = docs.join("2025-plan.md");
+        let new_file = docs.join("2026-plan.md");
+        fs::write(&old_file, "---\nupdated: 2025-01-10\n---\n# 季度复盘\n核心结论：采用灰度发布策略。\n").unwrap();
+        fs::write(&new_file, "---\nupdated: 2026-12-01\n---\n# 季度复盘\n核心结论：采用灰度发布策略。\n").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-work".into(),
+                    name: "工作资料".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: "work".into(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-work", "op-1", &cancel, None).unwrap();
+
+        // 人工把快照里旧文件的 mtime 改早 120 天以稳定触发 recency_boost 差异
+        let sp = snapshot_path(&root, "kb-work", 1);
+        let mut snap: BaseSnapshot = serde_json::from_str(&fs::read_to_string(&sp).unwrap()).unwrap();
+        let now = now_ms();
+        for s in &mut snap.sources {
+            if s.display_name.contains("2025-plan") {
+                s.mtime = now.saturating_sub(120 * 86_400_000);
+            } else {
+                s.mtime = now;
+            }
+        }
+        fs::write(&sp, serde_json::to_string(&snap).unwrap()).unwrap();
+
+        let res = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "灰度发布策略".into(),
+                base_ids: vec!["kb-work".into()],
+                max_hits: Some(4),
+                token_budget: Some(2000),
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(res.hits.len(), 2);
+        assert!(res.hits[0].display_path.contains("2026-plan"));
+        assert_eq!(res.hits[0].profile, "work");
+        assert_eq!(res.hits[0].updated_date, "2026-12-01");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn markdown_chunking_skips_frontmatter_and_empty_parent_headings() {
+        let md = "\
+---
+title: Agent 多源信息融合经验
+tags: [Agent, RAG]
+updated: 2026-12-03
+---
+
+# Agent 多源信息融合经验
+
+## 1. 多源引用规则
+正文第一段。
+
+## 2. 取消标记顺序
+正文第二段。";
+        let chunks = chunk_text_for_profile("s-fm", "r1", md, true, "memory");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].heading_path, "Agent 多源信息融合经验 / 1. 多源引用规则");
+        assert_eq!(chunks[0].line_start, 9);
+        assert_eq!(chunks[0].line_end, 11);
+        assert_eq!(chunks[1].heading_path, "Agent 多源信息融合经验 / 2. 取消标记顺序");
+        assert_eq!(chunks[1].line_start, 12);
+        assert_eq!(chunks[1].line_end, 13);
+
+        // 若一级标题下确实有正文导语，则保留导语分块
+        let md_with_intro = "\
+---
+title: 有导语文档
+---
+
+# 有导语文档
+这是导语正文。
+
+## 1. 第一节
+正文一。
+
+## 2. 第二节
+正文二。";
+        let chunks_intro = chunk_text_for_profile("s-intro", "r1", md_with_intro, true, "general");
+        assert_eq!(chunks_intro.len(), 3);
+        assert_eq!(chunks_intro[0].heading_path, "有导语文档");
+        assert!(chunks_intro[0].text.contains("这是导语正文"));
     }
 }

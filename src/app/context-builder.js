@@ -45,6 +45,17 @@ function formatDocContext(currentDoc, selection, docBudget, viewModeName) {
   return { text: parts.join('\n\n'), clipped };
 }
 
+function profilePrefix(hit) {
+  const p = String(hit?.profile || '').trim();
+  if (p === 'tech') return '【技术参考】';
+  if (p === 'work') {
+    const d = String(hit?.updatedDate || '').trim();
+    return d ? `【工作资料 · 更新于 ${d}】` : '【工作资料】';
+  }
+  if (p === 'memory') return '【Agent 历史记忆/规范】';
+  return '';
+}
+
 function formatKnowledgeSection(knowledgeHits, kbBudget) {
   const list = Array.isArray(knowledgeHits) ? knowledgeHits : [];
   if (!list.length || kbBudget <= 0) {
@@ -60,14 +71,15 @@ function formatKnowledgeSection(knowledgeHits, kbBudget) {
     if (!hit || !hit.citationId) continue;
     const range = Array.isArray(hit.lineRange) ? `${hit.lineRange[0]}–${hit.lineRange[1]}` : '?';
     const staleMark = hit.freshness === 'stale' ? '（磁盘已变更，仅供参考）' : '';
-    const block = `[${hit.citationId}] ${hit.displayPath || hit.title}（第 ${range} 行）${staleMark}\n${String(hit.excerpt || '').trim()}`;
+    const prefix = profilePrefix(hit);
+    const block = `[${hit.citationId}] ${prefix}${hit.displayPath || hit.title}（第 ${range} 行）${staleMark}\n${String(hit.excerpt || '').trim()}`;
     const cost = estimateTokens(block);
     if (blocks.length > 0 && usedTokens + cost > kbBudget) {
       continue;
     }
     if (blocks.length === 0 && usedTokens + cost > kbBudget) {
       const trimmed = trimTextToTokens(String(hit.excerpt || ''), Math.max(80, kbBudget - usedTokens - 30));
-      blocks.push(`[${hit.citationId}] ${hit.displayPath || hit.title}（第 ${range} 行，已按预算截断）${staleMark}\n${trimmed.text}`);
+      blocks.push(`[${hit.citationId}] ${prefix}${hit.displayPath || hit.title}（第 ${range} 行，已按预算截断）${staleMark}\n${trimmed.text}`);
       usedSources.push({ ...hit, truncated: true });
       break;
     }
@@ -179,7 +191,7 @@ export function shouldSkipWebSearch(query, { hasSelection = false } = {}) {
 /**
  * 组装面向模型的统一信息源系统提示词：明确日期、本轮来源状态、双引用编号规范与多源冲突裁决。
  */
-export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kbHitCount = 0, today = '' } = {}) {
+export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kbHitCount = 0, today = '', profiles = [] } = {}) {
   const hasKb = kbState !== 'off';
   if (!webSearch && !hasKb) return '';
 
@@ -208,6 +220,19 @@ export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kb
     lines.push('2. 请依据已注入的联网检索资料回答，并在对应句子后标注 [1]、[2]；不要自行声称“正在搜索”，也不要编造未出现的链接或编号。');
   }
   lines.push('4. 若参考资料未命中、检索失败或未覆盖问题细节，请明确说明“参考资料未提及”，不得凭猜测冒充已查证。');
+  if (hasKb && Array.isArray(profiles) && profiles.length) {
+    const pSet = new Set(profiles.map((p) => String(p || '').trim()));
+    const roleHints = [];
+    if (pSet.has('memory')) {
+      roleHints.push('标注【Agent 历史记忆/规范】的片段为长期跨项目约定与经验沉淀，优先作为约束遵循');
+    }
+    if (pSet.has('work')) {
+      roleHints.push('标注【工作资料】的片段若存在多条记录，优先以较新更新日期为准');
+    }
+    if (roleHints.length) {
+      lines.push(`5. 来源角色区分：${roleHints.join('；')}。`);
+    }
+  }
 
   return lines.join('\n');
 }

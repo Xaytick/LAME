@@ -913,6 +913,7 @@ pub fn run() {
             knowledge::knowledge_resolve,
             knowledge::knowledge_feedback,
             knowledge::knowledge_cancel,
+            knowledge::knowledge_default_memory_dir,
         ])
         .run(tauri::generate_context!())
         .expect("启动 FeatherMark 失败");

@@ -1321,6 +1321,7 @@ function numberedLines(lines, startNo) {
         webSearch: effectiveWebSearch,
         kbState,
         kbHitCount: (ctxBuilt.usedSources || []).length,
+        profiles: (ctxBuilt.usedSources || []).map((h) => h.profile).filter(Boolean),
       });
       const system = [
         '你是 FeatherMark 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',

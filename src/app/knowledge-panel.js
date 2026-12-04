@@ -106,11 +106,57 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
   const progressMap = new Map(); // baseId -> { done, total, type }
   const reportMap = new Map(); // baseId -> SyncReport
   const collapse = createCollapseState();
+  let defaultMemoryDir = null;
+
+  if (typeof knowledgeService.getDefaultMemoryDir === 'function') {
+    knowledgeService.getDefaultMemoryDir().then((dir) => {
+      if (dir) {
+        defaultMemoryDir = dir;
+        render();
+      }
+    }).catch(() => {});
+  }
+
+  function hasMemoryDirConnected(bases) {
+    if (!defaultMemoryDir) return true;
+    const target = defaultMemoryDir.replace(/\/+$/, '');
+    return bases.some((b) => Array.isArray(b.scopes) && b.scopes.some((sc) => {
+      const rp = String(sc.rootPath || '').replace(/\/+$/, '');
+      const cp = String(sc.canonicalRoot || '').replace(/\/+$/, '');
+      return rp === target || cp === target;
+    }));
+  }
+
+  async function connectDefaultMemory() {
+    if (!defaultMemoryDir) return;
+    try {
+      const created = await knowledgeService.createBase(
+        tr('kb.memoryDefaultName'),
+        [{ kind: 'dir', path: defaultMemoryDir }],
+        { profile: 'memory', globalPinned: true },
+      );
+      await runSync(created.id);
+    } catch (e) {
+      toast(ipc.describeError(e), { error: true });
+    }
+  }
 
   async function ensureDisclosureIfSelecting(baseId) {
-    const selected = knowledgeService.getSelectedIds();
-    if (selected.includes(baseId)) {
-      knowledgeService.toggleBase(baseId);
+    const { bases, selectedIds } = knowledgeService.getState();
+    const base = bases.find((b) => b.id === baseId);
+    if (selectedIds.includes(baseId)) {
+      if (base && base.globalPinned && typeof knowledgeService.updateBaseOptions === 'function') {
+        try {
+          await knowledgeService.updateBaseOptions(baseId, { globalPinned: false });
+          toast(tr('kb.globalPinOff'));
+        } catch (e) {
+          toast(ipc.describeError(e), { error: true });
+          return;
+        }
+      }
+      if (knowledgeService.getSelectedIds().includes(baseId)) {
+        knowledgeService.toggleBase(baseId);
+      }
       return;
     }
     if (!knowledgeService.isDisclosed()) {
@@ -231,6 +277,16 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     }
     container.appendChild(noteWrap);
 
+    if (defaultMemoryDir && !hasMemoryDirConnected(bases) && bases.length > 0) {
+      const quickBtn = document.createElement('button');
+      quickBtn.type = 'button';
+      quickBtn.className = 'mini-btn kb-memory-quick';
+      quickBtn.textContent = tr('kb.connectMemory');
+      quickBtn.title = defaultMemoryDir;
+      quickBtn.addEventListener('click', () => connectDefaultMemory());
+      container.appendChild(quickBtn);
+    }
+
     if (bases.length >= 2) {
       const bulkBar = document.createElement('div');
       bulkBar.className = 'kb-bulk-bar';
@@ -265,6 +321,14 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         wsBtn.textContent = tr('kb.createFromWorkspace');
         wsBtn.addEventListener('click', () => createNewBase([{ kind: 'workspace', path: getWorkspace() }]));
         actions.appendChild(wsBtn);
+      }
+      if (defaultMemoryDir && !hasMemoryDirConnected(bases)) {
+        const memBtn = document.createElement('button');
+        memBtn.className = 'btn ghost';
+        memBtn.textContent = tr('kb.connectMemory');
+        memBtn.title = defaultMemoryDir;
+        memBtn.addEventListener('click', () => connectDefaultMemory());
+        actions.appendChild(memBtn);
       }
       empty.append(p, actions);
       container.appendChild(empty);
@@ -319,7 +383,22 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       badge.className = `kb-badge st-${opId ? 'indexing' : base.status}`;
       badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
 
-      head.append(foldBtn, chk, title, badge);
+      head.append(foldBtn, chk, title);
+      if (base.profile && base.profile !== 'general') {
+        const pBadge = document.createElement('span');
+        pBadge.className = `kb-profile-badge pf-${base.profile}`;
+        pBadge.textContent = tr(`kb.profile.${base.profile}`);
+        pBadge.title = tr('kb.profileTitle');
+        head.appendChild(pBadge);
+      }
+      if (base.globalPinned) {
+        const pinBadge = document.createElement('span');
+        pinBadge.className = 'kb-pin-badge';
+        pinBadge.textContent = '📌';
+        pinBadge.title = tr('kb.globalPinTitle');
+        head.appendChild(pinBadge);
+      }
+      head.appendChild(badge);
       card.appendChild(head);
 
       const meta = document.createElement('div');
@@ -396,6 +475,43 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
           addWsBtn.addEventListener('click', () => addWorkspaceTo(base.id));
           toolbar.appendChild(addWsBtn);
         }
+
+        const profileSel = document.createElement('select');
+        profileSel.className = 'mini-select';
+        profileSel.title = tr('kb.profileTitle');
+        for (const value of ['general', 'tech', 'work', 'memory']) {
+          const opt = document.createElement('option');
+          opt.value = value;
+          opt.textContent = tr(`kb.profile.${value}`);
+          profileSel.appendChild(opt);
+        }
+        profileSel.value = base.profile || 'general';
+        profileSel.addEventListener('change', async () => {
+          try {
+            await knowledgeService.updateBaseOptions(base.id, { profile: profileSel.value });
+            toast(tr('kb.profileUpdated'));
+          } catch (e) {
+            profileSel.value = base.profile || 'general';
+            toast(ipc.describeError(e), { error: true });
+          }
+        });
+        toolbar.appendChild(profileSel);
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'mini-btn' + (base.globalPinned ? ' active' : '');
+        pinBtn.textContent = base.globalPinned ? `📌 ${tr('kb.globalPinned')}` : tr('kb.globalPin');
+        pinBtn.title = tr('kb.globalPinTitle');
+        pinBtn.addEventListener('click', async () => {
+          const next = !base.globalPinned;
+          try {
+            await knowledgeService.updateBaseOptions(base.id, { globalPinned: next });
+            toast(tr(next ? 'kb.globalPinOn' : 'kb.globalPinOff'));
+          } catch (e) {
+            toast(ipc.describeError(e), { error: true });
+          }
+        });
+        toolbar.appendChild(pinBtn);
 
         const usageSel = document.createElement('select');
         usageSel.className = 'mini-select';

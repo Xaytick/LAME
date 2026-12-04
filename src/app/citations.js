@@ -93,6 +93,8 @@ export function normalizeKnowledgeHits(hits) {
       lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
       freshness: h.freshness === 'stale' ? 'stale' : 'fresh',
       matchedTerms: Array.isArray(h.matchedTerms) ? h.matchedTerms.slice(0, 6).map((x) => String(x)) : [],
+      profile: String(h.profile || ''),
+      updatedDate: String(h.updatedDate || ''),
     });
   }
   return out;

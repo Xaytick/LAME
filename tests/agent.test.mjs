@@ -67,7 +67,7 @@ new Function('module', 'exports', 'require', browserBuilt.code)(browserModule, b
   if (id === './citations.js') return citeModule.exports;
   throw new Error('unexpected require: ' + id);
 });
-const { normalizeInventory } = browserModule.exports;
+const { normalizeInventory, formatSourceHeadings, formatChunkDisplay } = browserModule.exports;
 
 let passed = 0;
 function test(name, fn) {
@@ -555,6 +555,163 @@ test('shouldSkipKnowledgeQuery 跳过纯寒暄与机械排版，保留知识查�
   assert.equal(shouldSkipKnowledgeQuery('把这段翻译成英文'), false);
   assert.equal(shouldSkipKnowledgeQuery('发布口令是什么？'), false);
   assert.equal(shouldSkipKnowledgeQuery('根据知识库规范整理当前文档'), false);
+});
+
+console.log('\npersonalized kb profiles, global pin & browser inventory — 场景化、全局常驻与清单');
+test('buildContext 与 buildSourceSystemPrompt 注入场景前缀与角色规则', () => {
+  const ctx = buildContext({
+    currentDoc: null,
+    knowledgeHits: [
+      { citationId: 'K1', displayPath: 'rust/guide.md', lineRange: [1, 10], excerpt: 'OnceLock', profile: 'tech' },
+      { citationId: 'K2', displayPath: 'weekly.md', lineRange: [2, 8], excerpt: '进度更新', profile: 'work', updatedDate: '2026-12-01' },
+      { citationId: 'K3', displayPath: 'lessons/rag.md', lineRange: [1, 20], excerpt: '规范', profile: 'memory' },
+      { citationId: 'K4', displayPath: 'plain.md', lineRange: [1, 3], excerpt: '普通', profile: 'general' },
+    ],
+  });
+  assert.ok(ctx.ctxText.includes('[K1] 【技术参考】rust/guide.md'));
+  assert.ok(ctx.ctxText.includes('[K2] 【工作资料 · 更新于 2026-12-01】weekly.md'));
+  assert.ok(ctx.ctxText.includes('[K3] 【Agent 历史记忆/规范】lessons/rag.md'));
+  assert.ok(ctx.ctxText.includes('[K4] plain.md'));
+  const sys = buildSourceSystemPrompt({
+    webSearch: false,
+    kbState: 'ok',
+    kbHitCount: 3,
+    today: '2026-12-03',
+    profiles: ['memory', 'work'],
+  });
+  assert.ok(sys.includes('5. 来源角色区分：'));
+  assert.ok(sys.includes('Agent 历史记忆/规范'));
+  assert.ok(sys.includes('较新更新日期为准'));
+});
+
+await asyncTest('knowledgeService globalPinned 跨工作区自动启用且排除归档库', async () => {
+  const ksSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-service.js'), 'utf8');
+  const ksBuilt = await esbuild.transform(ksSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+  const ksModule = { exports: {} };
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  let ws = '/ws/a';
+  const fakeBases = [
+    { id: 'kb-mem', name: 'Agent 记忆库', usageStatus: 'enabled', profile: 'memory', globalPinned: true },
+    { id: 'kb-arch', name: '已归档记忆', usageStatus: 'archived', profile: 'memory', globalPinned: true },
+    { id: 'kb-proj', name: '项目A', usageStatus: 'enabled', profile: 'tech', globalPinned: false },
+  ];
+  const mockIpc = {
+    knowledgeList: async () => fakeBases,
+    knowledgeUpdate: async (id, name, opts) => ({ id, name, ...opts }),
+    knowledgeDefaultMemoryDir: async () => '/Users/test/WorkBuddy/knowledge-base',
+  };
+  new Function('module', 'exports', 'require', 'localStorage', ksBuilt.code)(
+    ksModule,
+    ksModule.exports,
+    (id) => {
+      if (id === '@tauri-apps/api/event') return { listen: async () => () => {} };
+      if (id === './ipc.js') return mockIpc;
+      if (id === './knowledge-path.js') return kpModule.exports;
+      throw new Error('unexpected require: ' + id);
+    },
+    mockStorage,
+  );
+  const svc = ksModule.exports.createKnowledgeService({ getWorkspace: () => ws });
+  await svc.refresh();
+  assert.deepEqual(svc.getSelectedIds(), ['kb-mem']);
+  svc.toggleBase('kb-proj');
+  assert.deepEqual(svc.getSelectedIds(), ['kb-mem', 'kb-proj']);
+  ws = '/ws/b';
+  assert.deepEqual(svc.getSelectedIds(), ['kb-mem']);
+  assert.equal(await svc.getDefaultMemoryDir(), '/Users/test/WorkBuddy/knowledge-base');
+});
+
+test('normalizeInventory 保留 tags、pathTags、updatedDate 与片段 mtime/tags', () => {
+  const inv = normalizeInventory({
+    base: { id: 'kb-1', name: '记忆库', profile: 'memory', globalPinned: true },
+    sources: [{
+      id: 's1',
+      displayName: 'lessons/rag.md',
+      canonicalPath: '/tmp/lessons/rag.md',
+      size: 100,
+      mtime: 1704067200000,
+      freshness: 'fresh',
+      chunkCount: 1,
+      tags: ['RAG'],
+      pathTags: ['lessons'],
+      updatedDate: '2026-12-03',
+      headings: [],
+    }],
+    chunks: [{
+      noteId: 'n1',
+      sourceId: 's1',
+      title: 'lessons/rag.md',
+      headingPath: '',
+      anchorTitle: '',
+      anchorHash: '',
+      excerpt: '内容',
+      lineRange: [1, 5],
+      freshness: 'fresh',
+      mtime: 1704067200000,
+      tags: ['RAG', 'lessons'],
+    }],
+  });
+  assert.deepEqual(inv.sources[0].tags, ['RAG']);
+  assert.deepEqual(inv.sources[0].pathTags, ['lessons']);
+  assert.equal(inv.sources[0].updatedDate, '2026-12-03');
+  assert.equal(inv.chunks[0].mtime, 1704067200000);
+  assert.deepEqual(inv.chunks[0].tags, ['RAG', 'lessons']);
+});
+
+test('formatSourceHeadings 剥离共享一级标题、消歧同名末级并隐藏冗余文件名子项', () => {
+  const shared = formatSourceHeadings({
+    displayName: 'agent-multi-source-rag.md',
+    headings: [
+      { title: 'Agent 多源信息融合 / 1. 多源引用规则', lineStart: 10, chunkCount: 1 },
+      { title: 'Agent 多源信息融合 / 2. 取消标记顺序', lineStart: 20, chunkCount: 1 },
+    ],
+  });
+  assert.deepEqual(shared.map((h) => h.label), ['1. 多源引用规则', '2. 取消标记顺序']);
+  assert.deepEqual(shared.map((h) => h.depth), [0, 0]);
+
+  const dup = formatSourceHeadings({
+    displayName: 'guide.md',
+    headings: [
+      { title: '总览 / 阶段一 / 根因', lineStart: 5, chunkCount: 1 },
+      { title: '总览 / 阶段二 / 根因', lineStart: 15, chunkCount: 1 },
+    ],
+  });
+  assert.deepEqual(dup.map((h) => h.label), ['阶段一 / 根因', '阶段二 / 根因']);
+
+  const singleFallback = formatSourceHeadings({
+    displayName: 'notes.txt',
+    headings: [{ title: 'notes.txt', lineStart: 1, chunkCount: 2 }],
+  });
+  assert.deepEqual(singleFallback, []);
+
+  const withPreamble = formatSourceHeadings({
+    displayName: 'doc.md',
+    headings: [
+      { title: 'doc.md', lineStart: 1, chunkCount: 1 },
+      { title: '总览 / 第一节', lineStart: 5, chunkCount: 1 },
+    ],
+  }, { preambleLabel: '导语 / 正文' });
+  assert.deepEqual(withPreamble.map((h) => h.label), ['导语 / 正文', '第一节']);
+});
+
+test('formatChunkDisplay 提取末级章节标题与父级路径', () => {
+  const d1 = formatChunkDisplay(
+    { headingPath: 'Agent 多源信息融合 / 1. 多源引用规则', title: 'rag.md · Agent 多源信息融合 / 1. 多源引用规则' },
+    { displayName: 'rag.md' },
+  );
+  assert.equal(d1.primaryTitle, '1. 多源引用规则');
+  assert.equal(d1.parentPath, 'Agent 多源信息融合');
+
+  const d2 = formatChunkDisplay(
+    { headingPath: '', title: 'notes.txt' },
+    { displayName: 'notes.txt' },
+  );
+  assert.equal(d2.primaryTitle, 'notes.txt');
+  assert.equal(d2.parentPath, '');
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));

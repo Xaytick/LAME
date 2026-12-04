@@ -52,8 +52,27 @@ export const historyStoragePath = () => call('history_storage_path');
 /* ------------------------------------------------------------------ 知识库 */
 export const knowledgeList = () => call('knowledge_list');
 export const knowledgeInventory = (baseId) => call('knowledge_inventory', { baseId });
-export const knowledgeCreate = (name, sources = [], usageStatus = null) => call('knowledge_create', { name, sources, usageStatus });
-export const knowledgeUpdate = (baseId, name, usageStatus = null) => call('knowledge_update', { baseId, name, usageStatus });
+export const knowledgeCreate = (name, sources = [], options = null) => {
+  const opts = typeof options === 'string' ? { usageStatus: options } : (options || {});
+  return call('knowledge_create', {
+    name,
+    sources,
+    usageStatus: opts.usageStatus ?? null,
+    profile: opts.profile ?? null,
+    globalPinned: opts.globalPinned ?? null,
+  });
+};
+export const knowledgeUpdate = (baseId, name, options = null) => {
+  const opts = typeof options === 'string' ? { usageStatus: options } : (options || {});
+  return call('knowledge_update', {
+    baseId,
+    name,
+    usageStatus: opts.usageStatus ?? null,
+    profile: opts.profile ?? null,
+    globalPinned: opts.globalPinned ?? null,
+  });
+};
+export const knowledgeDefaultMemoryDir = () => call('knowledge_default_memory_dir');
 export const knowledgeDelete = (baseId) => call('knowledge_delete', { baseId });
 export const knowledgeClearAll = () => call('knowledge_clear_all');
 export const knowledgeAddSources = (baseId, sources) => call('knowledge_add_sources', { baseId, sources });

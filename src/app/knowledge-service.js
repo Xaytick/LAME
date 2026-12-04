@@ -47,10 +47,12 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   }
 
   function getSelectedIds() {
-    const raw = selectedByWs[wsKey()];
-    if (!Array.isArray(raw)) return [];
-    const valid = new Set(bases.filter(isBaseEnabled).map((b) => b.id));
-    return raw.filter((id) => valid.has(id));
+    const enabled = bases.filter(isBaseEnabled);
+    const valid = new Set(enabled.map((b) => b.id));
+    const pinned = enabled.filter((b) => Boolean(b.globalPinned)).map((b) => b.id);
+    const raw = Array.isArray(selectedByWs[wsKey()]) ? selectedByWs[wsKey()] : [];
+    const wsValid = raw.filter((id) => valid.has(id));
+    return Array.from(new Set([...pinned, ...wsValid]));
   }
 
   function setSelectedIds(ids) {
@@ -121,8 +123,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     return bases;
   }
 
-  async function createBase(name, sources = []) {
-    const created = await ipc.knowledgeCreate(name, sources);
+  async function createBase(name, sources = [], options = {}) {
+    const created = await ipc.knowledgeCreate(name, sources, options);
     await refresh();
     return created;
   }
@@ -133,9 +135,15 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     return updated;
   }
 
-  async function setUsageStatus(baseId, usageStatus) {
-    const updated = await ipc.knowledgeUpdate(baseId, (bases.find((b) => b.id === baseId) || {}).name || '', usageStatus);
-    if (usageStatus !== 'enabled') {
+  async function updateBaseOptions(baseId, { name, usageStatus, profile, globalPinned } = {}) {
+    const existing = bases.find((b) => b.id === baseId) || {};
+    const nextName = name !== undefined ? name : (existing.name || '');
+    const updated = await ipc.knowledgeUpdate(baseId, nextName, {
+      usageStatus: usageStatus ?? null,
+      profile: profile ?? null,
+      globalPinned: globalPinned ?? null,
+    });
+    if (usageStatus && usageStatus !== 'enabled') {
       let changed = false;
       for (const [k, list] of Object.entries(selectedByWs)) {
         if (Array.isArray(list) && list.includes(baseId)) {
@@ -147,6 +155,18 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     }
     await refresh();
     return updated;
+  }
+
+  async function setUsageStatus(baseId, usageStatus) {
+    return updateBaseOptions(baseId, { usageStatus });
+  }
+
+  async function getDefaultMemoryDir() {
+    try {
+      return await ipc.knowledgeDefaultMemoryDir();
+    } catch (_) {
+      return null;
+    }
   }
 
   async function feedback(noteId, action) {
@@ -276,7 +296,9 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     markDisclosed,
     createBase,
     renameBase,
+    updateBaseOptions,
     setUsageStatus,
+    getDefaultMemoryDir,
     feedback,
     deleteBase,
     addSources,
