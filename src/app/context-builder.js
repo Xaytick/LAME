@@ -56,6 +56,22 @@ function profilePrefix(hit) {
   return '';
 }
 
+function extractHitSection(hit) {
+  const anchor = String(hit?.anchorTitle || '').trim();
+  if (anchor) {
+    const segs = anchor.split(' / ').map((s) => s.trim()).filter(Boolean);
+    if (segs.length) return segs[segs.length - 1];
+  }
+  const title = String(hit?.title || '').trim();
+  const sepIdx = title.indexOf(' · ');
+  if (sepIdx >= 0) {
+    const tail = title.slice(sepIdx + 3).trim();
+    const segs = tail.split(' / ').map((s) => s.trim()).filter(Boolean);
+    if (segs.length) return segs[segs.length - 1];
+  }
+  return '';
+}
+
 function formatKnowledgeSection(knowledgeHits, kbBudget) {
   const list = Array.isArray(knowledgeHits) ? knowledgeHits : [];
   if (!list.length || kbBudget <= 0) {
@@ -72,14 +88,20 @@ function formatKnowledgeSection(knowledgeHits, kbBudget) {
     const range = Array.isArray(hit.lineRange) ? `${hit.lineRange[0]}–${hit.lineRange[1]}` : '?';
     const staleMark = hit.freshness === 'stale' ? '（磁盘已变更，仅供参考）' : '';
     const prefix = profilePrefix(hit);
-    const block = `[${hit.citationId}] ${prefix}${hit.displayPath || hit.title}（第 ${range} 行）${staleMark}\n${String(hit.excerpt || '').trim()}`;
+    const excerptText = String(hit.excerpt || '').trim();
+    const firstLine = excerptText.split(/\r?\n/, 1)[0] || '';
+    const baseLabel = hit.displayPath || hit.title || '';
+    const sec = extractHitSection(hit);
+    const showSec = Boolean(sec) && sec !== baseLabel && !firstLine.includes(sec);
+    const locLabel = showSec ? `${baseLabel} · ${sec}` : baseLabel;
+    const block = `[${hit.citationId}] ${prefix}${locLabel}（第 ${range} 行）${staleMark}\n${excerptText}`;
     const cost = estimateTokens(block);
     if (blocks.length > 0 && usedTokens + cost > kbBudget) {
       continue;
     }
     if (blocks.length === 0 && usedTokens + cost > kbBudget) {
       const trimmed = trimTextToTokens(String(hit.excerpt || ''), Math.max(80, kbBudget - usedTokens - 30));
-      blocks.push(`[${hit.citationId}] ${prefix}${hit.displayPath || hit.title}（第 ${range} 行，已按预算截断）${staleMark}\n${trimmed.text}`);
+      blocks.push(`[${hit.citationId}] ${prefix}${locLabel}（第 ${range} 行，已按预算截断）${staleMark}\n${trimmed.text}`);
       usedSources.push({ ...hit, truncated: true });
       break;
     }
@@ -191,7 +213,7 @@ export function shouldSkipWebSearch(query, { hasSelection = false } = {}) {
 /**
  * 组装面向模型的统一信息源系统提示词：明确日期、本轮来源状态、双引用编号规范与多源冲突裁决。
  */
-export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kbHitCount = 0, today = '', profiles = [] } = {}) {
+export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kbHitCount = 0, today = '', profiles = [], hasStale = false } = {}) {
   const hasKb = kbState !== 'off';
   if (!webSearch && !hasKb) return '';
 
@@ -232,6 +254,18 @@ export function buildSourceSystemPrompt({ webSearch = false, kbState = 'off', kb
     if (roleHints.length) {
       lines.push(`5. 来源角色区分：${roleHints.join('；')}。`);
     }
+  }
+
+  if (hasKb) {
+    lines.push('知识库回复准确性约束：');
+    lines.push('- 严格依据知识库原文作答：凡涉及具体事实、参数、数值、版本、路径、步骤或代码标识，必须以 [K*] 片段为唯一事实依据，保留原文关键术语与标识符，严禁外推、臆测或混淆未提及细节。');
+    lines.push('- 明确区分证据与补充：知识库已覆盖的内容逐条标注 [K1]、[K2]（直接写方括号编号，不要写成 Markdown 链接）；若仅部分覆盖，先回答已证实部分并明确指出“知识库未提及……”；如需给出通用建议，须另起一段并显式标注「以下为通用补充，非知识库原文」。');
+    if (hasStale) {
+      lines.push('- 过期片段提醒：标注「磁盘已变更，仅供参考」的片段可能与最新源文件不一致，引用时须提醒用户核对原文。');
+    }
+    lines.push('可读性与排版规范（仅适用于问答回复；若用户要求修改当前文档，仍严格只输出编辑指令）：');
+    lines.push('- 结论先行、结构清晰：简单问题 1–2 句直接给结论并附引用；多要点或复杂问题按「核心结论 → 分点说明/步骤/对比表 → 未覆盖项或注意事项（如有）」组织，避免大段无分段文字墙。');
+    lines.push('- 凝练转述、重点突出：用准确通顺的语言提炼要点，善用加粗关键词、短列表与行内代码（`）高亮路径/命令/配置项，不要整段生硬粘贴原文；引用编号 [K1] 紧跟在被支撑结论的句末（句号前），多条可合并为 [K1, K2]。');
   }
 
   return lines.join('\n');

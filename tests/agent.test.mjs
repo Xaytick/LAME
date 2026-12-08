@@ -28,7 +28,16 @@ const citeModule = { exports: {} };
 new Function('module', 'exports', 'require', citeBuilt.code)(citeModule, citeModule.exports, () => {
   throw new Error('unexpected require');
 });
-const { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, formatKnowledgeHitCopy, splitKnowledgeMarks } = citeModule.exports;
+const {
+  extractCitations,
+  linkCitationMarks,
+  normalizeKnowledgeHits,
+  normalizeRelatedHits,
+  formatKnowledgeHitCopy,
+  splitKnowledgeMarks,
+  extractCitedKnowledgeIds,
+  formatCitationLabel,
+} = citeModule.exports;
 const tokenSrc = fs.readFileSync(path.join(root, 'src/app/token-budget.js'), 'utf8');
 const tokenBuilt = await esbuild.transform(tokenSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const tokenModule = { exports: {} };
@@ -712,6 +721,66 @@ test('formatChunkDisplay 提取末级章节标题与父级路径', () => {
   );
   assert.equal(d2.primaryTitle, 'notes.txt');
   assert.equal(d2.parentPath, '');
+});
+
+console.log('\nkb reply accuracy & readability — 提示词准确性/可读性、中文顿号引用与来源标签');
+test('buildSourceSystemPrompt 包含准确性约束、可读性排版规范、过期提醒与编辑协议护栏', () => {
+  const sys = buildSourceSystemPrompt({
+    webSearch: false,
+    kbState: 'ok',
+    kbHitCount: 2,
+    today: '2026-12-04',
+    profiles: ['tech'],
+    hasStale: true,
+  });
+  assert.ok(sys.includes('知识库回复准确性约束：'));
+  assert.ok(sys.includes('严格依据知识库原文作答'));
+  assert.ok(sys.includes('以下为通用补充，非知识库原文'));
+  assert.ok(sys.includes('过期片段提醒'));
+  assert.ok(sys.includes('可读性与排版规范'));
+  assert.ok(sys.includes('仍严格只输出编辑指令'));
+});
+
+test('buildContext 在命中含 anchorTitle 时附加小节标题且不破坏无标题旧格式', () => {
+  const ctx = buildContext({
+    currentDoc: null,
+    knowledgeHits: [
+      {
+        citationId: 'K1',
+        displayPath: 'lessons/rag.md',
+        anchorTitle: '总览 / 1. 检索策略',
+        lineRange: [41, 60],
+        excerpt: '使用 BM25+ 与 RRF 融合。',
+        profile: 'memory',
+      },
+    ],
+  });
+  assert.ok(ctx.ctxText.includes('[K1] 【Agent 历史记忆/规范】lessons/rag.md · 1. 检索策略（第 41–60 行）'));
+});
+
+test('splitKnowledgeMarks 与 extractCitedKnowledgeIds 支持中文顿号/分号与大小写', () => {
+  const tokens = splitKnowledgeMarks('见 [K1、K2] 与 [k3; K1] 及 [K99]', new Set(['K1', 'K2', 'K3']));
+  assert.deepEqual(
+    tokens.filter((t) => t.type === 'kb').map((t) => t.id),
+    ['K1', 'K2', 'K3', 'K1'],
+  );
+  const cited = extractCitedKnowledgeIds('结论如下 [K1、K3]。', [
+    { citationId: 'K1' },
+    { citationId: 'K2' },
+    { citationId: 'K3' },
+  ]);
+  assert.deepEqual(Array.from(cited).sort(), ['K1', 'K3']);
+});
+
+test('formatCitationLabel 提取末级章节名与简洁文件名', () => {
+  const a = formatCitationLabel({
+    citationId: 'K1',
+    displayPath: 'lessons/agent-multi-source-rag.md',
+    anchorTitle: 'Agent 多源信息融合 / 1. 多源引用规则',
+    title: 'lessons/agent-multi-source-rag.md · Agent 多源信息融合 / 1. 多源引用规则',
+  });
+  assert.equal(a.primary, '1. 多源引用规则');
+  assert.equal(a.secondary, 'agent-multi-source-rag.md');
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));

@@ -67,7 +67,7 @@ export function linkCitationMarks(content, citations) {
   });
 }
 
-const KB_MARK_RE = /\[(K\d{1,2}(?:\s*[,，]\s*K\d{1,2})*)\]/g;
+const KB_MARK_RE = /\[(K\d{1,2}(?:\s*[,，、;；]\s*K\d{1,2})*)\]/gi;
 
 /** 规范化知识来源列表，只保留具备 citationId 与 sourceId 的条目。 */
 export function normalizeKnowledgeHits(hits) {
@@ -89,7 +89,7 @@ export function normalizeKnowledgeHits(hits) {
       anchorHash: String(h.anchorHash || ''),
       title: cleanTitle(h.title) || cleanTitle(h.displayPath) || cid,
       displayPath: String(h.displayPath || ''),
-      excerpt: String(h.excerpt || '').trim().slice(0, 600),
+      excerpt: String(h.excerpt || '').trim().slice(0, 1200),
       lineRange: Array.isArray(h.lineRange) ? h.lineRange : [1, 1],
       freshness: h.freshness === 'stale' ? 'stale' : 'fresh',
       matchedTerms: Array.isArray(h.matchedTerms) ? h.matchedTerms.slice(0, 6).map((x) => String(x)) : [],
@@ -168,7 +168,7 @@ export function splitKnowledgeMarks(text, validIds) {
   KB_MARK_RE.lastIndex = 0;
   let m;
   while ((m = KB_MARK_RE.exec(s)) !== null) {
-    const ids = m[1].split(/[,，]/).map((x) => x.trim().toUpperCase()).filter(Boolean);
+    const ids = m[1].split(/[,，、;；]/).map((x) => x.trim().toUpperCase()).filter(Boolean);
     const valid = ids.filter((id) => allowed.has(id));
     if (!valid.length) continue;
     if (m.index > last) tokens.push({ type: 'text', value: s.slice(last, m.index) });
@@ -179,6 +179,42 @@ export function splitKnowledgeMarks(text, validIds) {
   }
   if (last < s.length) tokens.push({ type: 'text', value: s.slice(last) });
   return tokens.length ? tokens : [{ type: 'text', value: s }];
+}
+
+/** 提取回复正文中实际引用的有效知识库编号集合（如 Set {'K1', 'K3'}）。 */
+export function extractCitedKnowledgeIds(content, kbCitations) {
+  const allowed = new Set(
+    (Array.isArray(kbCitations) ? kbCitations : [])
+      .map((c) => String(c?.citationId || '').trim().toUpperCase())
+      .filter((id) => /^K\d{1,2}$/.test(id)),
+  );
+  const cited = new Set();
+  if (!allowed.size || !content) return cited;
+  for (const part of splitKnowledgeMarks(String(content), allowed)) {
+    if (part.type === 'kb') cited.add(part.id);
+  }
+  return cited;
+}
+
+/** 为对话区知识来源卡片/行内引用提取易区分的末级章节标题与简洁文件名。 */
+export function formatCitationLabel(cite) {
+  const disp = String(cite?.displayPath || '').trim();
+  const baseName = disp ? disp.split(/[/\\]/).pop() : '';
+  const anchor = String(cite?.anchorTitle || '').trim();
+  let primary = '';
+  if (anchor) {
+    const segs = anchor.split(' / ').map((s) => s.trim()).filter(Boolean);
+    if (segs.length) primary = segs[segs.length - 1];
+  }
+  if (!primary) {
+    const rawTitle = String(cite?.title || '').trim();
+    const sepIdx = rawTitle.indexOf(' · ');
+    const tail = sepIdx >= 0 ? rawTitle.slice(sepIdx + 3).trim() : rawTitle;
+    const segs = tail.split(' / ').map((s) => s.trim()).filter(Boolean);
+    primary = segs.length ? segs[segs.length - 1] : (baseName || rawTitle);
+  }
+  const secondary = baseName && baseName !== primary ? baseName : '';
+  return { primary: primary || baseName || String(cite?.citationId || ''), secondary };
 }
 
 /**
@@ -192,7 +228,7 @@ export function annotateKnowledgeMarks(container, kbCitations, onSelect) {
   const targets = [];
   let node;
   while ((node = walker.nextNode())) {
-    if (!node.nodeValue || !node.nodeValue.includes('[K')) continue;
+    if (!node.nodeValue || !/\[k\d/i.test(node.nodeValue)) continue;
     const parent = node.parentElement;
     if (!parent || parent.closest('pre, code, a, button, .kb-cite-mark')) continue;
     targets.push(node);
@@ -210,7 +246,15 @@ export function annotateKnowledgeMarks(container, kbCitations, onSelect) {
         btn.type = 'button';
         btn.className = 'kb-cite-mark';
         btn.textContent = `[${part.id}]`;
-        btn.title = cite ? `${cite.title} (L${cite.lineRange?.[0] || 1})` : part.id;
+        if (cite) {
+          const { primary } = formatCitationLabel(cite);
+          const range = Array.isArray(cite.lineRange) ? `L${cite.lineRange[0] || 1}–${cite.lineRange[1] || cite.lineRange[0] || 1}` : 'L1';
+          const metaLine = [primary, cite.displayPath || '', range, cite.updatedDate || ''].filter(Boolean).join(' · ');
+          const snippet = String(cite.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+          btn.title = snippet ? `${metaLine}\n${snippet}` : metaLine;
+        } else {
+          btn.title = part.id;
+        }
         if (cite && typeof onSelect === 'function') {
           btn.addEventListener('click', (e) => {
             e.preventDefault();

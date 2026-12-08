@@ -14,7 +14,16 @@ import { createAgentEdit } from './agent-edit.js';
 import { buildDiffView } from './diff-view.js';
 import { getModels, onModelsChange } from './model-list.js';
 import { parseEdits, applyEdits, fencesBalanced, contentSignature } from './agent.js';
-import { extractCitations, linkCitationMarks, normalizeKnowledgeHits, normalizeRelatedHits, formatKnowledgeHitCopy, annotateKnowledgeMarks } from './citations.js';
+import {
+  extractCitations,
+  linkCitationMarks,
+  normalizeKnowledgeHits,
+  normalizeRelatedHits,
+  formatKnowledgeHitCopy,
+  annotateKnowledgeMarks,
+  extractCitedKnowledgeIds,
+  formatCitationLabel,
+} from './citations.js';
 import { estimateTokens, outputBudget, DEFAULT_KB_BUDGET } from './token-budget.js';
 import {
   buildContext,
@@ -529,7 +538,7 @@ function numberedLines(lines, startNo) {
       body.appendChild(src);
     }
 
-    // 知识库来源：与联网来源分开渲染，点击经后端校验后打开源文件对应行
+    // 知识库来源：与联网来源分开渲染，优先展示正文实际引用的条目，未直接引用条目折叠收起
     if (msg.role === 'assistant' && msg.status !== 'streaming' && msg.status !== 'searching' && msg.status !== 'searching_kb'
         && msg.kbCitations && msg.kbCitations.length) {
       const src = document.createElement('div');
@@ -538,23 +547,61 @@ function numberedLines(lines, startNo) {
       label.className = 'chat-sources-label';
       label.textContent = tr('chat.kbSources');
       src.appendChild(label);
-      const list = document.createElement('div');
-      list.className = 'chat-sources-list';
-      for (const c of msg.kbCitations) {
+
+      const citedIds = extractCitedKnowledgeIds(msg.content || '', msg.kbCitations);
+      const primarySources = citedIds.size > 0
+        ? msg.kbCitations.filter((c) => citedIds.has(String(c.citationId || '').toUpperCase()))
+        : msg.kbCitations;
+      const extraSources = citedIds.size > 0
+        ? msg.kbCitations.filter((c) => !citedIds.has(String(c.citationId || '').toUpperCase()))
+        : [];
+
+      const renderKbSourceCard = (c, isCited) => {
+        const card = document.createElement('div');
+        card.className = 'kb-source-card' + (isCited ? ' cited' : '');
+        const { primary, secondary } = formatCitationLabel(c);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'chat-kb-source';
-        btn.title = `${c.displayPath || c.title} (L${c.lineRange?.[0] || 1}–${c.lineRange?.[1] || 1})`;
+        const rangeText = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
+        btn.title = [c.title || c.displayPath, c.displayPath, rangeText, c.updatedDate || ''].filter(Boolean).join(' · ');
         const idx = document.createElement('span');
         idx.className = 'cs-idx';
         idx.textContent = `[${c.citationId}]`;
         const ttl = document.createElement('span');
         ttl.className = 'cs-title';
-        ttl.textContent = c.title || c.displayPath;
-        const line = document.createElement('span');
-        line.className = 'cs-line';
-        line.textContent = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
-        btn.append(idx, ttl, line);
+        ttl.textContent = primary;
+        btn.append(idx, ttl);
+        if (secondary) {
+          const fileSpan = document.createElement('span');
+          fileSpan.className = 'kb-source-file';
+          fileSpan.textContent = secondary;
+          btn.appendChild(fileSpan);
+        }
+        if (rangeText) {
+          const line = document.createElement('span');
+          line.className = 'cs-line';
+          line.textContent = rangeText;
+          btn.appendChild(line);
+        }
+        if (c.profile && c.profile !== 'general') {
+          const pf = document.createElement('span');
+          pf.className = `kb-profile-tag pf-${c.profile}`;
+          pf.textContent = tr(`kb.profile.${c.profile}`);
+          btn.appendChild(pf);
+        }
+        if (c.updatedDate) {
+          const dt = document.createElement('span');
+          dt.className = 'kb-source-date';
+          dt.textContent = c.updatedDate;
+          btn.appendChild(dt);
+        }
+        if (isCited) {
+          const cb = document.createElement('span');
+          cb.className = 'kb-cited-badge';
+          cb.textContent = tr('chat.kbCitedBadge');
+          btn.appendChild(cb);
+        }
         if (Array.isArray(c.matchedTerms) && c.matchedTerms.length) {
           const mt = document.createElement('span');
           mt.className = 'cs-match';
@@ -568,7 +615,8 @@ function numberedLines(lines, startNo) {
           btn.appendChild(st);
         }
         btn.addEventListener('click', () => openKbCitation(c));
-        list.appendChild(btn);
+        card.appendChild(btn);
+
         const actionBar = document.createElement('div');
         actionBar.className = 'kb-source-actions';
         const openSide = document.createElement('button');
@@ -633,9 +681,32 @@ function numberedLines(lines, startNo) {
           });
           actionBar.append(useful, irrelevant);
         }
-        list.appendChild(actionBar);
+        card.appendChild(actionBar);
+        return card;
+      };
+
+      const list = document.createElement('div');
+      list.className = 'chat-sources-list';
+      for (const c of primarySources) {
+        list.appendChild(renderKbSourceCard(c, citedIds.has(String(c.citationId || '').toUpperCase())));
       }
       src.appendChild(list);
+
+      if (extraSources.length) {
+        const extraWrap = document.createElement('details');
+        extraWrap.className = 'kb-uncited-group';
+        const summary = document.createElement('summary');
+        summary.className = 'kb-uncited-summary';
+        summary.textContent = tr('chat.kbUncitedMore', { n: extraSources.length });
+        const extraList = document.createElement('div');
+        extraList.className = 'chat-sources-list';
+        for (const c of extraSources) {
+          extraList.appendChild(renderKbSourceCard(c, false));
+        }
+        extraWrap.append(summary, extraList);
+        src.appendChild(extraWrap);
+      }
+
       if (Array.isArray(msg.kbRelated) && msg.kbRelated.length) {
         const rel = document.createElement('div');
         rel.className = 'kb-related';
@@ -644,11 +715,12 @@ function numberedLines(lines, startNo) {
         relLabel.textContent = tr('chat.kbRelated');
         rel.appendChild(relLabel);
         for (const r of msg.kbRelated) {
+          const { primary, secondary } = formatCitationLabel(r);
           const rb = document.createElement('button');
           rb.type = 'button';
           rb.className = 'kb-related-item';
-          rb.title = `${r.displayPath || r.title} · ${r.reason}`;
-          rb.textContent = `${r.title}${r.reason ? ` · ${r.reason}` : ''}`;
+          rb.title = `${r.title || r.displayPath} · ${r.reason}`;
+          rb.textContent = [primary, secondary, r.reason].filter(Boolean).join(' · ');
           rb.addEventListener('click', () => openKbCitation({
             sourceId: r.sourceId,
             revision: r.revision || '',
@@ -1322,6 +1394,7 @@ function numberedLines(lines, startNo) {
         kbState,
         kbHitCount: (ctxBuilt.usedSources || []).length,
         profiles: (ctxBuilt.usedSources || []).map((h) => h.profile).filter(Boolean),
+        hasStale: (ctxBuilt.usedSources || []).some((h) => h.freshness === 'stale'),
       });
       const system = [
         '你是 FeatherMark 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',

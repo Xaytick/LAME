@@ -1937,7 +1937,7 @@ fn build_contextual_excerpt(chunks: &[KnowledgeChunk], chunk_idx: usize, max_cha
     if chunk_idx > 0 {
         let prev = &chunks[chunk_idx - 1];
         if prev.source_id == cur.source_id && prev.heading_path == cur.heading_path {
-            let prev_tail = build_excerpt(prev.text.trim(), 180);
+            let prev_tail = build_tail_excerpt(prev.text.trim(), 180);
             if !prev_tail.is_empty() {
                 parts.push(prev_tail);
             }
@@ -1993,11 +1993,57 @@ fn sources_share_tag(a: &KnowledgeSourceRecord, b: &KnowledgeSourceRecord) -> bo
 
 fn build_excerpt(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
         return trimmed.to_string();
     }
-    let head: String = trimmed.chars().take(max_chars).collect();
-    format!("{}\n…", head.trim_end())
+    let min_cut = (max_chars * 3) / 4;
+    let mut cut = max_chars;
+    let mut nl_cut = None;
+    let mut punct_cut = None;
+    for idx in (min_cut..max_chars).rev() {
+        let ch = chars[idx];
+        if ch == '\n' && nl_cut.is_none() {
+            nl_cut = Some(idx);
+            break;
+        }
+        if matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | ';' | '；') && punct_cut.is_none() {
+            punct_cut = Some(idx + 1);
+        }
+    }
+    if let Some(i) = nl_cut.or(punct_cut) {
+        if i > 0 {
+            cut = i;
+        }
+    }
+    let mut head: String = chars[..cut].iter().collect::<String>().trim_end().to_string();
+    let fence_count = head
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    if fence_count % 2 == 1 {
+        head.push_str("\n```");
+    }
+    format!("{}\n…", head)
+}
+
+fn build_tail_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    let start = chars.len() - max_chars;
+    let search_end = (start + max_chars / 4).min(chars.len());
+    let mut cut = start;
+    for idx in start..search_end {
+        if chars[idx] == '\n' && idx + 1 < chars.len() {
+            cut = idx + 1;
+            break;
+        }
+    }
+    let tail: String = chars[cut..].iter().collect::<String>().trim_start().to_string();
+    format!("…\n{}", tail)
 }
 
 fn summary_from(meta: &BaseMeta, snap: Option<&BaseSnapshot>) -> KnowledgeBaseSummary {
@@ -2574,7 +2620,8 @@ fn query_impl_with_index(
 
     bm25_scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut final_candidates: Vec<ScoredCandidate> = if !vec_scored.is_empty() {
+    let is_hybrid = !vec_scored.is_empty();
+    let mut final_candidates: Vec<ScoredCandidate> = if is_hybrid {
         vec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let bm25_ids: Vec<String> = bm25_scored
             .iter()
@@ -2619,6 +2666,71 @@ fn query_impl_with_index(
     } else {
         bm25_scored
     };
+
+    // 1) 跨库物理文件去重：同一规范路径 + 行范围仅保留最高分命中，避免重叠知识库注入重复片段
+    let mut seen_phys: HashSet<(String, usize, usize)> = HashSet::new();
+    final_candidates.retain(|c| {
+        let lb = &loaded_bases[c.base_idx];
+        let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
+        let canon = lb
+            .authorized_sources
+            .get(ck.source_id.as_str())
+            .map(|(s, _)| s.canonical_path.clone())
+            .unwrap_or_else(|| ck.source_id.clone());
+        seen_phys.insert((canon, ck.line_start, ck.line_end))
+    });
+
+    // 2) 纯 BM25+ 低相关尾噪声剪枝：存在明显强命中时，过滤远低于最高分的弱相关尾项
+    if !is_hybrid && final_candidates.len() > 1 {
+        let top_score = final_candidates[0].score;
+        if top_score >= 8.0 {
+            let floor = (top_score * 0.22).max(MIN_HIT_SCORE);
+            final_candidates.retain(|c| c.score >= floor);
+        }
+    }
+
+    // 3) 多文件多样性软上限：当候选覆盖多个文件且超出 max_hits 时，优先每文件最多 3 条再回填
+    if max_hits >= 4 && final_candidates.len() > max_hits {
+        let distinct_files: HashSet<String> = final_candidates
+            .iter()
+            .map(|c| {
+                let lb = &loaded_bases[c.base_idx];
+                let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
+                lb.authorized_sources
+                    .get(ck.source_id.as_str())
+                    .map(|(s, _)| s.canonical_path.clone())
+                    .unwrap_or_else(|| ck.source_id.clone())
+            })
+            .collect();
+        if distinct_files.len() >= 2 {
+            let mut per_file: HashMap<String, usize> = HashMap::new();
+            let mut primary: Vec<ScoredCandidate> = Vec::with_capacity(max_hits);
+            let mut deferred: Vec<ScoredCandidate> = Vec::new();
+            for c in final_candidates {
+                let lb = &loaded_bases[c.base_idx];
+                let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
+                let key = lb
+                    .authorized_sources
+                    .get(ck.source_id.as_str())
+                    .map(|(s, _)| s.canonical_path.clone())
+                    .unwrap_or_else(|| ck.source_id.clone());
+                let cnt = per_file.entry(key).or_insert(0);
+                if *cnt < 3 && primary.len() < max_hits {
+                    *cnt += 1;
+                    primary.push(c);
+                } else {
+                    deferred.push(c);
+                }
+            }
+            for c in deferred {
+                if primary.len() >= max_hits {
+                    break;
+                }
+                primary.push(c);
+            }
+            final_candidates = primary;
+        }
+    }
 
     let matched_by_note: HashMap<String, Vec<String>> = final_candidates
         .iter()
@@ -4914,5 +5026,100 @@ title: 有导语文档
         assert_eq!(chunks_intro.len(), 3);
         assert_eq!(chunks_intro[0].heading_path, "有导语文档");
         assert!(chunks_intro[0].text.contains("这是导语正文"));
+    }
+
+    #[test]
+    fn excerpt_tail_alignment_and_fence_closure() {
+        let multi = "第一行开头内容\n第二行中间过渡\n第三行紧邻末尾的关键结论";
+        let tail = build_tail_excerpt(multi, 18);
+        assert!(tail.contains("关键结论"));
+        assert!(!tail.contains("第一行开头"));
+
+        let fenced = "说明如下：\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n结尾。";
+        let cut = build_excerpt(fenced, 28);
+        let fence_lines = cut.lines().filter(|l| l.trim_start().starts_with("```")).count();
+        assert_eq!(fence_lines % 2, 0, "截断后的代码围栏必须成对闭合: {}", cut);
+    }
+
+    #[test]
+    fn query_deduplicates_overlapping_bases_and_prunes_weak_tail() {
+        let work = temp_dir("dedup-prune");
+        let root = work.join("kb");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let target = docs.join("core.md");
+        fs::write(
+            &target,
+            "# 分布式锁规范\n分布式锁必须设置租约超时，避免死锁；分布式锁续期使用独立心跳线程。\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("noise.md"),
+            "# 杂项\n普通文本若干，只偶然提到一个线程字样。\n",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![
+                    BaseMeta {
+                        id: "kb-a".into(),
+                        name: "库A".into(),
+                        status: "draft".into(),
+                        usage_status: default_usage_status(),
+                        profile: "tech".into(),
+                        global_pinned: false,
+                        generation: 0,
+                        last_sync_at: None,
+                        scopes: vec![sc.clone()],
+                        last_error: None,
+                    },
+                    BaseMeta {
+                        id: "kb-b".into(),
+                        name: "库B".into(),
+                        status: "draft".into(),
+                        usage_status: default_usage_status(),
+                        profile: "memory".into(),
+                        global_pinned: false,
+                        generation: 0,
+                        last_sync_at: None,
+                        scopes: vec![sc],
+                        last_error: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-a", "op-a", &cancel, None).unwrap();
+        run_sync_impl(&root, "kb-b", "op-b", &cancel, None).unwrap();
+
+        let res = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "分布式锁 租约超时 心跳线程".into(),
+                base_ids: vec!["kb-a".into(), "kb-b".into()],
+                max_hits: Some(6),
+                token_budget: Some(2400),
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let core_hits: Vec<_> = res.hits.iter().filter(|h| h.display_path.contains("core.md")).collect();
+        assert_eq!(core_hits.len(), 1, "跨重叠知识库的同一物理文件片段应去重为 1 条");
+        assert!(
+            res.hits.iter().all(|h| !h.display_path.contains("noise.md")),
+            "存在强命中时弱相关尾噪声应被剪枝"
+        );
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

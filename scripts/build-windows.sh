@@ -29,7 +29,7 @@ echo "==> 注入 Common Controls v6 manifest（修复 TaskDialogIndirect 报错�
 python3 "$ROOT/scripts/inject-manifest.py" "$EXE" "$ROOT/scripts/feathermark.manifest"
 
 VERSION="$(grep -m1 '"version"' "$ROOT/package.json" | sed -E 's/.*"version": "([^"]+)".*/\1/')"
-TAG="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || echo "$VERSION")"
+TAG="v${VERSION}"
 OUT="$ROOT/FeatherMark-${TAG}-windows-x64"
 DIST="$(mktemp -d)/FeatherMark"
 mkdir -p "$DIST"
