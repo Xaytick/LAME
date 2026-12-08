@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "feathermark"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
