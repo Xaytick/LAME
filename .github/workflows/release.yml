@@ -54,7 +54,7 @@ jobs:
         run: |
           v="${{ steps.gate.outputs.version }}"
           rel=$(gh api "repos/$GH_REPO/releases/tags/$v" --jq '.id' 2>/dev/null || true)
-          if [ -z "$rel" ]; then echo "no existing release $v"; exit 0; fi
+          if [[ ! "$rel" =~ ^[0-9]+$ ]]; then echo "no existing release $v"; exit 0; fi
           gh api "repos/$GH_REPO/releases/$rel/assets" --jq '.[] | select(.name | contains("'"$v"'") | not) | .id' 2>/dev/null \
             | while read -r aid; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$aid" && echo "deleted asset $aid"; done
 
@@ -78,7 +78,7 @@ jobs:
           name: FeatherMark ${{ steps.gate.outputs.version }}
           generate_release_notes: true
           body: |
-            轻量跨平台 Markdown 编辑器（Tauri 2 + CodeMirror 5）。
+            轻量跨平台 Markdown 编辑器（Tauri 2 + CodeMirror 6）。
 
             **下载**
             - macOS (Apple Silicon)：`FeatherMark-${{ steps.gate.outputs.version }}-macos-arm64.zip`，解压出 FeatherMark.app 拖进应用程序即可。
