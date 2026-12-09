@@ -1,90 +1,166 @@
 name: Release
 
-# 触发方式：推送提交信息含 [release vX.Y.Z] 的提交到 main。
-# 不用 tag 触发——否则每次打版本 tag 都会意外建 Release，而资产分支可能还没更新。
-# 用 GitHub 内置的 GITHUB_TOKEN 创建 Release 并上传资产，无需外部 token。
+# 触发方式：
+# 1. 推送提交信息含 [release vX.Y.Z] 的提交到 main；
+# 2. 或在 Actions 页面手动触发 workflow_dispatch 并输入版本号（如 v0.7.0）。
+# Windows 安装包（NSIS setup.exe）由 GitHub windows-latest runner 原生编译打包；
+# macOS 产物包从 release-assets 分支拉取。
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.7.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  gate:
     runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.parse.outputs.go }}
+      version: ${{ steps.parse.outputs.version }}
     steps:
-      - name: Parse version from commit message
-        id: gate
+      - name: Parse version
+        id: parse
         shell: bash
         env:
-          # 通过环境变量传入，绝不内联到 shell 脚本：提交信息可能含引号、反引号、换行，
-          # 直接写 msg="${{ ... }}" 会导致多行/特殊字符破坏 shell 语法（实测踩坑）。
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
-          if [[ "$COMMIT_MSG" =~ \[release\ v([0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            v="$INPUT_VERSION"
+            [[ "$v" == v* ]] || v="v$v"
+            if [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "version=$v" >> "$GITHUB_OUTPUT"
+              echo "go=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Invalid version format: $v" >&2
+              exit 1
+            fi
+          elif [[ "$COMMIT_MSG" =~ \[release\ v([0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
             echo "version=v${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
             echo "go=true" >> "$GITHUB_OUTPUT"
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout assets branch
-        if: steps.gate.outputs.go == 'true'
+  build-windows:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows NSIS installer
+        run: npx tauri build --bundles nsis
+
+      - name: Prepare installer artifact
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
+          $installer = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) {
+            Write-Error "NSIS setup.exe not found!"
+            exit 1
+          }
+          $dest = "windows-dist/LAME-$env:VERSION-windows-x64-setup.exe"
+          Copy-Item -Path $installer.FullName -Destination $dest
+          Get-Item $dest
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: windows-dist/LAME-*-windows-x64-setup.exe
+          retention-days: 7
+
+  release:
+    needs: [gate, build-windows]
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout macOS assets branch
         uses: actions/checkout@v4
         with:
           ref: release-assets
           path: assets
 
-      - name: Verify assets exist for this version
-        if: steps.gate.outputs.go == 'true'
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: windows-dist
+
+      - name: Verify release assets exist
         shell: bash
         run: |
-          v="${{ steps.gate.outputs.version }}"
-          ls assets/dist/*-${v}-*.zip
+          v="${{ needs.gate.outputs.version }}"
+          ls -lh assets/dist/ windows-dist/
           test -f "assets/dist/LAME-${v}-macos-arm64.zip"
-          test -f "assets/dist/LAME-${v}-windows-x64.zip"
+          test -f "windows-dist/LAME-${v}-windows-x64-setup.exe"
 
       - name: Remove stale assets from this release
-        if: steps.gate.outputs.go == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          v="${{ steps.gate.outputs.version }}"
+          v="${{ needs.gate.outputs.version }}"
           rel=$(gh api "repos/$GH_REPO/releases/tags/$v" --jq '.id' 2>/dev/null || true)
           if [[ ! "$rel" =~ ^[0-9]+$ ]]; then echo "no existing release $v"; exit 0; fi
-          gh api "repos/$GH_REPO/releases/$rel/assets" --jq '.[] | select(.name | contains("'"$v"'") | not) | .id' 2>/dev/null \
+          gh api "repos/$GH_REPO/releases/$rel/assets" --jq '.[].id' 2>/dev/null \
             | while read -r aid; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$aid" && echo "deleted asset $aid"; done
 
       - name: Delete existing Release if present
-        if: steps.gate.outputs.go == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          v="${{ steps.gate.outputs.version }}"
+          v="${{ needs.gate.outputs.version }}"
           echo "Deleting release $v if it exists..."
           gh release delete "$v" --yes 2>/dev/null || true
-          # 删掉可能残留的 tag（--cleanup-tag 有时因 tag 受保护失败）
           gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$v" 2>/dev/null || true
 
       - name: Create Release and upload assets
-        if: steps.gate.outputs.go == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.gate.outputs.version }}
-          name: LAME ${{ steps.gate.outputs.version }}
+          tag_name: ${{ needs.gate.outputs.version }}
+          name: LAME ${{ needs.gate.outputs.version }}
           generate_release_notes: true
           body: |
-            轻量跨平台 Markdown 编辑器（Tauri 2 + CodeMirror 6）。
+            **LAME — Lightweight AI-assisted Markdown Editor**（Tauri v2 + CodeMirror 6 + 本地知识库）。
 
             **下载**
-            - macOS (Apple Silicon)：`LAME-${{ steps.gate.outputs.version }}-macos-arm64.zip`，解压出 LAME.app 拖进应用程序即可。
-            - Windows x64：`LAME-${{ steps.gate.outputs.version }}-windows-x64.zip`，绿色便携版，双击 lame.exe 运行（需 WebView2）。
+            - **macOS (Apple Silicon)**：`LAME-${{ needs.gate.outputs.version }}-macos-arm64.zip`，解压后将 `LAME.app` 拖入应用程序即可。
+            - **Windows x64**：`LAME-${{ needs.gate.outputs.version }}-windows-x64-setup.exe`，标准 NSIS 安装包（支持中英文向导、桌面/开始菜单快捷方式、`.md` 文件关联与卸载，无需管理员权限）。
 
-            两个平台均未签名，首次打开可能需要在系统设置里允许。
+            两个平台均未签名，首次打开可能需要在系统安全提示中允许运行。
           files: |
-            assets/dist/LAME-${{ steps.gate.outputs.version }}-macos-arm64.zip
-            assets/dist/LAME-${{ steps.gate.outputs.version }}-windows-x64.zip
+            assets/dist/LAME-${{ needs.gate.outputs.version }}-macos-arm64.zip
+            windows-dist/LAME-${{ needs.gate.outputs.version }}-windows-x64-setup.exe

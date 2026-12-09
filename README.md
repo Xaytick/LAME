@@ -61,7 +61,7 @@
 ### 直接下载
 前往 [Releases](https://github.com/Xaytick/LAME/releases) 下载对应平台最新压缩包：
 - **macOS (Apple Silicon)**：`LAME-vX.Y.Z-macos-arm64.zip`，解压后将 `LAME.app` 拖入应用程序即可
-- **Windows x64**：`LAME-vX.Y.Z-windows-x64.zip`，绿色便携版，解压后双击 `lame.exe` 运行（需 WebView2）
+- **Windows x64**：`LAME-vX.Y.Z-windows-x64-setup.exe`，标准 NSIS 安装包（支持中英文向导、桌面/开始菜单快捷方式、`.md` 文件关联与一键卸载，无需管理员权限）
 
 ### 本地开发与构建
 前置环境：Node ≥ 18、Rust stable；macOS 需 Xcode Command Line Tools，Windows 需 WebView2 + MSVC。
