@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FeatherMark",
-  "version": "0.6.0",
-  "identifier": "com.feathermark.editor",
+  "productName": "LAME",
+  "version": "0.7.0",
+  "identifier": "com.lame.editor",
   "build": {
     "beforeDevCommand": "node build.mjs",
     "beforeBuildCommand": "node build.mjs",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "FeatherMark",
+        "title": "LAME",
         "width": 1280,
         "height": 820,
         "minWidth": 820,

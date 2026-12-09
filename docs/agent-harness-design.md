@@ -1,4 +1,4 @@
-# FeatherMark AI 编辑 Agent Harness 架构设计（极简版）
+# LAME AI 编辑 Agent Harness 架构设计（极简版）
 
 > 目标：把现有 `src/app/agent.js`（309 行）改造成**功能与实现简单清晰**的补丁式编辑 agent。
 > 用户已拍板：保留 `REPLACE/DELETE/INSERT + END` 协议、删掉 fallback、按“速度 + token 双降”验收。

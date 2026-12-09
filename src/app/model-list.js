@@ -1,7 +1,7 @@
 // 已配置模型清单：聊天输入框下方的模型选择器与设置页共用。
 // 只存模型 ID；接口地址、密钥和额外参数仍由设置页统一管理，避免密钥散落。
 
-const KEY = 'feathermark.ai.models.v1';
+const KEY = 'lame.ai.models.v1';
 let models = null;
 const listeners = new Set();
 

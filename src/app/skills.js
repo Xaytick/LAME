@@ -1,9 +1,9 @@
 // Agent 技能：WorkBuddy 风格的 SKILL.md（YAML frontmatter + Markdown 正文）。
-// 技能在 FeatherMark 里是「可复用的 prompt 片段」，不含脚本；正文即注入 system prompt 的内容。
+// 技能在 LAME 里是「可复用的 prompt 片段」，不含脚本；正文即注入 system prompt 的内容。
 // 单一数据源：localStorage，chat.js 只通过这里读写，不直接碰存储。
 
-const STORAGE_KEY = 'feathermark.agent.skills.v2';
-const LEGACY_KEY = 'feathermark.agent.skills.v1'; // 旧结构是 { [id]: boolean } 开关表，无技能内容
+const STORAGE_KEY = 'lame.agent.skills.v2';
+const LEGACY_KEY = 'lame.agent.skills.v1'; // 旧结构是 { [id]: boolean } 开关表，无技能内容
 
 export const MAX_SKILLS = 60;
 export const MAX_NAME = 40;

@@ -73,10 +73,10 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     let sep = || PredefinedMenuItem::separator(app);
 
     // ---- 应用菜单（macOS 第一项）：关于 / 服务 / 隐藏 / 退出 ----
-    let app_menu = sub(app, "app", locale, "&FeatherMark", "&FeatherMark")?;
+    let app_menu = sub(app, "app", locale, "&LAME", "&LAME")?;
     app_menu.append(&PredefinedMenuItem::about(
         app,
-        Some(&t(locale, "关于 FeatherMark", "About FeatherMark")),
+        Some(&t(locale, "关于 LAME", "About LAME")),
         None,
     )?)?;
     app_menu.append(&sep()?)?;
@@ -87,7 +87,7 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     app_menu.append(&sep()?)?;
     app_menu.append(&PredefinedMenuItem::hide(
         app,
-        Some(&t(locale, "隐藏 FeatherMark", "Hide FeatherMark")),
+        Some(&t(locale, "隐藏 LAME", "Hide LAME")),
     )?)?;
     app_menu.append(&PredefinedMenuItem::hide_others(
         app,
@@ -96,7 +96,7 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     app_menu.append(&sep()?)?;
     app_menu.append(&PredefinedMenuItem::quit(
         app,
-        Some(&t(locale, "退出 FeatherMark", "Quit FeatherMark")),
+        Some(&t(locale, "退出 LAME", "Quit LAME")),
     )?)?;
 
     // ---- 文件 ----
@@ -156,7 +156,7 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     let help = sub(app, "help", locale, "&帮助", "&Help")?;
     help.append(&PredefinedMenuItem::about(
         app,
-        Some(&t(locale, "关于 FeatherMark", "About FeatherMark")),
+        Some(&t(locale, "关于 LAME", "About LAME")),
         None,
     )?)?;
     help.append(&item(app, locale, "help.shortcuts", "快捷键", "Keyboard Shortcuts", None)?)?;

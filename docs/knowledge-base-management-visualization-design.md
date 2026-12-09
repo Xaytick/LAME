@@ -1,4 +1,4 @@
-# FeatherMark 知识库管理与可视化设计
+# LAME 知识库管理与可视化设计
 
 | 项 | 内容 |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## 1. 参考模式
 
-| 成熟产品 | 可借鉴模式 | FeatherMark 的取舍 |
+| 成熟产品 | 可借鉴模式 | LAME 的取舍 |
 |---|---|---|
 | Obsidian | File Explorer 浏览文件；Outline 展示标题；Backlinks/Outgoing Links 展示引用；Search 展示上下文与命中解释 | 借鉴“文件树 + 标题树 + 预览”，暂不做完整反链和图视图 |
 | Notion | 同一数据源切换 Table/List/Board；Filter、Sort、Group、Search | 借鉴“搜索 + 新鲜度筛选 + 状态分组”，只做列表，不做多数据库 |

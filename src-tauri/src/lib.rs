@@ -1,4 +1,4 @@
-// FeatherMark 桌面端后端。
+// LAME 桌面端后端。
 //
 // 设计取舍（与参考实现 TizuMark 一致）：
 // - 前端不做任何文件系统访问，全部经这几个 #[tauri::command] 走 Rust，IPC 入口在前端
@@ -916,5 +916,5 @@ pub fn run() {
             knowledge::knowledge_default_memory_dir,
         ])
         .run(tauri::generate_context!())
-        .expect("启动 FeatherMark 失败");
+        .expect("启动 LAME 失败");
 }

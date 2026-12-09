@@ -1,18 +1,40 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2f6feb"/>
-      <stop offset="100%" stop-color="#5b34c9"/>
-    </linearGradient>
-    <linearGradient id="feather" x1="0.2" y1="0" x2="0.8" y2="1">
+    <linearGradient id="lame-canvas" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#dbe6ff"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <linearGradient id="lame-blue" x1="120" y1="140" x2="392" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+    <linearGradient id="lame-coral" x1="256" y1="270" x2="256" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b4a"/>
+      <stop offset="100%" stop-color="#ff4d2e"/>
     </linearGradient>
   </defs>
-  <rect x="16" y="16" width="480" height="480" rx="104" fill="url(#bg)"/>
-  <path d="M148 372c-6-108 54-206 168-238 26-7 50-8 66-6 4 18 2 44-5 70-24 92-94 156-186 174l-43 8z"
-        fill="url(#feather)" opacity="0.96"/>
-  <path d="M196 330c26-54 66-98 116-130" stroke="#5b7cc9" stroke-width="9" stroke-linecap="round" fill="none" opacity="0.55"/>
-  <path d="M158 400 122 436" stroke="#ffffff" stroke-width="26" stroke-linecap="round"/>
-  <path d="M232 300c14 22 22 44 24 66" stroke="#5b7cc9" stroke-width="9" stroke-linecap="round" fill="none" opacity="0.4"/>
+
+  <!-- Crisp light squircle badge with subtle hairline rim -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#lame-canvas)"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" fill="none" stroke="#e2e8f0" stroke-width="3"/>
+
+  <!-- Single abstract continuous stroke: letter M + curved fountain pen nib silhouette -->
+  <path
+    d="M 206 374 Q 126 276 144 150 L 256 234 L 368 150 Q 386 276 306 374"
+    fill="none"
+    stroke="url(#lame-blue)"
+    stroke-width="34"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Vibrant coral pen-nib breather dot + precision slit line -->
+  <circle cx="256" cy="298" r="20" fill="#ff5a36"/>
+  <path
+    d="M 256 308 L 256 390"
+    fill="none"
+    stroke="url(#lame-coral)"
+    stroke-width="20"
+    stroke-linecap="round"
+  />
 </svg>

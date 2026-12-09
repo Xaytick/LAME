@@ -47,6 +47,12 @@ function fillMenu(host, items) {
       btn.style.opacity = '0.45';
       btn.style.cursor = 'default';
     }
+    if (item.checked !== undefined) {
+      const ck = document.createElement('span');
+      ck.className = 'mi-check';
+      ck.textContent = item.checked ? '✓' : '';
+      btn.appendChild(ck);
+    }
     const label = document.createElement('span');
     label.className = 'mi-label';
     label.textContent = item.label;
@@ -67,14 +73,18 @@ function fillMenu(host, items) {
   }
 }
 
-/** 锚定某个按钮弹出下拉菜单。 */
+/** 锚定某个按钮弹出下拉菜单（靠近视口底边时自动向上翻转）。 */
 export function showMenu(anchor, items) {
   const host = menuEl();
   fillMenu(host, items);
   host.classList.remove('hidden');
   const rect = anchor.getBoundingClientRect();
   const w = host.offsetWidth;
-  host.style.top = `${rect.bottom + 6}px`;
+  const h = host.offsetHeight;
+  const top = rect.bottom + 6 + h > window.innerHeight - 8
+    ? Math.max(8, rect.top - h - 6)
+    : rect.bottom + 6;
+  host.style.top = `${top}px`;
   host.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, rect.right - w))}px`;
 }
 

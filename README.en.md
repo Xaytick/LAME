@@ -1,8 +1,14 @@
-# FeatherMark
+<p align="left">
+  <img src="assets/icon.svg" width="56" height="56" alt="LAME logo" />
+</p>
+
+# LAME
+
+**Lightweight AI-assisted Markdown Editor**
 
 [中文](README.md)
 
-A lightweight, cross-platform, offline Markdown editor. Double-click to open, write on the left and preview on the right, with math and diagrams built in — plus an AI assistant that can actually edit your document.
+A lightweight, cross-platform, offline AI-assisted Markdown editor. Double-click to open, write on the left and preview on the right, with math, diagrams, and local knowledge base built in — plus an AI assistant that can actually edit your document.
 
 ![Split view · light theme](docs/screenshot-light.png)
 
@@ -10,9 +16,9 @@ A lightweight, cross-platform, offline Markdown editor. Double-click to open, wr
 
 ![Agent sidebar](docs/screenshot-agent.png)
 
-## Why FeatherMark
+## Why LAME
 
-| Common pain | How FeatherMark solves it |
+| Common pain | How LAME solves it |
 | --- | --- |
 | Plugins needed just to render math and diagrams | KaTeX, Mermaid and syntax highlighting built in — zero plugins |
 | Electron apps eating hundreds of MB | Tauri reuses the system WebView; the release build is about 10 MB |

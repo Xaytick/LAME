@@ -1,4 +1,4 @@
-// FeatherMark 资源构建：把 node_modules 里的重型前端依赖 + 应用自身代码打成 webview 可直接
+// LAME 资源构建：把 node_modules 里的重型前端依赖 + 应用自身代码打成 webview 可直接
 // <script> 加载的 iife bundle，并把 CodeMirror / KaTeX 的静态资源拷进 src/lib。
 //
 // 为什么要这一步：Tauri 的 webview 里没有 Node 的 require，而 unified 渲染链、mermaid、

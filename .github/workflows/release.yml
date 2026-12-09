@@ -42,8 +42,8 @@ jobs:
         run: |
           v="${{ steps.gate.outputs.version }}"
           ls assets/dist/*-${v}-*.zip
-          test -f "assets/dist/FeatherMark-${v}-macos-arm64.zip"
-          test -f "assets/dist/FeatherMark-${v}-windows-x64.zip"
+          test -f "assets/dist/LAME-${v}-macos-arm64.zip"
+          test -f "assets/dist/LAME-${v}-windows-x64.zip"
 
       - name: Remove stale assets from this release
         if: steps.gate.outputs.go == 'true'
@@ -75,16 +75,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.gate.outputs.version }}
-          name: FeatherMark ${{ steps.gate.outputs.version }}
+          name: LAME ${{ steps.gate.outputs.version }}
           generate_release_notes: true
           body: |
             轻量跨平台 Markdown 编辑器（Tauri 2 + CodeMirror 6）。
 
             **下载**
-            - macOS (Apple Silicon)：`FeatherMark-${{ steps.gate.outputs.version }}-macos-arm64.zip`，解压出 FeatherMark.app 拖进应用程序即可。
-            - Windows x64：`FeatherMark-${{ steps.gate.outputs.version }}-windows-x64.zip`，绿色便携版，双击 feathermark.exe 运行（需 WebView2）。
+            - macOS (Apple Silicon)：`LAME-${{ steps.gate.outputs.version }}-macos-arm64.zip`，解压出 LAME.app 拖进应用程序即可。
+            - Windows x64：`LAME-${{ steps.gate.outputs.version }}-windows-x64.zip`，绿色便携版，双击 lame.exe 运行（需 WebView2）。
 
             两个平台均未签名，首次打开可能需要在系统设置里允许。
           files: |
-            assets/dist/FeatherMark-${{ steps.gate.outputs.version }}-macos-arm64.zip
-            assets/dist/FeatherMark-${{ steps.gate.outputs.version }}-windows-x64.zip
+            assets/dist/LAME-${{ steps.gate.outputs.version }}-macos-arm64.zip
+            assets/dist/LAME-${{ steps.gate.outputs.version }}-windows-x64.zip

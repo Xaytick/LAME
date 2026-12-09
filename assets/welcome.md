@@ -1,4 +1,4 @@
-# FeatherMark 使用说明
+# LAME 使用说明
 
 轻量、跨平台、离线可用的 Markdown 编辑器。左边的源码和右边的结果**实时同步**，滚动位置也互相跟随。
 
@@ -111,7 +111,7 @@ sequenceDiagram
 Markdown
 : 一种用纯文本表达结构化文档的标记语法。
 
-FeatherMark
+LAME
 : 用 Tauri + Rust + CodeMirror 实现的桌面编辑器，安装包只有几 MB。
 
 ---

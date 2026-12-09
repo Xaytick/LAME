@@ -11,7 +11,7 @@
 我认为这个要求有两个内在缺陷，应先解决再谈开关：
 
 **缺陷 1：与已确立的设计原则冲突。**
-v0.4.38 定下的核心卖点是「不污染用户仓库」——历史只写 `refs/feathermark/*`，
+v0.4.38 定下的核心卖点是「不污染用户仓库」——历史只写 `refs/lame/*`，
 不动 HEAD、不建 commit、不改配置。但「自动 `git init` 非 Git 目录」恰恰把一个普通文档目录
 变成了 Git 仓库：用户下次 `git status` 会看到整目录未跟踪文件，云同步目录会同步 `.git/`，
 用户可能困惑或误删。**用 git 作为存储引擎 ≠ 必须动用户目录。**
@@ -40,7 +40,7 @@ v0.4.38 定下的核心卖点是「不污染用户仓库」——历史只写 `r
 
 | 项 | 值 |
 |---|---|
-| 存储键 | `prefs.historyEnabled`（`feathermark.prefs.v1` 内，随偏好持久化/重置） |
+| 存储键 | `prefs.historyEnabled`（`lame.prefs.v1` 内，随偏好持久化/重置） |
 | 显示名称 | 中「记录编辑历史」/ 英「Track edit history」 |
 | 位置 | 设置 → 编辑，复用现有 `row(..., toggle(...))`，与自动换行同组 |
 | **默认值** | **开启（true）** |
@@ -57,7 +57,7 @@ v0.4.38 定下的核心卖点是「不污染用户仓库」——历史只写 `r
 - **文档键（docKey）**：文档的稳定标识，用于区分不同文档的历史。
   - 有 `tab.path`：用规范化的绝对路径（统一分隔符、去 `..`）。
   - 未保存文档：用 `untitled/<name>`；另存为后切换到路径键（旧键历史保留但不再写入）。
-  - 每个 docKey 一条 ref：`refs/feathermark/<hash(docKey)>`，用 hash 避开路径字符与长度问题。
+  - 每个 docKey 一条 ref：`refs/lame/<hash(docKey)>`，用 hash 避开路径字符与长度问题。
 - **历史数据**：仅指私有仓库中的 ref/commit/blob。用户的工作区、`.git`、提交、配置**完全不在我们的作用域内**。
 
 ---
@@ -89,14 +89,14 @@ v0.4.38 定下的核心卖点是「不污染用户仓库」——历史只写 `r
 | 面板可见 | 关闭后面板仍可打开、看 diff、另存文件 |
 | 恢复操作 | 关闭时恢复按钮**禁用**（恢复会写"恢复点"版本，与"不记录"冲突）；开启后自动可用 |
 | 清空操作 | 关闭时仍可用（显式用户动作），需二次确认 |
-| 外部可见 | 历史是标准 git 仓库，用户可在设置显示的路径下用 `git log refs/feathermark/...` 查看 |
+| 外部可见 | 历史是标准 git 仓库，用户可在设置显示的路径下用 `git log refs/lame/...` 查看 |
 
 ### 2.4 提交记录范围与说明规则
 
 - **产生**：私有仓库内，每个 docKey 一条 ref，每次编辑追加一个 commit。
 - **不产生**：不动任何用户仓库；私有仓库自身允许无 HEAD（不建初始提交）。
-- **message**：`feathermark: <模板名/来源> · YYYY-MM-DD HH:MM`，可选 `feathermark-meta` trailer（沿用现有格式）。
-- **身份**：固定 `FeatherMark <feathermark@local>`。
+- **message**：`lame: <模板名/来源> · YYYY-MM-DD HH:MM`，可选 `lame-meta` trailer（沿用现有格式）。
+- **身份**：固定 `LAME <lame@local>`。
 - **内容**：每个 commit 的 tree 里放 `document.md`（版本全文），沿用现有结构，`git show <id>:document.md` 可取回。
 
 ---
@@ -130,7 +130,7 @@ docKey 变（路径变）→ 旧 ref 保留但不再关联，新路径从零开�
 ### 3.5 隐私与清理
 
 - 历史含文档全文，存本机 App Data；设置面板显示路径，用户可自行删除。
-- 提供"清空全部历史"入口（删除私有仓库内所有 feathermark ref，不删仓库本身）。
+- 提供"清空全部历史"入口（删除私有仓库内所有 lame ref，不删仓库本身）。
 - 应用卸载时随 App Data 一起清理（遵循系统惯例）。
 
 ---
@@ -140,7 +140,7 @@ docKey 变（路径变）→ 旧 ref 保留但不再关联，新路径从零开�
 1. **默认值**：全新安装 `prefs.historyEnabled === true`，设置里开关为开。
 2. **无目录副作用（核心）**：在非 Git 目录新建保存文档并 AI 编辑 →
    **该目录不出现 `.git/`**，用户 `git status`/`git log` 不存在的目录状态不变。
-3. **记录成功**：AI 编辑后，私有仓库 `git log refs/feathermark/<hash>` 有新 commit；
+3. **记录成功**：AI 编辑后，私有仓库 `git log refs/lame/<hash>` 有新 commit；
    `git show <id>:document.md` 等于写入的全文。
 4. **未保存文档**：未保存的新文档做 AI 编辑也能记录历史（untitled 键）。
 5. **关闭**：切换后 AI 编辑 → 私有仓库不新增任何 ref/commit；已有历史字节不变。
@@ -148,7 +148,7 @@ docKey 变（路径变）→ 旧 ref 保留但不再关联，新路径从零开�
 7. **用户仓库零接触**：在已有 Git 仓库工作 → 编辑前后用户仓库的 `.git` 目录做 md5 比对完全一致。
 8. **多文档/嵌套**：不同仓库的同名文档、同目录多文档历史互不串。
 9. **失败不阻塞**：把 App Data 设为只读 → 出现明确 toast，文档编辑与保存照常。
-10. **外部可查**：按设置显示路径进入私有仓库，`git log refs/feathermark/<hash>` 能看到完整历史。
+10. **外部可查**：按设置显示路径进入私有仓库，`git log refs/lame/<hash>` 能看到完整历史。
 
 ---
 

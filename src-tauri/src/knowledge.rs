@@ -1,4 +1,4 @@
-// FeatherMark 本地知识库核心模块（阶段 1：只读源文件、显式范围、快照代际发布）。
+// LAME 本地知识库核心模块（阶段 1：只读源文件、显式范围、快照代际发布）。
 //
 // 设计边界：
 // - 只读用户源文件，绝不修改/移动/删除任何原始文档。
@@ -3639,7 +3639,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "feathermark-kb-test-{}-{}",
+            "lame-kb-test-{}-{}",
             name,
             now_ms()
         ));

@@ -3,8 +3,8 @@ import { listen } from '@tauri-apps/api/event';
 import * as ipc from './ipc.js';
 import { scopeMatchesPath, scopeRootWithin } from './knowledge-path.js';
 
-const SELECTED_KEY = 'feathermark.kb.selected.v1';
-const DISCLOSED_KEY = 'feathermark.kb.disclosed.v1';
+const SELECTED_KEY = 'lame.kb.selected.v1';
+const DISCLOSED_KEY = 'lame.kb.disclosed.v1';
 
 function loadMap(key) {
   try {

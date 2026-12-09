@@ -36,7 +36,7 @@ import {
 import { t as tr } from './i18n.js';
 import { listSkills, getSkill, upsertSkill, deleteSkill, parseSkillMarkdown, toSkillMarkdown, skillVariables, fillSkillVariables, MAX_SKILLS } from './skills.js';
 
-const SESSION_KEY = 'feathermark.agent.sessions.v1';
+const SESSION_KEY = 'lame.agent.sessions.v1';
 const MAX_TEXT_ATTACH = 4000;
 const MAX_SESSIONS = 30;          // 每个工作区的会话上限
 const MAX_SESSIONS_TOTAL = 120;   // 所有工作区合计的硬上限（防 localStorage 撑爆）
@@ -48,7 +48,7 @@ const TEXT_ATTACH_RE = /\.(md|markdown|txt|json|ya?ml|js|mjs|cjs|ts|tsx|jsx|css|
 // 只保留「影响回答正确性」的事实（约 400 字），不写营销性描述，避免白白占用上下文预算。
 const EDITOR_KNOWLEDGE = [
   '【编辑器环境】',
-  'FeatherMark 是本地 Markdown 编辑器（Tauri + CodeMirror 6 + remark 渲染管线）。Markdown 源码是唯一真相，预览由源码实时渲染。',
+  'LAME 是本地 Markdown 编辑器（Tauri + CodeMirror 6 + remark 渲染管线）。Markdown 源码是唯一真相，预览由源码实时渲染。',
   '支持的语法：',
   '- 标准 Markdown + GFM：表格、任务列表 - [ ]、删除线 ~~x~~、自动链接、有序/无序列表',
   '- 数学：行内 $...$、块级 $$...$$（KaTeX 渲染）',
@@ -154,14 +154,14 @@ export function createChat({
   let activeId = null;
   let attachments = [];
   // 上下文模式：doc=整篇文档 | selection=仅选区 | off=不带文档（附件仍发送）
-  const CONTEXT_MODE_KEY = 'feathermark.agent.context-mode.v1';
+  const CONTEXT_MODE_KEY = 'lame.agent.context-mode.v1';
   let contextMode = load(CONTEXT_MODE_KEY, 'doc');
   if (!['doc', 'selection', 'off'].includes(contextMode)) contextMode = 'doc';
   // 联网搜索开关（写作/查证事实时让模型联网并标注来源）
-  const WEB_SEARCH_KEY = 'feathermark.agent.web-search.v1';
+  const WEB_SEARCH_KEY = 'lame.agent.web-search.v1';
   let webSearch = !!load(WEB_SEARCH_KEY, false);
   // 输入历史（按工作区隔离，↑/↓ 召回）
-  const INPUT_HISTORY_KEY = 'feathermark.agent.input-history.v1';
+  const INPUT_HISTORY_KEY = 'lame.agent.input-history.v1';
   let inputHistory = load(INPUT_HISTORY_KEY, []) || [];
   let historyCursor = -1;
   function pushInputHistory(text) {
@@ -196,7 +196,7 @@ export function createChat({
   let activeModel = '';
 
   // 持续启用的技能（chip 切换，可多个，持久化）与单次引用（斜杠命令）分开持有
-  const PINNED_SKILLS_KEY = 'feathermark.agent.pinned-skills.v1';
+  const PINNED_SKILLS_KEY = 'lame.agent.pinned-skills.v1';
   let pinnedSkillIds = load(PINNED_SKILLS_KEY, []) || [];
   if (!Array.isArray(pinnedSkillIds)) pinnedSkillIds = [];
   let pinnedSkillId = pinnedSkillIds[0] || null; // 兼容旧逻辑：首个固定的技能
@@ -1397,7 +1397,7 @@ function numberedLines(lines, startNo) {
         hasStale: (ctxBuilt.usedSources || []).some((h) => h.freshness === 'stale'),
       });
       const system = [
-        '你是 FeatherMark 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',
+        '你是 LAME 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',
         '默认使用简体中文；用户用英文提问时用英文回答。',
         EDITOR_KNOWLEDGE,
         '当用户要求修改文档/选区时，只输出编辑指令，不要输出解释或整篇文档：',
@@ -1974,7 +1974,7 @@ function numberedLines(lines, startNo) {
     const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `feathermark-chat-${Date.now()}.json`;
+    a.download = `lame-chat-${Date.now()}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });

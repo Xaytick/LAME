@@ -1,7 +1,7 @@
 // 自定义配色方案：RGB/hex 批量解析、校验、持久化。
 // 单一数据源，设置页导入后保存、主题应用时读取，都走这里。
 
-const STORAGE_KEY = 'feathermark.color-schemes.v1';
+const STORAGE_KEY = 'lame.color-schemes.v1';
 const HEX6 = /^#?([0-9a-f]{6})$/i;
 const HEX3 = /^#?([0-9a-f]{3})$/i;
 const RGB = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*(?:[,/]\s*[\d.]+\s*)?\)$/i;
@@ -193,7 +193,7 @@ export function exportScheme(id) {
   const scheme = getScheme(id);
   if (!scheme) return null;
   return {
-    app: 'FeatherMark',
+    app: 'LAME',
     type: 'color-scheme',
     version: 1,
     name: scheme.name,

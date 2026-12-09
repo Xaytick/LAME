@@ -480,7 +480,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `feathermark-theme-${data.name.replace(/[\\/:*?"<>|\s]+/g, '-')}.json`;
+            a.download = `lame-theme-${data.name.replace(/[\\/:*?"<>|\s]+/g, '-')}.json`;
             document.body.appendChild(a);
             a.click();
             a.remove();

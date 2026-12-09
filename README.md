@@ -1,8 +1,14 @@
-# FeatherMark 轻羽
+<p align="left">
+  <img src="assets/icon.svg" width="56" height="56" alt="LAME logo" />
+</p>
+
+# LAME
+
+**Lightweight AI-assisted Markdown Editor**
 
 [English](README.en.md)
 
-轻量、跨平台、离线可用的 Markdown 编辑器。双击即开，左边写右边看，公式图表都内置，还带一个能改文档的 AI 助手。
+轻量、跨平台、离线可用的 AI 辅助 Markdown 编辑器。双击即开，左边写右边看，公式图表与本地知识库全部内置，还带一个能改文档的 AI 助手。
 
 ![分屏编辑 · 浅色主题](docs/screenshot-light.png)
 
@@ -12,7 +18,7 @@
 
 ## 为什么选它
 
-| 常见痛点 | FeatherMark 的做法 |
+| 常见痛点 | LAME 的做法 |
 | --- | --- |
 | 装一堆插件才能看公式和图表 | KaTeX、Mermaid、代码高亮全部内置，零插件 |
 | Electron 应用起步几百 MB 内存 | Tauri 复用系统 WebView，正式包约 10 MB |

@@ -10,7 +10,7 @@
 - 写回点有两处，都直接 `cm.replaceRange`：
   - `agent-edit.js:applyChanges()` — 模板编辑写回
   - `chat.js` 的 `openApply`/接受修改 — 对话补丁写回
-- 文档状态在 `tab.doc` / `tab.savedDoc`；会话持久化在 `store.js` 的 `session`（`feathermark.session.v1`，400ms 节流）。
+- 文档状态在 `tab.doc` / `tab.savedDoc`；会话持久化在 `store.js` 的 `session`（`lame.session.v1`，400ms 节流）。
 - 已有可复用能力：`diff-view.js` 的 `buildDiffView(old, new)` 能生成逐块 diff。
 
 ## 2. 设计目标与非目标
@@ -55,7 +55,7 @@ Git 的逻辑模型也是「每个提交指向完整快照」，省空间靠 blo
 
 ### 3.3 数据结构
 
-独立 key `feathermark.history.v2`（v1 全量方案未实现，直接上 v2）：
+独立 key `lame.history.v2`（v1 全量方案未实现，直接上 v2）：
 
 ```js
 {
@@ -104,7 +104,7 @@ Git 的逻辑模型也是「每个提交指向完整快照」，省空间靠 blo
 ```js
 export function createHistory({
   now = Date.now, uid, hash, diffLines,           // 全是可注入的纯函数
-  limit = 30, checkpointEvery = 10, localStorageKey = 'feathermark.history.v2'
+  limit = 30, checkpointEvery = 10, localStorageKey = 'lame.history.v2'
 }) {
   return {
     list(fileKey),                  // 版本元数据数组（新→旧，不含全文）

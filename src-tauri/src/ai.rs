@@ -218,7 +218,7 @@ pub async fn ai_embedding_test(app: tauri::AppHandle) -> Result<serde_json::Valu
         return Err("请先开启语义向量检索并填写 Embedding 模型与接口地址".to_string());
     }
     let started = Instant::now();
-    let vecs = embed_texts(&cfg, &[String::from("FeatherMark embedding ping")], None).await?;
+    let vecs = embed_texts(&cfg, &[String::from("LAME embedding ping")], None).await?;
     let dim = vecs.first().map(|v| v.len()).unwrap_or(0);
     Ok(serde_json::json!({
         "model": cfg.embedding_model,

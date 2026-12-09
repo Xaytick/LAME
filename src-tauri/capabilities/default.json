@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "FeatherMark 主窗口的最小权限集",
+  "description": "LAME 主窗口的最小权限集",
   "windows": ["main"],
   "permissions": [
     "core:default",

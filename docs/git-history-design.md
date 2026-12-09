@@ -14,7 +14,7 @@
 
 | 验证项 | 结果 |
 |---|---|
-| 独立 ref 是否污染主分支 log | ✅ `git log` 只有用户提交；`git log refs/feathermark/<file>` 才显示 AI 历史 |
+| 独立 ref 是否污染主分支 log | ✅ `git log` 只有用户提交；`git log refs/lame/<file>` 才显示 AI 历史 |
 | 能否不碰工作区写入历史 | ✅ 用 `hash-object` / `mktree` / `commit-tree` / `update-ref` 底层 API，工作区和 index 完全不动 |
 | git2 能否在项目工具链编译 | ✅ macOS `cargo check` 通过；**`cargo xwin check` 通过**（裸 `cargo check --target` 因缺 SDK headers 失败，但项目用的就是 xwin，无影响） |
 
@@ -22,10 +22,10 @@
 
 ## 2. 核心概念：独立 ref 命名空间
 
-每个文档一个 ref：`refs/feathermark/<file-key>`。
+每个文档一个 ref：`refs/lame/<file-key>`。
 
 - **不污染用户**：AI 版本不进 `HEAD`、不进任何 branch、不出现在普通 `git log`。
-- **外部可见**：`git log refs/feathermark/note.md` 能看到完整历史，VS Code 的 git 插件刷新后也能看到这些 ref（虽不显示为分支）。
+- **外部可见**：`git log refs/lame/note.md` 能看到完整历史，VS Code 的 git 插件刷新后也能看到这些 ref（虽不显示为分支）。
 - **磁盘格式兼容**：就是标准 git commit，用户能用 `git show` 看任意版本内容。
 
 `<file-key>` 用相对工作区的安全路径（如 `docs/note.md` → `docs__note.md`），
@@ -38,12 +38,12 @@
 ```
 用户提交链:  C1 ── C2 ── C3  (HEAD, main)
                     │
-AI ref 链:          └── A1 ── A2 ── A3   refs/feathermark/note.md
+AI ref 链:          └── A1 ── A2 ── A3   refs/lame/note.md
 ```
 
-- **commit message**：`feathermark: 润色 · 2026-11-21 13:55`（模板名 + 时间）
+- **commit message**：`lame: 润色 · 2026-11-21 13:55`（模板名 + 时间）
 - **commit 内容**：该版本文档的完整 tree（内容寻址自动去重 + zlib 压缩，等价于之前自研方案的"基线+增量"，但由 git 免费提供）
-- **commit 元数据**：`feathermark.label`、`feathermark.source`、`feathermark.tokens` 等放 commit message 的 trailer 或 notes（可选）
+- **commit 元数据**：`lame.label`、`lame.source`、`lame.tokens` 等放 commit message 的 trailer 或 notes（可选）
 - **不写工作区**：用 `Repository::blob()` / `TreeBuilder` / `commit()` + `reference()` 底层 API
 
 ## 4. Rust 后端新增命令（src-tauri/src/history.rs）
@@ -105,12 +105,12 @@ pub fn history_is_repo(workspace: String) -> bool;
 4. **ref 名冲突**：用 `git check-ref-format` 校验；路径含特殊字符做编码。
 5. **性能**：git 对象写入是本地操作，毫秒级；`history_list` 遍历 ref 链，30 条内无压力。
 6. **用户误删 .git**：历史随之丢失——这是"存在用户仓库"方案的固有代价，接受。
-7. **commit 作者身份**：用一个固定身份（如 `FeatherMark <feathermark@local>`），不依赖用户 git config。
+7. **commit 作者身份**：用一个固定身份（如 `LAME <lame@local>`），不依赖用户 git config。
 
 ## 7. 与「外部 git」的关系
 
 - AI 历史在独立 ref，用户自己的 commit / branch / tag 完全不受影响。
-- 用户想看：`git log refs/feathermark/<file-key>`；想比对：`git diff HEAD refs/feathermark/<file-key> -- <path>`。
+- 用户想看：`git log refs/lame/<file-key>`；想比对：`git diff HEAD refs/lame/<file-key> -- <path>`。
 - 未来增强（本轮不做）：若用户希望 AI 编辑落成正式 commit，只需在设置里切换，把 ref 改成 branch 即可——底层已全是标准 git commit。
 
 ## 8. 分阶段落地
@@ -122,7 +122,7 @@ pub fn history_is_repo(workspace: String) -> bool;
 
 ## 9. 验收标准
 
-1. 在文档中做一次 AI 润色，`git log` 仍只有用户自己的提交；`git log refs/feathermark/<file>` 多出一条 `feathermark: 润色`。
+1. 在文档中做一次 AI 润色，`git log` 仍只有用户自己的提交；`git log refs/lame/<file>` 多出一条 `lame: 润色`。
 2. git 工作区保持干净（AI 写历史不产生未提交改动）——用 `git status --short` 确认。
 3. `history_doc` 取出的内容与当时写入的新全文完全一致。
 4. 恢复到某版本后，文档内容 = 该版本历史内容，且历史里多出一条 `恢复点`。

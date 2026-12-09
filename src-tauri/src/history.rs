@@ -4,7 +4,7 @@
 // - git 只作存储引擎（内容寻址 + delta 压缩 + 成熟 diff），不当用户工作区。
 //   **永不 discover / init / 读取用户的任何 git 仓库**，用户目录与提交完全不受影响。
 // - 每个文档（docKey = 绝对路径，未保存用 untitled/<name>）一条 ref：
-//   refs/feathermark/<md5(docKey)>；commit 串成链，第一版无父节点（私有仓库无 HEAD）。
+//   refs/lame/<md5(docKey)>；commit 串成链，第一版无父节点（私有仓库无 HEAD）。
 // - commit 的 tree 里放 document.md（版本全文），git show <commit>:document.md 可取回。
 use git2::{Commit, Repository, Signature};
 use md5::{Digest, Md5};
@@ -13,7 +13,7 @@ use serde_json::Value;
 use tauri::Manager;
 
 /// git ref 前缀，与任何用户分支命名隔离。
-const REF_PREFIX: &str = "refs/feathermark/";
+const REF_PREFIX: &str = "refs/lame/";
 /// 私有仓库在 App Data 下的子目录名。
 const HISTORY_DIR: &str = "history";
 
@@ -54,7 +54,7 @@ fn find_ref_commit<'a>(repo: &'a Repository, refname: &str) -> Option<Commit<'a>
 
 /// 历史里固定身份，不依赖用户的 git config。
 fn history_signature<'a>() -> Result<Signature<'a>, String> {
-    Signature::now("FeatherMark", "feathermark@local")
+    Signature::now("LAME", "lame@local")
         .map_err(|e| format!("构造签名失败：{}", e))
 }
 
@@ -68,10 +68,10 @@ pub struct VersionInfo {
 }
 
 /// 从 commit message 第一行解析 label：
-/// 形如 "feathermark: 润色 · 2026-11-21 13:55" → "润色"
+/// 形如 "lame: 润色 · 2026-11-21 13:55" → "润色"
 fn parse_label(message: &str) -> String {
     let first = message.lines().next().unwrap_or("");
-    let rest = first.strip_prefix("feathermark:").unwrap_or(first).trim();
+    let rest = first.strip_prefix("lame:").unwrap_or(first).trim();
     rest.split(" · ").next().unwrap_or(rest).trim().to_string()
 }
 
@@ -105,10 +105,10 @@ pub fn history_record(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let mut message = format!("feathermark: {} · {}\n", label, chrono_like_utc(ts));
+    let mut message = format!("lame: {} · {}\n", label, chrono_like_utc(ts));
     if let Some(m) = &meta {
         if let Ok(s) = serde_json::to_string(m) {
-            message.push_str(&format!("\nfeathermark-meta: {}\n", s));
+            message.push_str(&format!("\nlame-meta: {}\n", s));
         }
     }
 
@@ -142,11 +142,11 @@ pub fn history_list(app: tauri::AppHandle, doc_key: String) -> Result<Vec<Versio
             label,
             time: c.time().seconds(),
         });
-        // 只沿 feathermark 自己写的 commit 链回溯
+        // 只沿 lame 自己写的 commit 链回溯
         cur = c.parent(0).ok().filter(|p| {
             p.message()
                 .and_then(|m| m.lines().next())
-                .map(|l| l.starts_with("feathermark:"))
+                .map(|l| l.starts_with("lame:"))
                 .unwrap_or(false)
         });
     }
@@ -177,7 +177,7 @@ pub fn history_clear(app: tauri::AppHandle, doc_key: String) -> Result<(), Strin
     result
 }
 
-/// 删除私有仓库中所有 feathermark 历史 ref（不删仓库本身、不碰任何用户仓库）。
+/// 删除私有仓库中所有 lame 历史 ref（不删仓库本身、不碰任何用户仓库）。
 #[tauri::command]
 pub fn history_clear_all(app: tauri::AppHandle) -> Result<usize, String> {
     let (repo, _) = open_history_repo(&app)?;
@@ -247,8 +247,8 @@ mod tests {
 
     #[test]
     fn label_parsing() {
-        assert_eq!(parse_label("feathermark: 润色 · 2026-11-21 14:08"), "润色");
-        assert_eq!(parse_label("feathermark: 保存"), "保存");
+        assert_eq!(parse_label("lame: 润色 · 2026-11-21 14:08"), "润色");
+        assert_eq!(parse_label("lame: 保存"), "保存");
         assert_eq!(parse_label("普通提交"), "普通提交");
     }
 
@@ -273,9 +273,9 @@ mod tests {
             let mut b = repo.treebuilder(None).unwrap();
             b.insert("document.md", blob, 0o100644).unwrap();
             let tree = repo.find_tree(b.write().unwrap()).unwrap();
-            let sig = Signature::now("FeatherMark", "feathermark@local").unwrap();
+            let sig = Signature::now("LAME", "lame@local").unwrap();
             let parents: Vec<&Commit> = parent.iter().collect();
-            let msg = format!("feathermark: {} · 2026-11-21 14:00", label);
+            let msg = format!("lame: {} · 2026-11-21 14:00", label);
             repo.commit(Some(refname.as_str()), &sig, &sig, &msg, &tree, &parents)
                 .unwrap().to_string()
         };

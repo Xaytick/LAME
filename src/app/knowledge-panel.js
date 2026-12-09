@@ -1,9 +1,9 @@
-// 左侧边栏「知识库」管理面板：创建、授权来源、手动同步、进度取消、删除与卡片/说明区折叠收起。
+// 左侧边栏「知识库」管理面板：创建、授权来源、手动同步、进度取消、分组菜单与双行路径展示。
 import * as ipc from './ipc.js';
-import { promptDialog, toast } from './ui.js';
+import { promptDialog, showMenu, toast } from './ui.js';
 import { t as tr } from './i18n.js';
 
-const COLLAPSE_KEY = 'feathermark.kb.panelCollapse.v1';
+const COLLAPSE_KEY = 'lame.kb.panelCollapse.v1';
 
 /** 管理知识库面板的折叠状态（只读说明条 + 单个知识库卡片），支持 localStorage 持久化。 */
 export function createCollapseState(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
@@ -88,6 +88,36 @@ function scopeLabel(kind) {
   if (kind === 'workspace') return tr('kb.scopeWorkspace');
   if (kind === 'dir') return tr('kb.scopeDir');
   return tr('kb.scopeFile');
+}
+
+/** 将绝对路径拆分为「末级目录/文件名 + 简写上级路径」，避免窄侧栏只看到 /Users/... 前缀。 */
+export function formatScopePath(rootPath) {
+  const full = String(rootPath || '').trim();
+  if (!full) return { name: '', parent: '', full: '' };
+  let norm = full.replace(/\\/g, '/');
+  if (norm.length > 1) norm = norm.replace(/\/+$/, '');
+  if (norm === '/') return { name: '/', parent: '', full };
+  const shortened = norm
+    .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
+    .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/, '~');
+  const parts = shortened.split('/').filter(Boolean);
+  if (!parts.length) return { name: shortened, parent: '', full };
+  if (parts.length === 1) return { name: parts[0], parent: '', full };
+  const name = parts[parts.length - 1];
+  const prefix = shortened.startsWith('/') ? '/' : '';
+  const parent = prefix + parts.slice(0, -1).join('/');
+  return { name, parent, full };
+}
+
+function svgIcon(id, cls = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  if (cls) svg.setAttribute('class', cls);
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${id}`);
+  svg.appendChild(use);
+  return svg;
 }
 
 function progressText(p) {
@@ -243,6 +273,113 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     }
   }
 
+  async function renameBase(base) {
+    const next = await promptDialog({
+      title: tr('kb.renameTitle'),
+      value: base.name || '',
+      placeholder: tr('kb.newPromptPlaceholder'),
+    });
+    if (!next || !next.trim() || next.trim() === base.name) return;
+    try {
+      await knowledgeService.renameBase(base.id, next.trim());
+      toast(tr('kb.renamed'));
+    } catch (e) {
+      toast(ipc.describeError(e), { error: true });
+    }
+  }
+
+  async function deleteBaseWithConfirm(base) {
+    const ok = await ipc.confirmDialog(tr('kb.deleteConfirm', { name: base.name }), {
+      title: tr('kb.deleteTitle'),
+      kind: 'warning',
+    });
+    if (!ok) return;
+    try {
+      await knowledgeService.deleteBase(base.id);
+      reportMap.delete(base.id);
+      toast(tr('deleted'));
+    } catch (e) {
+      toast(ipc.describeError(e), { error: true });
+    }
+  }
+
+  function openAddSourceMenu(anchor, baseId) {
+    const items = [
+      { label: tr('kb.addFileMenu'), onClick: () => addFilesTo(baseId) },
+      { label: tr('kb.addFolderMenu'), onClick: () => addFolderTo(baseId) },
+    ];
+    if (getWorkspace()) {
+      items.push({ label: tr('kb.addWorkspaceMenu'), onClick: () => addWorkspaceTo(baseId) });
+    }
+    showMenu(anchor, items);
+  }
+
+  function openBaseMenu(anchor, base) {
+    const curProfile = base.profile || 'general';
+    const curUsage = base.usageStatus || 'enabled';
+    const items = [
+      { title: tr('kb.menuGroupSources') },
+      { label: tr('kb.addFileMenu'), onClick: () => addFilesTo(base.id) },
+      { label: tr('kb.addFolderMenu'), onClick: () => addFolderTo(base.id) },
+    ];
+    if (getWorkspace()) {
+      items.push({ label: tr('kb.addWorkspaceMenu'), onClick: () => addWorkspaceTo(base.id) });
+    }
+    items.push({ sep: true }, { title: tr('kb.menuGroupProfile') });
+    for (const value of ['general', 'tech', 'work', 'memory']) {
+      items.push({
+        label: tr(`kb.profile.${value}`),
+        checked: curProfile === value,
+        onClick: async () => {
+          if (curProfile === value) return;
+          try {
+            await knowledgeService.updateBaseOptions(base.id, { profile: value });
+            toast(tr('kb.profileUpdated'));
+          } catch (e) {
+            toast(ipc.describeError(e), { error: true });
+          }
+        },
+      });
+    }
+    items.push({ sep: true }, { title: tr('kb.menuGroupUsage') });
+    for (const value of ['enabled', 'disabled', 'archived']) {
+      items.push({
+        label: tr(`kb.usage.${value}`),
+        checked: curUsage === value,
+        onClick: async () => {
+          if (curUsage === value) return;
+          try {
+            await knowledgeService.setUsageStatus(base.id, value);
+            toast(tr('kb.usageUpdated'));
+          } catch (e) {
+            toast(ipc.describeError(e), { error: true });
+          }
+        },
+      });
+    }
+    items.push(
+      { sep: true },
+      { title: tr('kb.menuGroupManage') },
+      {
+        label: tr('kb.globalPin'),
+        checked: Boolean(base.globalPinned),
+        onClick: async () => {
+          const next = !base.globalPinned;
+          try {
+            await knowledgeService.updateBaseOptions(base.id, { globalPinned: next });
+            toast(tr(next ? 'kb.globalPinOn' : 'kb.globalPinOff'));
+          } catch (e) {
+            toast(ipc.describeError(e), { error: true });
+          }
+        },
+      },
+      { label: tr('kb.rename'), onClick: () => renameBase(base) },
+      { sep: true },
+      { label: tr('delete'), danger: true, onClick: () => deleteBaseWithConfirm(base) },
+    );
+    showMenu(anchor, items);
+  }
+
   function render() {
     if (!container) return;
     const { bases, selectedIds, activeOps } = knowledgeService.getState();
@@ -257,13 +394,11 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     noteToggle.className = 'kb-note-toggle';
     noteToggle.setAttribute('aria-expanded', String(!noteCollapsed));
     noteToggle.title = noteCollapsed ? tr('kb.expand') : tr('kb.collapse');
-    const noteCaret = document.createElement('span');
-    noteCaret.className = 'kb-caret';
-    noteCaret.textContent = noteCollapsed ? '▸' : '▾';
+    const noteChevron = svgIcon('i-chevron', 'kb-chevron');
     const noteHeading = document.createElement('span');
     noteHeading.className = 'kb-note-label';
     noteHeading.textContent = tr('kb.readOnlyTitle');
-    noteToggle.append(noteCaret, noteHeading);
+    noteToggle.append(noteHeading, noteChevron);
     noteToggle.addEventListener('click', () => {
       collapse.toggleNote();
       render();
@@ -285,22 +420,6 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       quickBtn.title = defaultMemoryDir;
       quickBtn.addEventListener('click', () => connectDefaultMemory());
       container.appendChild(quickBtn);
-    }
-
-    if (bases.length >= 2) {
-      const bulkBar = document.createElement('div');
-      bulkBar.className = 'kb-bulk-bar';
-      const allCollapsed = bases.every((b) => collapse.isCardCollapsed(b.id));
-      const bulkBtn = document.createElement('button');
-      bulkBtn.type = 'button';
-      bulkBtn.className = 'mini-btn kb-bulk-toggle';
-      bulkBtn.textContent = allCollapsed ? tr('kb.expandAll') : tr('kb.collapseAll');
-      bulkBtn.addEventListener('click', () => {
-        collapse.setAllCards(bases.map((b) => b.id), !allCollapsed);
-        render();
-      });
-      bulkBar.appendChild(bulkBtn);
-      container.appendChild(bulkBar);
     }
 
     if (!bases.length) {
@@ -335,80 +454,149 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       return;
     }
 
+    const listBar = document.createElement('div');
+    listBar.className = 'kb-list-bar';
+    const countLabel = document.createElement('span');
+    countLabel.className = 'kb-list-count';
+    countLabel.textContent = tr('kb.countSummary', { n: bases.length });
+    listBar.appendChild(countLabel);
+    if (bases.length >= 2) {
+      const allCollapsed = bases.every((b) => collapse.isCardCollapsed(b.id));
+      const bulkBtn = document.createElement('button');
+      bulkBtn.type = 'button';
+      bulkBtn.className = 'mini-btn kb-bulk-toggle';
+      bulkBtn.textContent = allCollapsed ? tr('kb.expandAll') : tr('kb.collapseAll');
+      bulkBtn.addEventListener('click', () => {
+        collapse.setAllCards(bases.map((b) => b.id), !allCollapsed);
+        render();
+      });
+      listBar.appendChild(bulkBtn);
+    }
+    container.appendChild(listBar);
+
     for (const base of bases) {
       const isCollapsed = collapse.isCardCollapsed(base.id);
+      const isEnabled = !base.usageStatus || base.usageStatus === 'enabled';
+      const isSelected = isEnabled && selectedIds.includes(base.id);
+      const opId = activeOps.get(base.id);
+      const effectiveStatus = opId ? 'indexing' : (base.status || 'draft');
+
       const card = document.createElement('div');
-      card.className = 'kb-card' + (selectedIds.includes(base.id) ? ' active' : '') + (isCollapsed ? ' collapsed' : '');
+      card.className = 'kb-card'
+        + (isSelected ? ' active' : '')
+        + (isCollapsed && !opId ? ' collapsed' : '')
+        + (!isEnabled ? ' muted' : '');
 
       const head = document.createElement('div');
       head.className = 'kb-card-head';
 
-      const foldBtn = document.createElement('button');
-      foldBtn.type = 'button';
-      foldBtn.className = 'kb-card-toggle';
-      foldBtn.setAttribute('aria-expanded', String(!isCollapsed));
-      foldBtn.setAttribute('aria-label', isCollapsed ? tr('kb.expand') : tr('kb.collapse'));
-      foldBtn.title = isCollapsed ? tr('kb.expand') : tr('kb.collapse');
-      foldBtn.textContent = isCollapsed ? '▸' : '▾';
-      foldBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        collapse.toggleCard(base.id);
-        render();
-      });
-
-      const isEnabled = !base.usageStatus || base.usageStatus === 'enabled';
+      const chkWrap = document.createElement('label');
+      chkWrap.className = 'kb-check-wrap';
+      chkWrap.title = isEnabled ? tr('kb.useInChat') : tr(`kb.usage.${base.usageStatus}`);
+      chkWrap.addEventListener('click', (e) => e.stopPropagation());
       const chk = document.createElement('input');
       chk.type = 'checkbox';
-      chk.checked = isEnabled && selectedIds.includes(base.id);
+      chk.className = 'kb-check';
+      chk.checked = isSelected;
       chk.disabled = !isEnabled;
-      chk.title = isEnabled ? tr('kb.useInChat') : tr(`kb.usage.${base.usageStatus}`);
       chk.addEventListener('change', (e) => {
         e.preventDefault();
         if (!isEnabled) return;
         chk.checked = selectedIds.includes(base.id);
         ensureDisclosureIfSelecting(base.id);
       });
+      chkWrap.appendChild(chk);
 
-      const title = document.createElement('span');
-      title.className = 'kb-card-title';
-      title.textContent = base.name;
-      title.title = `${base.name} (${isCollapsed ? tr('kb.expand') : tr('kb.collapse')})`;
-      title.addEventListener('click', () => {
+      const headMain = document.createElement('div');
+      headMain.className = 'kb-head-main';
+      headMain.title = `${base.name} (${isCollapsed ? tr('kb.expand') : tr('kb.collapse')})`;
+      headMain.addEventListener('click', () => {
         collapse.toggleCard(base.id);
         render();
       });
 
-      const opId = activeOps.get(base.id);
-      const badge = document.createElement('span');
-      badge.className = `kb-badge st-${opId ? 'indexing' : base.status}`;
-      badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
+      const titleRow = document.createElement('div');
+      titleRow.className = 'kb-title-row';
 
-      head.append(foldBtn, chk, title);
+      const dot = document.createElement('span');
+      dot.className = `kb-status-dot st-${effectiveStatus}`;
+      dot.title = opId ? tr('kb.statusIndexing') : statusText(base.status);
+
+      const title = document.createElement('span');
+      title.className = 'kb-card-title';
+      title.textContent = base.name;
+
+      titleRow.append(dot, title);
       if (base.profile && base.profile !== 'general') {
         const pBadge = document.createElement('span');
         pBadge.className = `kb-profile-badge pf-${base.profile}`;
         pBadge.textContent = tr(`kb.profile.${base.profile}`);
         pBadge.title = tr('kb.profileTitle');
-        head.appendChild(pBadge);
+        titleRow.appendChild(pBadge);
       }
       if (base.globalPinned) {
         const pinBadge = document.createElement('span');
         pinBadge.className = 'kb-pin-badge';
         pinBadge.textContent = '📌';
         pinBadge.title = tr('kb.globalPinTitle');
-        head.appendChild(pinBadge);
+        titleRow.appendChild(pinBadge);
       }
-      head.appendChild(badge);
-      card.appendChild(head);
+      if (!isEnabled) {
+        const uBadge = document.createElement('span');
+        uBadge.className = 'kb-badge';
+        uBadge.textContent = tr(`kb.usage.${base.usageStatus}`);
+        titleRow.appendChild(uBadge);
+      } else if (effectiveStatus !== 'ready') {
+        const badge = document.createElement('span');
+        badge.className = `kb-badge st-${effectiveStatus}`;
+        badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
+        titleRow.appendChild(badge);
+      }
 
       const meta = document.createElement('div');
       meta.className = 'kb-card-meta';
-      meta.textContent = tr('kb.stats', {
+      meta.textContent = tr('kb.statsCompact', {
+        files: base.sourceCount || 0,
+        chunks: base.chunkCount || 0,
+      });
+      meta.title = tr('kb.stats', {
         files: base.sourceCount || 0,
         chunks: base.chunkCount || 0,
         gen: base.generation || 0,
       });
-      card.appendChild(meta);
+
+      headMain.append(titleRow, meta);
+
+      const headRight = document.createElement('div');
+      headRight.className = 'kb-head-right';
+
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'kb-head-btn kb-more-btn';
+      moreBtn.title = tr('kb.moreActions');
+      moreBtn.setAttribute('aria-label', tr('kb.moreActions'));
+      moreBtn.appendChild(svgIcon('i-more'));
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openBaseMenu(moreBtn, base);
+      });
+
+      const foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'kb-head-btn kb-card-toggle';
+      foldBtn.setAttribute('aria-expanded', String(!isCollapsed || Boolean(opId)));
+      foldBtn.setAttribute('aria-label', isCollapsed ? tr('kb.expand') : tr('kb.collapse'));
+      foldBtn.title = isCollapsed ? tr('kb.expand') : tr('kb.collapse');
+      foldBtn.appendChild(svgIcon('i-chevron', 'kb-chevron'));
+      foldBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        collapse.toggleCard(base.id);
+        render();
+      });
+
+      headRight.append(moreBtn, foldBtn);
+      head.append(chkWrap, headMain, headRight);
+      card.appendChild(head);
 
       if (opId) {
         const prog = progressMap.get(base.id);
@@ -428,167 +616,119 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         continue;
       }
 
+      const body = document.createElement('div');
+      body.className = 'kb-card-body';
+
       const report = reportMap.get(base.id);
       if (report && (report.skipped > 0 || report.failed > 0)) {
         const warn = document.createElement('div');
         warn.className = 'kb-warn';
         warn.textContent = tr('kb.skippedSummary', { s: report.skipped, f: report.failed });
-        card.appendChild(warn);
+        body.appendChild(warn);
       }
 
-      const toolbar = document.createElement('div');
-      toolbar.className = 'kb-card-actions';
-
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'kb-primary-actions';
       if (opId) {
         const cancelBtn = document.createElement('button');
-        cancelBtn.className = 'mini-btn';
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'kb-act-btn full';
         cancelBtn.textContent = tr('cancel');
         cancelBtn.addEventListener('click', () => knowledgeService.cancel(opId));
-        toolbar.appendChild(cancelBtn);
+        actionsRow.appendChild(cancelBtn);
       } else {
         const browseBtn = document.createElement('button');
-        browseBtn.className = 'mini-btn';
-        browseBtn.textContent = tr('kb.browse');
+        browseBtn.type = 'button';
+        browseBtn.className = 'kb-act-btn primary';
+        browseBtn.append(svgIcon('i-eye'), document.createTextNode(tr('kb.browse')));
         browseBtn.addEventListener('click', () => onBrowseBase && onBrowseBase(base.id));
 
         const syncBtn = document.createElement('button');
-        syncBtn.className = 'mini-btn';
+        syncBtn.type = 'button';
+        syncBtn.className = 'kb-act-btn';
         syncBtn.textContent = tr('kb.sync');
         syncBtn.addEventListener('click', () => runSync(base.id));
 
-        const addFileBtn = document.createElement('button');
-        addFileBtn.className = 'mini-btn';
-        addFileBtn.textContent = tr('kb.addFile');
-        addFileBtn.addEventListener('click', () => addFilesTo(base.id));
-
-        const addDirBtn = document.createElement('button');
-        addDirBtn.className = 'mini-btn';
-        addDirBtn.textContent = tr('kb.addFolder');
-        addDirBtn.addEventListener('click', () => addFolderTo(base.id));
-
-        toolbar.append(browseBtn, syncBtn, addFileBtn, addDirBtn);
-
-        if (getWorkspace()) {
-          const addWsBtn = document.createElement('button');
-          addWsBtn.className = 'mini-btn';
-          addWsBtn.textContent = tr('kb.addWorkspace');
-          addWsBtn.addEventListener('click', () => addWorkspaceTo(base.id));
-          toolbar.appendChild(addWsBtn);
-        }
-
-        const profileSel = document.createElement('select');
-        profileSel.className = 'mini-select';
-        profileSel.title = tr('kb.profileTitle');
-        for (const value of ['general', 'tech', 'work', 'memory']) {
-          const opt = document.createElement('option');
-          opt.value = value;
-          opt.textContent = tr(`kb.profile.${value}`);
-          profileSel.appendChild(opt);
-        }
-        profileSel.value = base.profile || 'general';
-        profileSel.addEventListener('change', async () => {
-          try {
-            await knowledgeService.updateBaseOptions(base.id, { profile: profileSel.value });
-            toast(tr('kb.profileUpdated'));
-          } catch (e) {
-            profileSel.value = base.profile || 'general';
-            toast(ipc.describeError(e), { error: true });
-          }
-        });
-        toolbar.appendChild(profileSel);
-
-        const pinBtn = document.createElement('button');
-        pinBtn.type = 'button';
-        pinBtn.className = 'mini-btn' + (base.globalPinned ? ' active' : '');
-        pinBtn.textContent = base.globalPinned ? `📌 ${tr('kb.globalPinned')}` : tr('kb.globalPin');
-        pinBtn.title = tr('kb.globalPinTitle');
-        pinBtn.addEventListener('click', async () => {
-          const next = !base.globalPinned;
-          try {
-            await knowledgeService.updateBaseOptions(base.id, { globalPinned: next });
-            toast(tr(next ? 'kb.globalPinOn' : 'kb.globalPinOff'));
-          } catch (e) {
-            toast(ipc.describeError(e), { error: true });
-          }
-        });
-        toolbar.appendChild(pinBtn);
-
-        const usageSel = document.createElement('select');
-        usageSel.className = 'mini-select';
-        usageSel.title = tr('kb.usageTitle');
-        for (const value of ['enabled', 'disabled', 'archived']) {
-          const opt = document.createElement('option');
-          opt.value = value;
-          opt.textContent = tr(`kb.usage.${value}`);
-          usageSel.appendChild(opt);
-        }
-        usageSel.value = base.usageStatus || 'enabled';
-        usageSel.addEventListener('change', async () => {
-          try {
-            await knowledgeService.setUsageStatus(base.id, usageSel.value);
-            toast(tr('kb.usageUpdated'));
-          } catch (e) {
-            usageSel.value = base.usageStatus || 'enabled';
-            toast(ipc.describeError(e), { error: true });
-          }
-        });
-        toolbar.appendChild(usageSel);
-
-        const delBtn = document.createElement('button');
-        delBtn.className = 'mini-btn danger';
-        delBtn.textContent = tr('delete');
-        delBtn.addEventListener('click', async () => {
-          const ok = await ipc.confirmDialog(tr('kb.deleteConfirm', { name: base.name }), {
-            title: tr('kb.deleteTitle'),
-            kind: 'warning',
-          });
-          if (!ok) return;
-          try {
-            await knowledgeService.deleteBase(base.id);
-            reportMap.delete(base.id);
-            toast(tr('deleted'));
-          } catch (e) {
-            toast(ipc.describeError(e), { error: true });
-          }
-        });
-        toolbar.appendChild(delBtn);
+        actionsRow.append(browseBtn, syncBtn);
       }
-      card.appendChild(toolbar);
+      body.appendChild(actionsRow);
 
       const scopesEl = document.createElement('div');
       scopesEl.className = 'kb-scopes';
-      if (!base.scopes || !base.scopes.length) {
+      const scopesHead = document.createElement('div');
+      scopesHead.className = 'kb-scopes-head';
+      const scopesTitle = document.createElement('span');
+      scopesTitle.className = 'kb-scopes-title';
+      const scopeCount = Array.isArray(base.scopes) ? base.scopes.length : 0;
+      scopesTitle.textContent = `${tr('kb.sourcesTitle')}${scopeCount ? ` (${scopeCount})` : ''}`;
+      scopesHead.appendChild(scopesTitle);
+
+      if (!opId) {
+        const addScopeBtn = document.createElement('button');
+        addScopeBtn.type = 'button';
+        addScopeBtn.className = 'kb-add-scope-btn';
+        addScopeBtn.append(svgIcon('i-plus'), document.createTextNode(tr('kb.addSource')));
+        addScopeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openAddSourceMenu(addScopeBtn, base.id);
+        });
+        scopesHead.appendChild(addScopeBtn);
+      }
+      scopesEl.appendChild(scopesHead);
+
+      if (!scopeCount) {
         const none = document.createElement('div');
         none.className = 'kb-scope-empty';
         none.textContent = tr('kb.noSources');
         scopesEl.appendChild(none);
       } else {
         for (const sc of base.scopes) {
+          const parsed = formatScopePath(sc.rootPath);
           const row = document.createElement('div');
           row.className = 'kb-scope-row';
-          const tag = document.createElement('span');
-          tag.className = 'kb-scope-kind';
-          tag.textContent = scopeLabel(sc.kind);
-          const p = document.createElement('span');
-          p.className = 'kb-scope-path';
-          p.textContent = sc.rootPath;
-          p.title = sc.rootPath;
+          row.title = sc.rootPath;
+
+          const icon = svgIcon(sc.kind === 'file' ? 'i-file' : 'i-folder', 'kb-scope-icon');
+
+          const info = document.createElement('div');
+          info.className = 'kb-scope-info';
+          const top = document.createElement('div');
+          top.className = 'kb-scope-top';
+          const nameEl = document.createElement('span');
+          nameEl.className = 'kb-scope-name';
+          nameEl.textContent = parsed.name || sc.rootPath;
+          const kindEl = document.createElement('span');
+          kindEl.className = 'kb-scope-kind';
+          kindEl.textContent = scopeLabel(sc.kind);
+          top.append(nameEl, kindEl);
+          info.appendChild(top);
+
+          if (parsed.parent) {
+            const parentEl = document.createElement('div');
+            parentEl.className = 'kb-scope-parent';
+            parentEl.textContent = parsed.parent;
+            info.appendChild(parentEl);
+          }
+
           const rm = document.createElement('button');
+          rm.type = 'button';
           rm.className = 'kb-scope-rm';
           rm.textContent = '×';
           rm.title = tr('kb.removeScope');
-          rm.addEventListener('click', async () => {
+          rm.addEventListener('click', async (e) => {
+            e.stopPropagation();
             try {
               await knowledgeService.removeSource(base.id, sc.id);
-            } catch (e) {
-              toast(ipc.describeError(e), { error: true });
+            } catch (err) {
+              toast(ipc.describeError(err), { error: true });
             }
           });
-          row.append(tag, p, rm);
+          row.append(icon, info, rm);
           scopesEl.appendChild(row);
         }
       }
-      card.appendChild(scopesEl);
+      body.appendChild(scopesEl);
+      card.appendChild(body);
       container.appendChild(card);
     }
   }

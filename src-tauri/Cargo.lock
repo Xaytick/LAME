@@ -1020,29 +1020,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "feathermark"
-version = "0.6.0"
-dependencies = [
- "base64 0.22.1",
- "encoding_rs",
- "fontdb",
- "futures-util",
- "git2",
- "imagesize",
- "md-5",
- "notify",
- "regex",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-single-instance",
- "tauri-plugin-window-state",
-]
-
-[[package]]
 name = "field-offset"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2116,6 +2093,29 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "lame"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
+ "fontdb",
+ "futures-util",
+ "git2",
+ "imagesize",
+ "md-5",
+ "notify",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-window-state",
 ]
 
 [[package]]

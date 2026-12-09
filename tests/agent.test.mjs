@@ -490,7 +490,21 @@ test('createCollapseState 支持只读说明与卡片折叠、批量切换、持
     if (id === './ipc.js' || id === './ui.js' || id === './i18n.js') return {};
     throw new Error('unexpected require: ' + id);
   });
-  const { createCollapseState } = panelMod.exports;
+  const { createCollapseState, formatScopePath } = panelMod.exports;
+
+  // formatScopePath 拆分末级目录名与简写上级路径
+  assert.deepEqual(formatScopePath('/Users/william/WorkBuddy/md/lame'), {
+    name: 'lame',
+    parent: '~/WorkBuddy/md',
+    full: '/Users/william/WorkBuddy/md/lame',
+  });
+  assert.deepEqual(formatScopePath('C:\\Users\\alice\\docs\\notes.md'), {
+    name: 'notes.md',
+    parent: '~/docs',
+    full: 'C:\\Users\\alice\\docs\\notes.md',
+  });
+  assert.deepEqual(formatScopePath('/'), { name: '/', parent: '', full: '/' });
+  assert.deepEqual(formatScopePath('notes.md'), { name: 'notes.md', parent: '', full: 'notes.md' });
 
   const s1 = createCollapseState(fake);
   assert.equal(s1.isNoteCollapsed(), false);
@@ -543,10 +557,10 @@ test('mergeReferenceIntoLastUser 将上下文合并进末条 user 消息，不�
 test('resolveRetrievalQuery 清洗指令前缀并在指代追问时补齐上一轮主语', () => {
   assert.equal(resolveRetrievalQuery('请帮我查一下知识库 发布流程', []), '发布流程');
   const followUp = resolveRetrievalQuery('那它的最新版本是多少？', [
-    { role: 'user', content: 'FeatherMark 知识库模块怎么工作' },
+    { role: 'user', content: 'LAME 知识库模块怎么工作' },
     { role: 'assistant', content: '使用本地快照。' },
   ]);
-  assert.ok(followUp.includes('FeatherMark 知识库模块'));
+  assert.ok(followUp.includes('LAME 知识库模块'));
   assert.ok(followUp.includes('最新版本'));
 });
 

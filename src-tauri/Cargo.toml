@@ -1,13 +1,13 @@
 [package]
-name = "feathermark"
-version = "0.6.0"
-description = "FeatherMark — a lightweight cross-platform Markdown editor"
-authors = ["FeatherMark"]
+name = "lame"
+version = "0.7.0"
+description = "LAME — Lightweight AI-assisted Markdown Editor"
+authors = ["LAME"]
 edition = "2021"
 license = "GPL-3.0"
 
 [lib]
-name = "feathermark_lib"
+name = "lame_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -26,7 +26,7 @@ md-5 = "0.10"
 imagesize = "0.13"
 regex = "1"
 base64 = "0.22"
-# 编辑历史：用户仓库的独立 ref（refs/feathermark/*），不碰工作区与 index
+# 编辑历史：用户仓库的独立 ref（refs/lame/*），不碰工作区与 index
 git2 = { version = "0.20", default-features = false }
 # 远端图片内联（导出单文件 HTML 时把网络图片转 base64），纯 rustls 不依赖系统 OpenSSL
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

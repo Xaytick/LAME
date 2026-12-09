@@ -1,4 +1,4 @@
-// FeatherMark 主程序：把编辑器、预览、标签、文件树、搜索、导出串起来。
+// LAME 主程序：把编辑器、预览、标签、文件树、搜索、导出串起来。
 // 结构上刻意保持「一个状态对象 + 若干纯模块」，模块之间不互相 import，
 // 全部由这里注入回调，避免出现循环依赖。
 import { listen } from '@tauri-apps/api/event';
@@ -138,7 +138,10 @@ function applyLayout() {
   const ws = $('workspace');
   ws.classList.remove('mode-editor', 'mode-split', 'mode-preview', 'dir-h', 'dir-v');
   ws.classList.add('mode-' + prefs.viewMode, 'dir-' + (prefs.splitDir === 'v' ? 'v' : 'h'));
-  ws.style.setProperty('--split', `${prefs.splitRatio}%`);
+  const safeRatio = Number.isFinite(Number(prefs.splitRatio))
+    ? Math.max(18, Math.min(86, Number(prefs.splitRatio)))
+    : 50;
+  ws.style.setProperty('--split', `${safeRatio}%`);
   $('sidebar').classList.toggle('hidden', !prefs.sidebarVisible);
   document.documentElement.style.setProperty('--sidebar-w', `${prefs.sidebarWidth}px`);
   document.documentElement.style.setProperty('--chat-w', `${prefs.chatWidth || 380}px`);
@@ -150,7 +153,9 @@ function applyLayout() {
   $('btn-mode-editor').classList.toggle('active', prefs.viewMode === 'editor');
   $('btn-mode-split').classList.toggle('active', prefs.viewMode === 'split');
   $('btn-mode-preview').classList.toggle('active', prefs.viewMode === 'preview');
-  $('sb-split-dir').textContent = prefs.splitDir === 'v' ? tr('set.vertical') : tr('set.horizontal');
+  const splitBtn = $('sb-split-dir');
+  splitBtn.textContent = prefs.splitDir === 'v' ? tr('set.vertical') : tr('set.horizontal');
+  splitBtn.classList.toggle('on', prefs.viewMode === 'split');
   $('sb-wrap').classList.toggle('on', prefs.lineWrap);
   $('sb-sidebar').classList.toggle('on', prefs.sidebarVisible);
   if (editor) {
@@ -216,6 +221,7 @@ function setViewMode(mode) {
 }
 
 function switchSplitDir() {
+  if (prefs.viewMode !== 'split') prefs.viewMode = 'split';
   prefs.splitDir = prefs.splitDir === 'v' ? 'h' : 'v';
   savePrefs();
   applyLayout();
@@ -1323,9 +1329,11 @@ async function boot() {
   ui.dragSplitter($('splitter-main'), {
     onMove: (x, y) => {
       const ws = $('workspace').getBoundingClientRect();
+      if (ws.width <= 0 || ws.height <= 0) return;
       const ratio = prefs.splitDir === 'v'
         ? ((y - ws.top) / ws.height) * 100
         : ((x - ws.left) / ws.width) * 100;
+      if (!Number.isFinite(ratio)) return;
       prefs.splitRatio = Math.max(18, Math.min(86, ratio));
       $('workspace').style.setProperty('--split', `${prefs.splitRatio}%`);
       editor.refresh();
@@ -1387,8 +1395,8 @@ async function boot() {
   for (const a of args) await openPath(a);
 
   // 首次启动没有任何文档：打开内置的 welcome.md（跟参考实现一样，让人一上手就有东西可看）
-  if (!state.tabs.length && !localStorage.getItem('feathermark.welcomed')) {
-    localStorage.setItem('feathermark.welcomed', '1');
+  if (!state.tabs.length && !localStorage.getItem('lame.welcomed')) {
+    localStorage.setItem('lame.welcomed', '1');
     try {
       const bundled = await ipc.readBundledFile('welcome.md');
       const tab = createTab({ path: bundled.path, name: 'welcome.md', doc: bundled.content });

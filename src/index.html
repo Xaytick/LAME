@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FeatherMark</title>
+  <title>LAME</title>
   <link rel="stylesheet" href="lib/katex/katex.min.css" />
   <link rel="stylesheet" href="lib/hljs-github.css" id="hljs-light" />
   <link rel="stylesheet" href="lib/hljs-github-dark.css" id="hljs-dark" disabled />
@@ -28,7 +28,7 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></symbol>
     <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4.5h11L19.5 8v11.5h-15z" /><path d="M8.5 4.5v5h7v-5M8.5 19v-5.5h7V19" /></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="18" cy="12" r="1.4" /></symbol>
-    <symbol id="i-feather" viewBox="0 0 24 24"><path d="M4 20c0-8 5-14 16-16 0 8-6 14-16 16z" /><path d="M4 20l6-6" /></symbol>
+    <symbol id="i-brand" viewBox="0 0 24 24"><path d="M8.4 19.6Q2.7 12.6 4 3.6L12 9.6L20 3.6Q21.3 12.6 15.6 19.6" /><circle cx="12" cy="14.1" r="1.35" fill="#ff5a36" stroke="none" /><path d="M12 14.8V20.5" stroke="#ff5a36" /></symbol>
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
     <symbol id="i-max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" /></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3z" /><path d="M8 9.5h8M8 12.5h5" /></symbol>
@@ -43,7 +43,7 @@
     <!-- 标题栏：macOS 用系统红绿灯（左侧留白），Windows/Linux 用右侧自绘按钮 -->
     <header id="titlebar" data-tauri-drag-region>
       <div class="tb-brand" data-tauri-drag-region>
-        <svg class="logo" viewBox="0 0 24 24"><use href="#i-feather" /></svg>
+        <svg class="logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
       </div>
       <div id="tabstrip" class="tabstrip"></div>
       <div class="tb-actions">
@@ -112,8 +112,8 @@
             <textarea id="editor" spellcheck="false"></textarea>
           </div>
           <div id="empty-state" class="empty-state">
-            <svg class="empty-logo" viewBox="0 0 24 24"><use href="#i-feather" /></svg>
-            <div class="empty-title">FeatherMark</div>
+            <svg class="empty-logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
+            <div class="empty-title">LAME</div>
             <div class="empty-sub" data-i18n="empty.tagline">轻量 · 跨平台 · Markdown</div>
             <div class="empty-actions">
               <button class="btn" id="empty-new" data-i18n="empty.new">新建文档 <kbd>⌘N</kbd></button>

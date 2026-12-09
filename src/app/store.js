@@ -1,8 +1,8 @@
 // 偏好设置与会话状态的持久化。
 // 分两份存：prefs 是「用户偏好」（主题、字号、分屏方式…），session 是「上次在做什么」
 //（打开的标签、工作区、展开的目录）。分开的好处：重置设置不会把工作现场清掉。
-const PREFS_KEY = 'feathermark.prefs.v1';
-const SESSION_KEY = 'feathermark.session.v1';
+const PREFS_KEY = 'lame.prefs.v1';
+const SESSION_KEY = 'lame.session.v1';
 
 // Theme Studio 的默认配置（与 theme-presets.js 的 DEFAULT_THEME 保持一致，
 // 内联在此避免 store 依赖预设模块；新增字段时两处同步）。

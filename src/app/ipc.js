@@ -163,11 +163,11 @@ export async function pickExportPath(defaultPath, filters) {
   return saveDialog({ defaultPath, filters });
 }
 
-export async function confirmDialog(text, { title = 'FeatherMark', kind = 'warning' } = {}) {
+export async function confirmDialog(text, { title = 'LAME', kind = 'warning' } = {}) {
   return showAsk(text, { title, kind });
 }
 
-export async function alertDialog(text, { title = 'FeatherMark', kind = 'info' } = {}) {
+export async function alertDialog(text, { title = 'LAME', kind = 'info' } = {}) {
   return showMessage(text, { title, kind });
 }
 

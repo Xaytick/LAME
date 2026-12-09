@@ -1,6 +1,6 @@
 # NOTICE
 
-FeatherMark 以 GPL-3.0 发布。
+LAME 以 GPL-3.0 发布。
 
 ## 来源与移植说明
 
