@@ -6,7 +6,7 @@
 
 **Lightweight AI-assisted Markdown Editor**
 
-[English](README.en.md) · [Releases](https://github.com/Xaytick/feathermark/releases)
+[English](README.en.md) · [Releases](https://github.com/Xaytick/LAME/releases)
 
 轻量、跨平台、离线优先的 AI 辅助 Markdown 编辑器。双击即开，左边写右边看，公式图表与本地知识库全部内置，还带一个既懂你资料库、又能精准改文档的 AI 助手。
 
@@ -59,7 +59,7 @@
 ## 下载与快速开始
 
 ### 直接下载
-前往 [Releases](https://github.com/Xaytick/feathermark/releases) 下载对应平台最新压缩包：
+前往 [Releases](https://github.com/Xaytick/LAME/releases) 下载对应平台最新压缩包：
 - **macOS (Apple Silicon)**：`LAME-vX.Y.Z-macos-arm64.zip`，解压后将 `LAME.app` 拖入应用程序即可
 - **Windows x64**：`LAME-vX.Y.Z-windows-x64.zip`，绿色便携版，解压后双击 `lame.exe` 运行（需 WebView2）
 

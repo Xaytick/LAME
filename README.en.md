@@ -6,7 +6,7 @@
 
 **Lightweight AI-assisted Markdown Editor**
 
-[中文](README.md) · [Releases](https://github.com/Xaytick/feathermark/releases)
+[中文](README.md) · [Releases](https://github.com/Xaytick/LAME/releases)
 
 A lightweight, cross-platform, offline-first AI-assisted Markdown editor. Double-click to open, write on the left and preview on the right, with math, diagrams, and a local personal knowledge base built in — plus an AI assistant that reads your notes accurately and edits documents with line-level precision.
 
@@ -59,7 +59,7 @@ A lightweight, cross-platform, offline-first AI-assisted Markdown editor. Double
 ## Download & Getting Started
 
 ### Prebuilt Downloads
-Grab the latest package from [Releases](https://github.com/Xaytick/feathermark/releases):
+Grab the latest package from [Releases](https://github.com/Xaytick/LAME/releases):
 - **macOS (Apple Silicon)**: `LAME-vX.Y.Z-macos-arm64.zip` — unzip and drag `LAME.app` to Applications
 - **Windows x64**: `LAME-vX.Y.Z-windows-x64.zip` — portable build, unzip and run `lame.exe` (requires WebView2)
 
