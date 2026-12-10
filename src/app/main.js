@@ -260,6 +260,7 @@ async function activateTab(id, { line = 0 } = {}) {
   editor.redecorate();
   renderTabs();
   updateStatusbar();
+  if (chat) chat.refreshContext();
   tree.setActive(tab.path);
   scheduleRender(true);
   if (line) {
@@ -586,8 +587,15 @@ function updateEmpty() {
 /* ================================================================= 工作区 */
 async function setWorkspace(dir) {
   state.workspace = dir;
-  $('workspace-name').textContent = basename(dir) || dir;
-  $('workspace-name').title = dir || '';
+  const wsName = $('workspace-name');
+  if (dir) {
+    wsName.removeAttribute('data-i18n');
+    wsName.textContent = basename(dir) || dir;
+  } else {
+    wsName.setAttribute('data-i18n', 'side.noFolder');
+    wsName.textContent = tr('side.noFolder');
+  }
+  wsName.title = dir || '';
   await tree.setRoot(dir);
   if (quickopen) quickopen.invalidate();
   try {
@@ -1033,9 +1041,9 @@ function setupShortcuts() {
 let findByCtl = null;
 
 /* ================================================================= 侧栏 */
-function selectPane(name) {
+function selectPane(name, { show = true } = {}) {
   prefs.sidebarPane = name;
-  prefs.sidebarVisible = true;
+  if (show) prefs.sidebarVisible = true;
   savePrefs();
   document.querySelectorAll('.side-tab').forEach((b) => b.classList.toggle('active', b.dataset.pane === name));
   document.querySelectorAll('.side-body .pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === name));
@@ -1345,7 +1353,7 @@ async function boot() {
   ui.initLightbox();
 
   applyLayout();
-  selectPane(prefs.sidebarPane || 'files');
+  selectPane(prefs.sidebarPane || 'files', { show: prefs.sidebarVisible });
 
   // 窗口/容器尺寸变化后 CM 需要重新测量（缩放窗口、切换分屏都会踩到）
   const ro = new ResizeObserver(() => editor && editor.refresh());

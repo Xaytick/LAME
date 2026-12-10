@@ -382,8 +382,8 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
 
   function render() {
     if (!container) return;
-    const { bases, selectedIds, activeOps } = knowledgeService.getState();
-    collapse.prune(bases.map((b) => b.id));
+    const { bases, selectedIds, activeOps, loaded } = knowledgeService.getState();
+    if (loaded !== false) collapse.prune(bases.map((b) => b.id));
     container.innerHTML = '';
 
     const noteCollapsed = collapse.isNoteCollapsed();

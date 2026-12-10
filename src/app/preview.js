@@ -127,7 +127,8 @@ export function createPreview({ el, scrollEl, prefs, onOpenFile, onTaskToggle, o
     const katex = window.katex;
     if (!katex) return;
     el.querySelectorAll('span.math-display').forEach((span) => {
-      const latex = (span.textContent || '').trim();
+      const raw = (span.textContent || '').trim();
+      const latex = raw.replace(/^\$\$|\$\$$/g, '').replace(/^\\\[|\\\]$/g, '').trim();
       if (!latex) return;
       try {
         katex.render(latex, span, { displayMode: true, throwOnError: false, strict: 'ignore' });

@@ -16,6 +16,8 @@
 
 ![Agent 对话侧边栏](docs/screenshot-agent.png)
 
+![本地知识库侧边栏](docs/screenshot-kb.png)
+
 ## 为什么选 LAME
 
 | 常见痛点 | LAME 的做法 |

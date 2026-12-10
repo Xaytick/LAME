@@ -16,6 +16,8 @@ A lightweight, cross-platform, offline-first AI-assisted Markdown editor. Double
 
 ![Agent sidebar](docs/screenshot-agent.png)
 
+![Local Knowledge Base sidebar](docs/screenshot-kb.png)
+
 ## Why LAME
 
 | Common pain | How LAME solves it |

@@ -1084,6 +1084,8 @@ html[data-mode='dark'] .cm-s-default .cm-variable-3, html[data-mode='dark'] .cm-
 .sb-left, .sb-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .sb-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #sb-path { max-width: 46vw; direction: rtl; text-align: left; }
+#sb-path::before, #sb-path::after,
+.kb-scope-parent::before, .kb-scope-parent::after { content: '\200E'; }
 #sb-words, #sb-cursor { font-variant-numeric: tabular-nums; }
 .sb-item.dirty { color: var(--accent); }
 .sb-btn {
@@ -2038,15 +2040,17 @@ html[data-mode='dark'] {
 }
 .kb-cite-mark:active { transform: scale(0.94); }
 .chat-kb-source {
-  display: flex; align-items: baseline; gap: 6px; width: 100%;
+  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; overflow: hidden;
   text-align: left; font-size: 11.5px; color: var(--accent);
   padding: 3px 5px; border-radius: 5px; cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out);
 }
 .chat-kb-source:hover { background: var(--bg-hover); }
-.chat-kb-source .cs-line { flex: 0 0 auto; font-size: 10.5px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.chat-kb-source .cs-idx { flex: 0 0 auto; white-space: nowrap; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
+.chat-kb-source .cs-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.chat-kb-source .cs-line { flex: 0 0 auto; white-space: nowrap; font-size: 10.5px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .chat-kb-source .cs-match { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--text-faint); }
-.chat-kb-source .cs-stale { flex: 0 0 auto; font-size: 10px; color: #c87b00; }
+.chat-kb-source .cs-stale { flex: 0 0 auto; white-space: nowrap; font-size: 10px; color: #c87b00; }
 .kb-source-card {
   padding: 5px 7px;
   border-radius: 8px;
@@ -2059,10 +2063,10 @@ html[data-mode='dark'] {
 }
 .kb-source-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-xs); }
 .kb-source-card.cited { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
-.kb-source-file { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--text-dim); }
-.kb-source-date { flex: 0 0 auto; font-size: 10px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
-.kb-profile-tag { flex: 0 0 auto; font-size: 9.5px; padding: 0 5px; border-radius: 4px; background: var(--bg-hover); color: var(--text-dim); }
-.kb-cited-badge { flex: 0 0 auto; font-size: 9.5px; padding: 0 5px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.kb-source-file { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--text-dim); }
+.kb-source-date { flex: 0 0 auto; white-space: nowrap; font-size: 10px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.kb-profile-tag { flex: 0 0 auto; white-space: nowrap; font-size: 9.5px; padding: 0 5px; border-radius: 4px; background: var(--bg-hover); color: var(--text-dim); }
+.kb-cited-badge { flex: 0 0 auto; white-space: nowrap; font-size: 9.5px; padding: 0 5px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 500; }
 .kb-uncited-group { margin-top: 6px; }
 .kb-uncited-summary { cursor: pointer; font-size: 10.5px; color: var(--text-faint); padding: 3px 0 5px; user-select: none; transition: color var(--dur-fast) var(--ease-out); }
 .kb-uncited-summary:hover { color: var(--text-dim); }
@@ -2087,6 +2091,7 @@ html[data-mode='dark'] {
 
 /* 知识库管理侧栏 */
 .kb-panel { flex: 1; overflow: auto; padding: 8px 9px 14px; display: flex; flex-direction: column; gap: 8px; }
+.kb-panel > * { flex-shrink: 0; }
 .kb-note { font-size: 11px; color: var(--text-faint); line-height: 1.5; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-subtle); display: flex; flex-direction: column; gap: 4px; }
 .kb-note.collapsed { padding: 5px 9px; }
 .kb-note-toggle { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; text-align: left; font-size: 11px; font-weight: 550; color: var(--text-dim); padding: 0; transition: color var(--dur-fast) var(--ease-out); }

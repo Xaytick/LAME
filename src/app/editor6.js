@@ -19,7 +19,8 @@ function previewPostProcess(node) {
   const katex = window.katex;
   if (katex) {
     node.querySelectorAll('span.math-display').forEach((span) => {
-      const latex = (span.textContent || '').trim();
+      const raw = (span.textContent || '').trim();
+      const latex = raw.replace(/^\$\$|\$\$$/g, '').replace(/^\\\[|\\\]$/g, '').trim();
       if (!latex) return;
       try { katex.render(latex, span, { displayMode: true, throwOnError: false, strict: 'ignore' }); }
       catch (_) { span.textContent = latex; }

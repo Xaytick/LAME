@@ -23,6 +23,7 @@ function saveMap(key, value) {
 
 export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   let bases = [];
+  let loaded = false;
   let selectedByWs = loadMap(SELECTED_KEY);
   let disclosed = Boolean(loadMap(DISCLOSED_KEY).ok);
   const stateListeners = new Set();
@@ -84,6 +85,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
       bases: bases.slice(),
       selectedIds: getSelectedIds(),
       activeOps: new Map(activeOps),
+      loaded,
     };
   }
 
@@ -106,6 +108,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   async function refresh() {
     await ensureListening();
     bases = await ipc.knowledgeList();
+    loaded = true;
     // 清理已被删除的选中 ID
     const valid = new Set(bases.map((b) => b.id));
     let changed = false;

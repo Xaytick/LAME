@@ -2187,6 +2187,10 @@ function numberedLines(lines, startNo) {
     toggle: () => setOpen(!isOpen()),
     isOpen,
     setRefresh,
+    refreshContext: () => {
+      updateContextChip();
+      updateSendState();
+    },
     addPaths,
     attachFiles: pickAttachments,
     fillPrompt,
