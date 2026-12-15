@@ -29,6 +29,10 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   const stateListeners = new Set();
   const progressListeners = new Set();
   const activeOps = new Map(); // baseId -> operationId
+  const lastReports = new Map(); // baseId -> enriched SyncReport
+  const staleMap = new Map(); // baseId -> { count, reason, detectedAt }
+  const sourceToBase = new Map(); // sourceId -> baseId
+  let pendingBrowserTab = null;
   let unlistenProgress = null;
   let pathTimer = null;
   let workspaceTimer = null;
@@ -80,11 +84,50 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     saveMap(DISCLOSED_KEY, { ok: true, at: Date.now() });
   }
 
+  function markBaseStale(baseId, { count = 1, reason = 'disk' } = {}) {
+    if (!baseId) return;
+    const prev = staleMap.get(baseId);
+    const nextCount = Math.max(1, Number(count) || 1);
+    if (prev && prev.count === nextCount && prev.reason === reason) return;
+    staleMap.set(baseId, {
+      count: nextCount,
+      reason: String(reason || 'disk'),
+      detectedAt: Date.now(),
+    });
+    notify();
+  }
+
+  function clearBaseStale(baseId) {
+    if (!baseId || !staleMap.has(baseId)) return;
+    staleMap.delete(baseId);
+    notify();
+  }
+
+  function getLastReport(baseId) {
+    return lastReports.get(baseId) || null;
+  }
+
+  function getStaleInfo(baseId) {
+    return staleMap.get(baseId) || null;
+  }
+
+  function setNextBrowserTab(tab) {
+    pendingBrowserTab = tab ? String(tab) : null;
+  }
+
+  function consumeNextBrowserTab() {
+    const next = pendingBrowserTab;
+    pendingBrowserTab = null;
+    return next;
+  }
+
   function getState() {
     return {
       bases: bases.slice(),
       selectedIds: getSelectedIds(),
       activeOps: new Map(activeOps),
+      lastReports: new Map(lastReports),
+      staleMap: new Map(staleMap),
       loaded,
     };
   }
@@ -109,8 +152,25 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     await ensureListening();
     bases = await ipc.knowledgeList();
     loaded = true;
-    // 清理已被删除的选中 ID
+    // 清理已被删除的选中 ID 与派生状态
     const valid = new Set(bases.map((b) => b.id));
+    for (const id of Array.from(lastReports.keys())) {
+      if (!valid.has(id)) lastReports.delete(id);
+    }
+    for (const id of Array.from(staleMap.keys())) {
+      if (!valid.has(id)) staleMap.delete(id);
+    }
+    for (const base of bases) {
+      if (Number(base.staleCount || 0) > 0 || base.isStale === true) {
+        staleMap.set(base.id, {
+          count: Math.max(1, Number(base.staleCount || 1)),
+          reason: 'disk',
+          detectedAt: Date.now(),
+        });
+      } else if (base.staleCount === 0 || base.isStale === false) {
+        staleMap.delete(base.id);
+      }
+    }
     let changed = false;
     for (const [k, list] of Object.entries(selectedByWs)) {
       if (Array.isArray(list)) {
@@ -179,6 +239,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
 
   async function deleteBase(baseId) {
     await ipc.knowledgeDelete(baseId);
+    lastReports.delete(baseId);
+    staleMap.delete(baseId);
     await refresh();
   }
 
@@ -197,10 +259,22 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   async function sync(baseId) {
     await ensureListening();
     const operationId = `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const startedAt = Date.now();
     activeOps.set(baseId, operationId);
     notify();
     try {
       const report = await ipc.knowledgeSync(baseId, operationId);
+      const clientElapsedMs = Math.max(0, Date.now() - startedAt);
+      if (report && typeof report === 'object') {
+        lastReports.set(baseId, {
+          ...report,
+          elapsedMs: typeof report.elapsedMs === 'number' ? report.elapsedMs : clientElapsedMs,
+          syncedAt: Date.now(),
+        });
+        if (report.status === 'ready') {
+          staleMap.delete(baseId);
+        }
+      }
       await refresh();
       return report;
     } finally {
@@ -209,12 +283,31 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     }
   }
 
+  async function syncMany(baseIds) {
+    const unique = Array.from(new Set((Array.isArray(baseIds) ? baseIds : []).filter(Boolean)));
+    const results = [];
+    for (const id of unique) {
+      if (activeOps.has(id)) continue;
+      try {
+        const report = await sync(id);
+        results.push({ baseId: id, report, error: null });
+      } catch (error) {
+        results.push({ baseId: id, report: null, error });
+      }
+    }
+    return results;
+  }
+
   async function syncBaseQuiet(baseId) {
-    if (activeOps.has(baseId)) return;
+    if (activeOps.has(baseId)) {
+      markBaseStale(baseId, { count: 1, reason: 'disk' });
+      return;
+    }
     try {
       await sync(baseId);
     } catch (_) {
-      // 自动对账失败只提示状态，不打断用户当前的编辑或保存。
+      // 自动对账失败时不打断编辑，但温和标记过期，让侧栏展示一键「立即同步」提示。
+      markBaseStale(baseId, { count: 1, reason: 'sync-error' });
     }
   }
 
@@ -260,24 +353,68 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   }
 
   async function inventory(baseId) {
-    return ipc.knowledgeInventory(baseId);
+    const inv = await ipc.knowledgeInventory(baseId);
+    if (inv && Array.isArray(inv.sources)) {
+      let staleCount = 0;
+      for (const s of inv.sources) {
+        if (s && s.id) sourceToBase.set(String(s.id), baseId);
+        if (s && s.freshness === 'stale') staleCount++;
+      }
+      if (staleCount > 0) {
+        markBaseStale(baseId, { count: staleCount, reason: 'inventory' });
+      } else {
+        clearBaseStale(baseId);
+      }
+    }
+    return inv;
   }
 
   async function query({ query: q, baseIds = getSelectedIds(), maxHits = 6, tokenBudget = 2400, operationId = null }) {
     if (!baseIds || !baseIds.length || !String(q || '').trim()) {
       return { status: 'empty', hits: [], skippedSources: [], warnings: [], traceId: '' };
     }
-    return ipc.knowledgeQuery({
+    const res = await ipc.knowledgeQuery({
       query: String(q),
       baseIds,
       maxHits,
       tokenBudget,
       operationId,
     });
+    if (res && typeof res === 'object') {
+      const staleByBase = new Map();
+      for (const hit of Array.isArray(res.hits) ? res.hits : []) {
+        if (hit && hit.sourceId && hit.baseId) {
+          sourceToBase.set(String(hit.sourceId), String(hit.baseId));
+        }
+        if (hit && hit.freshness === 'stale' && hit.baseId) {
+          let set = staleByBase.get(hit.baseId);
+          if (!set) {
+            set = new Set();
+            staleByBase.set(hit.baseId, set);
+          }
+          set.add(hit.sourceId || hit.noteId || 'stale');
+        }
+      }
+      if (staleByBase.size > 0) {
+        for (const [bId, set] of staleByBase.entries()) {
+          markBaseStale(bId, { count: set.size, reason: 'query' });
+        }
+      } else if (res.status === 'stale') {
+        for (const bId of baseIds) {
+          markBaseStale(bId, { count: 1, reason: 'query' });
+        }
+      }
+    }
+    return res;
   }
 
   async function resolve(sourceId, revision = '', options = {}) {
-    return ipc.knowledgeResolve(sourceId, revision, options);
+    const res = await ipc.knowledgeResolve(sourceId, revision, options);
+    if (res && res.status === 'stale') {
+      const baseId = options.baseId || sourceToBase.get(String(sourceId || ''));
+      if (baseId) markBaseStale(baseId, { count: 1, reason: 'resolve' });
+    }
+    return res;
   }
 
   async function clearAll() {
@@ -286,6 +423,10 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     selectedByWs = {};
     saveMap(SELECTED_KEY, {});
     activeOps.clear();
+    lastReports.clear();
+    staleMap.clear();
+    sourceToBase.clear();
+    pendingBrowserTab = null;
     notify();
   }
 
@@ -307,6 +448,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     addSources,
     removeSource,
     sync,
+    syncMany,
     syncAffectedPath,
     syncWorkspaceChanges,
     cancel,
@@ -314,6 +456,12 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     query,
     resolve,
     clearAll,
+    markBaseStale,
+    clearBaseStale,
+    getLastReport,
+    getStaleInfo,
+    setNextBrowserTab,
+    consumeNextBrowserTab,
     onWorkspaceChange: () => notify(),
     subscribe(fn) {
       stateListeners.add(fn);

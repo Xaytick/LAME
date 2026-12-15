@@ -3,6 +3,7 @@
 // 运行：npm test
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
@@ -19,7 +20,7 @@ const module_ = { exports: {} };
 new Function('module', 'exports', 'require', 'ipc', built.code)(module_, module_.exports, (id) => {
   throw new Error('unexpected require: ' + id);
 }, agentIpc);
-const { contentSignature, parseEdits, applyEdits, fencesBalanced, cleanOutput, buildUserMessage, runAgent } = module_.exports;
+const { contentSignature, parseEdits, applyEdits, attachEditAnchors, buildPatchRecoveryHint, fencesBalanced, cleanOutput, buildUserMessage, runAgent } = module_.exports;
 
 // citations.js 纯函数模块：同样用 esbuild transform 加载，避免 ESM 警告
 const citeSrc = fs.readFileSync(path.join(root, 'src/app/citations.js'), 'utf8');
@@ -37,6 +38,9 @@ const {
   splitKnowledgeMarks,
   extractCitedKnowledgeIds,
   formatCitationLabel,
+  formatDurationShort,
+  extractRetrievalTelemetry,
+  formatRetrievalTelemetry,
 } = citeModule.exports;
 const tokenSrc = fs.readFileSync(path.join(root, 'src/app/token-budget.js'), 'utf8');
 const tokenBuilt = await esbuild.transform(tokenSrc, { loader: 'js', format: 'cjs', platform: 'node' });
@@ -53,6 +57,7 @@ new Function('module', 'exports', 'require', ctxBuilt.code)(ctxModule, ctxModule
   throw new Error('unexpected require: ' + id);
 });
 const {
+  parseMarkdownSections,
   buildContext,
   buildSourceSystemPrompt,
   mergeReferenceIntoLastUser,
@@ -60,6 +65,20 @@ const {
   shouldSkipKnowledgeQuery,
   shouldSkipWebSearch,
 } = ctxModule.exports;
+
+// chat.js 纯函数（单气泡流式 rAF 合并节流器 + 实时管线阶段映射）
+const chatSrc = fs.readFileSync(path.join(root, 'src/app/chat.js'), 'utf8');
+const chatBuilt = await esbuild.transform(chatSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+const chatModule = { exports: {} };
+new Function('module', 'exports', 'require', chatBuilt.code)(chatModule, chatModule.exports, (id) => {
+  if (id === './citations.js') return citeModule.exports;
+  if (id === './agent.js') return module_.exports;
+  if (id === './token-budget.js') return tokenModule.exports;
+  if (id === './context-builder.js') return ctxModule.exports;
+  if (id === './i18n.js') return { t: (k) => k };
+  return {};
+});
+const { createStreamRenderer, describeLiveStage, buildDocEstimateKey } = chatModule.exports;
 
 const kpSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-path.js'), 'utf8');
 const kpBuilt = await esbuild.transform(kpSrc, { loader: 'js', format: 'cjs', platform: 'node' });
@@ -795,6 +814,489 @@ test('formatCitationLabel 提取末级章节名与简洁文件名', () => {
   });
   assert.equal(a.primary, '1. 多源引用规则');
   assert.equal(a.secondary, 'agent-multi-source-rag.md');
+});
+
+console.log('\nstreaming performance & live stages — 单气泡 rAF 流式更新与实时阶段提示');
+test('createStreamRenderer 合并同帧 chunk 并相比全列表重绘减少 >100x 渲染次数', () => {
+  const frameQueue = new Map();
+  let nextId = 1;
+  let clock = 0;
+  const renderedSnapshots = [];
+  const renderer = createStreamRenderer({
+    requestFrame: (cb) => {
+      const id = nextId++;
+      frameQueue.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => frameQueue.delete(id),
+    now: () => clock,
+    renderBubble: (m) => renderedSnapshots.push(m.content),
+    adaptiveThrottle: false,
+  });
+
+  const flushFrames = () => {
+    const entries = Array.from(frameQueue.entries());
+    frameQueue.clear();
+    for (const [, cb] of entries) cb();
+  };
+
+  // 模拟 50 条历史消息会话中，40 个渲染帧共到达 120 个流式 delta（每帧 3 个 delta）
+  const historyCount = 50;
+  const totalChunks = 120;
+  const msg = { id: 'asst-1', role: 'assistant', status: 'streaming', content: '' };
+  for (let i = 0; i < totalChunks; i++) {
+    msg.content += `token${i} `;
+    renderer.schedule(msg);
+    if ((i + 1) % 3 === 0) {
+      clock += 16;
+      flushFrames();
+    }
+  }
+  const st = renderer.stats();
+  assert.equal(st.scheduled, 120);
+  assert.equal(st.rendered, 40);
+  assert.equal(st.coalesced, 80);
+  assert.equal(renderedSnapshots[renderedSnapshots.length - 1], msg.content);
+  const naiveFullListRenders = historyCount * totalChunks; // 旧实现：每 chunk 重绘全部 50 条消息
+  const reduction = naiveFullListRenders / st.rendered;
+  assert.ok(reduction >= 100, `expected >=100x render reduction, got ${reduction}x`);
+
+  // 结合真实 unified-renderer.js 实测 50 条历史消息 × 60 chunks 的 Markdown 渲染耗时对比
+  const req = createRequire(import.meta.url);
+  const { renderMarkdown: renderMd } = req('../src/unified-renderer.js');
+  if (typeof renderMd === 'function') {
+    const sampleHistory = Array.from({ length: 49 }, (_, idx) =>
+      `### 历史消息 ${idx + 1}\n\n这里包含 **加粗**、\`inline_code()\` 与列表：\n- 要点一 [K1]\n- 要点二\n\n\`\`\`js\nconst x = ${idx};\n\`\`\`\n`
+    );
+    const benchChunks = 60; // 20 帧 × 每帧 3 chunk
+    const t0 = performance.now();
+    let accNaive = '';
+    for (let i = 0; i < benchChunks; i++) {
+      accNaive += `第${i}段流式正文 `;
+      for (const h of sampleHistory) renderMd(h, { softBreaks: false });
+      renderMd(accNaive, { softBreaks: false });
+    }
+    const naiveMs = performance.now() - t0;
+
+    const q2 = new Map();
+    let fid2 = 1;
+    const t1 = performance.now();
+    const optRenderer = createStreamRenderer({
+      requestFrame: (cb) => { const id = fid2++; q2.set(id, cb); return id; },
+      cancelFrame: (id) => q2.delete(id),
+      renderBubble: (m) => renderMd(m.content, { softBreaks: false }),
+      adaptiveThrottle: false,
+    });
+    const optMsg = { id: 'asst-bench', content: '' };
+    for (let i = 0; i < benchChunks; i++) {
+      optMsg.content += `第${i}段流式正文 `;
+      optRenderer.schedule(optMsg);
+      if ((i + 1) % 3 === 0) {
+        const entries = Array.from(q2.entries());
+        q2.clear();
+        for (const [, cb] of entries) cb();
+      }
+    }
+    const optMs = performance.now() - t1;
+    const speedup = naiveMs / Math.max(0.01, optMs);
+    assert.ok(speedup >= 15, `expected >=15x real Markdown render speedup, got ${speedup.toFixed(1)}x`);
+    console.log(`    [bench] real UnifiedRenderer (50 msgs × 60 chunks): naive=${naiveMs.toFixed(1)}ms → optimized=${optMs.toFixed(1)}ms (${speedup.toFixed(1)}x faster, ${reduction.toFixed(0)}x fewer renders)`);
+  }
+});
+
+test('createStreamRenderer 长文流式自适应节流且支持 flushNow 与 cancel', () => {
+  const frames = new Map();
+  const timers = new Map();
+  let fid = 1;
+  let tid = 1;
+  let clock = 100;
+  const seen = [];
+  const renderer = createStreamRenderer({
+    requestFrame: (cb) => { const id = fid++; frames.set(id, cb); return id; },
+    cancelFrame: (id) => frames.delete(id),
+    scheduleTimer: (cb, ms) => { const id = tid++; timers.set(id, { cb, at: clock + ms }); return id; },
+    clearTimer: (id) => timers.delete(id),
+    now: () => clock,
+    renderBubble: (m) => seen.push({ len: m.content.length, at: clock }),
+    adaptiveThrottle: true,
+  });
+
+  const runFrames = () => {
+    const f = Array.from(frames.entries());
+    frames.clear();
+    for (const [, cb] of f) cb();
+  };
+  const runTimers = () => {
+    for (const [id, t] of Array.from(timers.entries())) {
+      if (t.at <= clock) {
+        timers.delete(id);
+        t.cb();
+      }
+    }
+  };
+
+  const msg = { id: 'long-1', content: 'A'.repeat(9000) };
+  // 首帧立即渲染
+  renderer.schedule(msg);
+  runFrames();
+  assert.equal(seen.length, 1);
+
+  // 16ms 后再来新块（9000 字长文阈值 75ms），延迟至 75ms 后渲染而非每 16ms 重排 Markdown
+  clock += 16;
+  msg.content += 'B'.repeat(20);
+  renderer.schedule(msg);
+  runFrames();
+  assert.equal(seen.length, 1);
+  assert.equal(timers.size, 1);
+
+  // 时间推进超过 75ms 后触发节流渲染并拿到最新内容
+  clock += 70;
+  runTimers();
+  runFrames();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].len, 9020);
+
+  // flushNow 立刻同步刷新，cancel 清除未执行回调
+  msg.content += 'C';
+  renderer.schedule(msg);
+  renderer.flushNow(msg);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].len, 9021);
+  assert.equal(frames.size, 0);
+
+  msg.content += 'D';
+  renderer.schedule(msg);
+  renderer.cancel();
+  runFrames();
+  assert.equal(seen.length, 3);
+});
+
+test('describeLiveStage 覆盖知识检索 → 交叉精排 → 联网查证 → 思考 → 生成全阶段并在首 token 后隐藏', () => {
+  const s1 = describeLiveStage({ role: 'assistant', status: 'searching_kb', content: '' });
+  assert.equal(s1.className, 'stage-kb');
+  assert.ok(s1.label.includes('检索知识库'));
+
+  const s2 = describeLiveStage({ role: 'assistant', status: 'reranking_kb', content: '', liveStage: { rerankCandidates: 6 } });
+  assert.equal(s2.className, 'stage-rerank');
+  assert.ok(s2.label.includes('6') && s2.label.includes('精排'));
+
+  const s3 = describeLiveStage({
+    role: 'assistant',
+    status: 'searching',
+    content: '',
+    liveStage: { kbDone: true, kbState: 'ok', kbHitCount: 3, kbCacheHit: false, kbElapsedMs: 42 },
+  });
+  assert.equal(s3.className, 'stage-web');
+  assert.ok(s3.label.includes('联网查证'));
+  assert.ok(s3.subLabel.includes('3') && s3.subLabel.includes('42ms'));
+
+  const s4 = describeLiveStage({
+    role: 'assistant',
+    status: 'streaming',
+    content: '',
+    liveStage: { kbDone: true, kbState: 'ok', kbHitCount: 2, kbCacheHit: true, kbElapsedMs: 0 },
+  });
+  assert.equal(s4.className, 'stage-gen');
+  assert.ok(s4.subLabel.includes('缓存命中'));
+
+  // 首 token 到达后不再显示前导阶段卡
+  assert.equal(describeLiveStage({ role: 'assistant', status: 'streaming', content: '结论如下' }), null);
+});
+
+test('buildDocEstimateKey 在 selection 模式变更选区或光标行时失效缓存键', () => {
+  const docStr = '# A\n第一段\n第二段\n第三段';
+  const k1 = buildDocEstimateKey({ contextMode: 'selection', docStr, hasSel: true, selFromLine: 1, selToLine: 2, selLen: 6, cursorLine: 2 });
+  const k2 = buildDocEstimateKey({ contextMode: 'selection', docStr, hasSel: true, selFromLine: 2, selToLine: 4, selLen: 12, cursorLine: 4 });
+  const k3 = buildDocEstimateKey({ contextMode: 'selection', docStr, hasSel: false, cursorLine: 2 });
+  assert.notEqual(k1, k2);
+  assert.notEqual(k1, k3);
+  const kDoc1 = buildDocEstimateKey({ contextMode: 'doc', docStr, hasSel: false, cursorLine: 1 });
+  const kDoc2 = buildDocEstimateKey({ contextMode: 'doc', docStr, hasSel: false, cursorLine: 4 });
+  assert.notEqual(kDoc1, kDoc2);
+});
+
+console.log('\nretrieval telemetry — 知识库检索遥测与精排徽标');
+test('normalizeKnowledgeHits 保留 reranked 字段', () => {
+  const hits = normalizeKnowledgeHits([
+    { citationId: 'K1', sourceId: 's1', title: 'A', reranked: true },
+    { citationId: 'K2', sourceId: 's2', title: 'B' },
+  ]);
+  assert.equal(hits[0].reranked, true);
+  assert.equal(hits[1].reranked, false);
+});
+
+test('extractRetrievalTelemetry 与 formatRetrievalTelemetry 正确格式化精排、缓存、降级与耗时', () => {
+  assert.equal(formatDurationShort(0.4), '<1ms');
+  assert.equal(formatDurationShort(42), '42ms');
+  assert.equal(formatDurationShort(1350), '1.4s');
+
+  const telRerank = extractRetrievalTelemetry(
+    { hits: [{ citationId: 'K1', reranked: true }, { citationId: 'K2', reranked: true }, { citationId: 'K3', reranked: true }], retrievalMode: 'hybrid+rerank', cacheHit: false, elapsedMs: 42, rerankUsed: true },
+    { usedCount: 3, fallbackElapsedMs: 99, query: '缓存策略' },
+  );
+  const badge1 = formatRetrievalTelemetry({ kbState: 'ok', ...telRerank });
+  assert.equal(badge1.variant, 'rerank');
+  assert.ok(badge1.label.includes('知识库 3 条') && badge1.label.includes('Rerank 精排') && badge1.label.includes('42ms'));
+  assert.ok(badge1.tooltip.includes('缓存策略'));
+
+  const telCache = extractRetrievalTelemetry(
+    { hits: [{ citationId: 'K1' }, { citationId: 'K2' }], retrievalMode: 'hybrid', cacheHit: true, elapsedMs: 0 },
+    { usedCount: 2, fallbackElapsedMs: 5, query: '发布流程' },
+  );
+  const badge2 = formatRetrievalTelemetry({ kbState: 'ok', ...telCache });
+  assert.equal(badge2.variant, 'cache');
+  assert.ok(badge2.label.includes('缓存命中') && badge2.label.includes('<1ms'));
+
+  // 兼容旧后端（缺少新字段时优雅回退到墙钟耗时与默认计数）
+  const telLegacy = extractRetrievalTelemetry({ hits: [{ citationId: 'K1' }] }, { usedCount: 1, fallbackElapsedMs: 18 });
+  const badge3 = formatRetrievalTelemetry({ kbState: 'ok', ...telLegacy });
+  assert.equal(badge3.variant, 'normal');
+  assert.ok(badge3.label.includes('知识库 1 条') && badge3.label.includes('18ms'));
+
+  const badgeEmpty = formatRetrievalTelemetry({ kbState: 'empty', usedCount: 0, elapsedMs: 3 });
+  assert.equal(badgeEmpty.variant, 'empty');
+  assert.ok(badgeEmpty.label.includes('未命中') && badgeEmpty.label.includes('3ms'));
+
+  const badgeFail = formatRetrievalTelemetry({ kbState: 'failed', kbError: 'IO_ERR' });
+  assert.equal(badgeFail.variant, 'failed');
+  assert.equal(badgeFail.tooltip, 'IO_ERR');
+});
+
+console.log('\nsmart document context — 长文档大纲 + 光标焦点 + 问题章节智能摘录');
+test('parseMarkdownSections 忽略代码围栏内 # 注释并保留精确 1 基标题行号', () => {
+  const lines = [
+    '# 总览',
+    '说明文字',
+    '```python',
+    '# 这不是 Markdown 标题',
+    'print(1)',
+    '```',
+    '## 存储引擎',
+    '正文内容',
+  ];
+  const { headings, sections } = parseMarkdownSections(lines);
+  assert.deepEqual(headings, [
+    { line: 1, level: 1, title: '总览' },
+    { line: 7, level: 2, title: '存储引擎' },
+  ]);
+  assert.equal(sections.length, 2);
+  assert.deepEqual([sections[0].start, sections[0].end], [1, 6]);
+  assert.deepEqual([sections[1].start, sections[1].end], [7, 8]);
+});
+
+test('buildContext 超预算长文档保留大纲 + 光标附近窗口 + 提问相关章节（不再盲截尾部）', () => {
+  const lines = [];
+  lines.push('# 架构手册');
+  for (let i = 0; i < 40; i++) lines.push(`导语背景第 ${i + 1} 行：系统整体设计原则与模块边界描述。`);
+  lines.push('## 缓存失效策略');
+  lines.push('缓存使用 generation 代际键与 LRU 上限，变更后自动失效。');
+  for (let i = 0; i < 60; i++) lines.push(`缓存实现细节第 ${i + 1} 行：校验一致性与并发锁顺序。`);
+  lines.push('## 权限与安全');
+  for (let i = 0; i < 60; i++) lines.push(`安全审计第 ${i + 1} 行：符号链接拦截与只读约束。`);
+  lines.push('## 部署与运维');
+  for (let i = 0; i < 50; i++) lines.push(`部署步骤第 ${i + 1} 行：构建产物校验与发布流程。`);
+  const cursorLine = lines.length - 10; // 光标位于文末「部署与运维」章节附近
+
+  const res = buildContext({
+    currentDoc: { path: '/ws/arch.md', name: 'arch.md', doc: lines.join('\n'), cursorLine },
+    query: '请解释一下缓存失效策略是怎么保证一致性的？',
+    budget: { totalBudget: 2400, docBudget: 750 },
+  });
+
+  assert.ok(res.warnings.includes('doc_clipped'));
+  assert.equal(res.docMeta.clipped, true);
+  assert.equal(res.docMeta.hasOutline, true);
+  assert.ok(res.docMeta.matchedSections >= 1);
+  // 1) 包含完整大纲行号
+  assert.ok(res.ctxText.includes('【文档大纲（行号）】'));
+  assert.ok(res.ctxText.includes('## 缓存失效策略'));
+  assert.ok(res.ctxText.includes('## 部署与运维'));
+  // 2) 包含文末光标所在行号与原文
+  assert.ok(res.ctxText.includes(`${cursorLine}|`), `missing cursorLine ${cursorLine}`);
+  // 3) 包含中部提问命中的「缓存失效策略」章节原文
+  assert.ok(res.ctxText.includes('generation 代际键与 LRU 上限'));
+  // 4) 明确标注省略区段，防模型编造行号
+  assert.ok(res.ctxText.includes('省略第'));
+});
+
+test('buildContext 仅选区模式超预算时仍严格限定在选区范围内不泄露外部行', () => {
+  const lines = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 行：选区测试长文本内容用于触发预算窗口裁剪。`);
+  const res = buildContext({
+    currentDoc: { path: '/ws/s.md', name: 's.md', doc: lines.join('\n'), cursorLine: 80 },
+    selection: { onlySelection: true, fromLine: 60, toLine: 100, cursorLine: 80 },
+    budget: { totalBudget: 2000, docBudget: 260 },
+  });
+  assert.ok(res.warnings.includes('doc_clipped'));
+  assert.ok(res.ctxText.includes('80|'));
+  assert.ok(!res.ctxText.includes('59|'));
+  assert.ok(!res.ctxText.includes('101|'));
+});
+
+console.log('\nfuzzy patch anchor & partial recovery — ±3 行安全校准、重叠防护与部分应用提示');
+test('attachEditAnchors + applyEdits 在文档偏移 ±3 行内安全校准 REPLACE / DELETE / INSERT', () => {
+  const origDoc = [
+    '# 项目计划',
+    '背景介绍',
+    '## 目标',
+    '- 旧目标 A',
+    '- 待删条目 B',
+    '## 里程碑',
+    '- M1 完成',
+  ];
+  const { edits } = parseEdits([
+    'REPLACE 4-4',
+    '- 新目标 A+',
+    'DELETE 5-5',
+    'INSERT 7',
+    '- M2 启动',
+    'END',
+  ].join('\n'));
+  const anchored = attachEditAnchors(edits, origDoc, 1);
+
+  // 用户在文档顶部新增了 2 行（所有原行下移 +2 行）
+  const driftedDoc = ['<!-- banner -->', '', ...origDoc];
+  const res = applyEdits(driftedDoc, anchored, 1);
+  assert.deepEqual(res.errors, []);
+  assert.equal(res.relocated.length, 3);
+  assert.deepEqual(res.relocated.map((r) => r.delta), [2, 2, 2]);
+  assert.deepEqual(res.lines, [
+    '<!-- banner -->',
+    '',
+    '# 项目计划',
+    '背景介绍',
+    '## 目标',
+    '- 新目标 A+',
+    '## 里程碑',
+    '- M1 完成',
+    '- M2 启动',
+  ]);
+});
+
+test('applyEdits 对无锚点越界 REPLACE 在 ±3 行内通过标题/边界行精确恢复，超大越界与歧义严格拒绝', () => {
+  const doc = ['# 标题', '正文一', '## 总结', '尾声'];
+  // 模型行号漂移 +1 到第 4 行（原第 3 行是 ## 总结），超出范围但标题前缀唯一匹配
+  const oobDrift = applyEdits(doc, [{ op: 'REPLACE', start: 4, end: 5, lines: ['## 总结（更新）', '尾声已完善'] }], 1);
+  assert.deepEqual(oobDrift.errors, []);
+  assert.equal(oobDrift.relocated.length, 1);
+  assert.equal(oobDrift.relocated[0].delta, -1);
+  assert.deepEqual(oobDrift.lines, ['# 标题', '正文一', '## 总结（更新）', '尾声已完善']);
+
+  // 歧义场景：-1 与 +1 均存在相同内容，必须拒绝自动猜测、不破坏文档
+  const dupDoc = ['头', '- 重复项', '中间', '- 重复项', '尾'];
+  const amb = applyEdits(dupDoc, [{ op: 'DELETE', start: 3, end: 3, anchorLines: ['- 重复项'] }], 1);
+  assert.equal(amb.appliedCount, 0);
+  assert.equal(amb.errors.length, 1);
+  assert.ok(amb.errors[0].includes('多处相同'));
+  assert.deepEqual(amb.lines, dupDoc);
+});
+
+test('applyEdits 拦截重叠区间、处理同位置 INSERT+REPLACE，并在部分应用时给出友好恢复提示', () => {
+  const doc = ['行1', '行2', '行3', '行4'];
+  // 同位置 REPLACE 2-2 + INSERT 2 不互相错位
+  const sameLine = applyEdits(doc, [
+    { op: 'REPLACE', start: 2, end: 2, lines: ['行2-新'] },
+    { op: 'INSERT', start: 2, end: 2, lines: ['行2.5'] },
+  ], 1);
+  assert.deepEqual(sameLine.errors, []);
+  assert.deepEqual(sameLine.lines, ['行1', '行2-新', '行2.5', '行3', '行4']);
+
+  // 重叠区间：保留先者，跳过重叠冲突并生成 partial + recoveryHint
+  const overlap = applyEdits(doc, [
+    { op: 'REPLACE', start: 1, end: 3, lines: ['合并1-3'] },
+    { op: 'DELETE', start: 2, end: 4, lines: [] },
+  ], 1);
+  assert.equal(overlap.appliedCount, 1);
+  assert.equal(overlap.skippedCount, 1);
+  assert.equal(overlap.partial, true);
+  assert.ok(overlap.errors[0].includes('重叠'));
+  assert.ok(overlap.recoveryHint.includes('已安全应用 1/2 处改动'));
+  assert.deepEqual(overlap.lines, ['合并1-3', '行4']);
+
+  const failHint = buildPatchRecoveryHint({ appliedCount: 0, skippedCount: 1, totalCount: 1, errors: ['越界'] });
+  assert.equal(failHint.status, 'failed');
+  assert.ok(failHint.message.includes('⌘J'));
+});
+
+await asyncTest('runAgent 末轮部分有效补丁安全降级为 partial 模式，排版不变式仍严格拦错', async () => {
+  // 1) 普通润色任务：两轮都含 1 条有效 + 1 条越界 → 末轮安全返回 partial 而非丢失有效修改
+  let calls = 0;
+  agentIpc.aiChat = async () => {
+    calls++;
+    return {
+      content: 'REPLACE 1-1\n# 润色后标题\nREPLACE 88-88\n越界\nEND',
+      finish_reason: 'stop',
+      model: 'mock-m',
+      usage: { prompt_tokens: 20, completion_tokens: 10 },
+    };
+  };
+  const partialRes = await runAgent({
+    task: '润色标题',
+    actionId: 'polish',
+    docLines: ['# 旧标题', '正文'],
+    fromLine: 1,
+    toLine: 2,
+    isSelection: false,
+  });
+  assert.equal(calls, 2);
+  assert.equal(partialRes.mode, 'partial');
+  assert.equal(partialRes.edits, 1);
+  assert.equal(partialRes.skippedEdits, 1);
+  assert.equal(partialRes.text, '# 润色后标题\n正文');
+  assert.ok(partialRes.recoveryHint.includes('1/2'));
+
+  // 2) 排版整理任务：即便部分应用，只要改动了正文文字仍必须严格拒绝（安全护栏不可绕过）
+  agentIpc.aiChat = async () => ({
+    content: 'REPLACE 1-1\n# 被偷改的字\nREPLACE 88-88\n越界\nEND',
+    finish_reason: 'stop',
+    model: 'mock-m',
+    usage: { prompt_tokens: 20, completion_tokens: 10 },
+  });
+  await assert.rejects(
+    () => runAgent({
+      task: '排版整理',
+      actionId: 'layout',
+      docLines: ['# 原标题', '正文'],
+      fromLine: 1,
+      toLine: 2,
+      isSelection: false,
+    }),
+    /排版整理/,
+  );
+});
+
+console.log('\nexpanded query resolution & gating — 追问主语溯源与检索门控');
+test('resolveRetrievalQuery 支持堆叠前缀清洗、多跳指代溯源，且长自包含问题不过度拼接', () => {
+  assert.equal(resolveRetrievalQuery('结合知识库帮我查一下 发布流程', []), '发布流程');
+
+  // 三轮多跳追问：跳过中间纯代词追问，精准回溯到第 1 轮主题
+  const multiHop = resolveRetrievalQuery('举个例子', [
+    { role: 'user', content: 'Rust 的 OnceLock 和 LazyLock 有什么区别？' },
+    { role: 'assistant', content: 'OnceLock 需要显式初始化，LazyLock 自动延迟初始化。' },
+    { role: 'user', content: '那它线程安全吗？' },
+    { role: 'assistant', content: '两者都是 Sync + Send 线程安全的。' },
+  ]);
+  assert.ok(multiHop.includes('OnceLock') && multiHop.includes('LazyLock'), `got: ${multiHop}`);
+  assert.ok(multiHop.includes('举个例子'));
+  assert.ok(!multiHop.includes('线程安全'));
+
+  // 长自包含问题不引入无关旧主题（防止过度拼接噪声）
+  const independent = resolveRetrievalQuery('SQLite WAL 模式下并发写入锁超时怎么排查和调优？', [
+    { role: 'user', content: '昨天买的咖啡豆怎么冲泡更好喝' },
+    { role: 'assistant', content: '建议水温 92 度。' },
+  ]);
+  assert.ok(!independent.includes('咖啡豆'));
+  assert.ok(independent.includes('SQLite WAL'));
+});
+
+test('shouldSkipKnowledgeQuery 精准跳过确认/机械排版/单字噪声并保留显式知识查询', () => {
+  assert.equal(shouldSkipKnowledgeQuery('收到，谢谢！'), true);
+  assert.equal(shouldSkipKnowledgeQuery('got it 👍'), true);
+  assert.equal(shouldSkipKnowledgeQuery('统一标点并中英文加空格'), true);
+  assert.equal(shouldSkipKnowledgeQuery('统计字数'), true);
+  assert.equal(shouldSkipKnowledgeQuery('fix typos'), true);
+  assert.equal(shouldSkipKnowledgeQuery('?'), true);
+  assert.equal(shouldSkipKnowledgeQuery('参考知识库规范统一标点'), false);
+  assert.equal(shouldSkipKnowledgeQuery('帮我翻译这段术语表'), false);
 });
 
 console.log(`\n${passed} 项通过` + (process.exitCode ? '（有失败）' : ''));

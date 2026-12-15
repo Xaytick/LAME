@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-mode="light" data-scheme="ink">
+<html lang="zh-CN" data-mode="light" data-scheme="paper">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,53 +11,108 @@
 </head>
 <body class="booting">
   <svg class="sprite" aria-hidden="true">
-    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 2.75h7.2L19 8.55V21.25H6z" /><path d="M13 2.9v5.8h5.8" /></symbol>
-    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5h6l1.6 2H21V19H3z" /></symbol>
-    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></symbol>
+    <!-- Core file & navigation symbols (unified 1.55px geometric editorial stroke) -->
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3h7.1L18.5 7.9V21h-12z" /><path d="M13.4 3.2V8h4.9" /></symbol>
+    <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M6.5 3h7.1L18.5 7.9V21h-12z" /><path d="M13.4 3.2V8h4.9" /><path d="M12 11.5v5M9.5 14h5" /></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 6.5h5.8l1.7 2H20.5V19h-17z" /></symbol>
+    <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="M3.5 7h5.8l1.6 2H20l-1.8 9.5H4.3z" /><path d="M3.5 7v11.5" /></symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3.5 6.5h5.8l1.7 2H20.5V19h-17z" /><path d="M12 11.5v4.5M9.75 13.75h4.5" /></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.5 6.5L15 12l-5.5 5.5" /></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 6.5L15 12l-5.5 5.5" /></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6.5 9.5L12 15l5.5-5.5" /></symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5" /></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
-    <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="M3 7h6l1.6 2H20l-2 9H4z" /><path d="M3 7v11" /></symbol>
-    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" /><path d="M15.2 15.2L20 20" /></symbol>
     <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 6h10M4 12h16M4 18h12" /></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3v2.5M12 18.5V21M4.2 7.5l2.2 1.3M17.6 15.2l2.2 1.3M4.2 16.5l2.2-1.3M17.6 8.8l2.2-1.3" /></symbol>
-    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5 5l1.4 1.4M17.6 17.6L19 19M19 5l-1.4 1.4M6.4 17.6L5 19" /></symbol>
-    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 019.5 4 8.5 8.5 0 1020 14.5z" /></symbol>
-    <symbol id="i-split" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M9.2 4.5v15" /></symbol>
+    <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" /><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3" /></symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M7 9l5-4 5 4M7 15l5 4 5-4" /></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" /><path d="M19.5 4.5v4.2h-4.2" /></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 9V6.5a2.5 2.5 0 1 0-2.5 2.5H9zm6 0h2.5a2.5 2.5 0 1 0-2.5-2.5V9zm0 6v2.5a2.5 2.5 0 1 0 2.5-2.5H15zm-6 0H6.5a2.5 2.5 0 1 0 2.5 2.5V15zm0-6h6v6H9V9z" /></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8" /><path d="M12 2.8v2.2M12 19v2.2M2.8 12H5M19 12h2.2M5.5 5.5l1.6 1.6M16.9 16.9l1.6 1.6M18.5 5.5l-1.6 1.6M7.1 16.9l-1.6 1.6" /></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.8 14.4A7.8 7.8 0 0 1 9.6 4.2a8.2 8.2 0 1 0 10.2 10.2z" /></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M12 4.5v15" /></symbol>
+    <symbol id="i-split-v" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M3.5 12h17" /></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4" /></symbol>
-    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 6.5 12 6.5 21.5 12 21.5 12 18 17.5 12 17.5 2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.6" /></symbol>
-    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4" /><path d="M4.5 15v4.5h15V15" /></symbol>
-    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.8 12S6.3 6.8 12 6.8 21.2 12 21.2 12 17.7 17.2 12 17.2 2.8 12 2.8 12z" /><circle cx="12" cy="12" r="2.5" /></symbol>
+    <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M4.5 9V5.5a1 1 0 0 1 1-1H9M15 4.5h3.5a1 1 0 0 1 1 1V9M19.5 15v3.5a1 1 0 0 1-1 1H15M9 19.5H5.5a1 1 0 0 1-1-1V15" /></symbol>
+    <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M9 4.5V8a1 1 0 0 1-1 1H4.5M19.5 9H16a1 1 0 0 1-1-1V4.5M15 19.5V16a1 1 0 0 1 1-1h3.5M4.5 15H8a1 1 0 0 1 1 1v3.5" /></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 15V4.5M8 8.5l4-4 4 4" /><path d="M4.5 15v4.5h15V15" /></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.5v11M8 11.5l4 4 4-4" /><path d="M4.5 17v2.5h15V17" /></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></symbol>
     <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4.5h11L19.5 8v11.5h-15z" /><path d="M8.5 4.5v5h7v-5M8.5 19v-5.5h7V19" /></symbol>
-    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="18" cy="12" r="1.4" /></symbol>
-    <symbol id="i-brand" viewBox="0 0 24 24"><path d="M8.4 19.6Q2.7 12.6 4 3.6L12 9.6L20 3.6Q21.3 12.6 15.6 19.6" /><circle cx="12" cy="14.1" r="1.35" fill="#ff5a36" stroke="none" /><path d="M12 14.8V20.5" stroke="#ff5a36" /></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="18" cy="12" r="1.2" fill="currentColor" stroke="none" /></symbol>
+    <symbol id="i-brand" viewBox="0 0 24 24"><path d="M12 9.4 6.2 4.6c-.7-.5-1.5-.1-1.6.8-.5 4.8 2.4 10 7.1 14.3.2.2.4.2.6 0 4.7-4.3 7.6-9.5 7.1-14.3-.1-.9-.9-1.3-1.6-.8L12 9.4Z" /><path d="M12 15.2v4.6" /><path d="M12 11.1c.25 1.35.95 2.05 2.3 2.3-1.35.25-2.05.95-2.3 2.3-.25-1.35-.95-2.05-2.3-2.3 1.35-.25 2.05-.95 2.3-2.3Z" fill="currentColor" stroke="none" /></symbol>
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
     <symbol id="i-max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5" /></symbol>
-    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 3z" /><path d="M8 9.5h8M8 12.5h5" /></symbol>
-    <symbol id="i-attach" viewBox="0 0 24 24"><path d="M9 12.5l5-5a3 3 0 114.2 4.2l-7.5 7.5a5 5 0 01-7-7l8-8" /></symbol>
-    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-6z" /><path d="M11 14l5-5" /></symbol>
-    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14" /></symbol>
-    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5H5v11h3" /></symbol>
-    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7z" /><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" /></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4.5 5.5h15v10.5H9.2l-4.7 3z" /><path d="M8.5 9.5h7M8.5 12.5h4.5" /></symbol>
+    <symbol id="i-attach" viewBox="0 0 24 24"><path d="M9.5 12.5l4.8-4.8a2.8 2.8 0 1 1 4 4l-7.2 7.2a4.6 4.6 0 0 1-6.5-6.5l7.5-7.5" /></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4.5 11.5L19.5 4.5l-5.8 15-2.9-5.8z" /><path d="M10.8 13.7l4.7-4.7" /></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l1 13h9l1-13" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5" /></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5l1.6 4.4 4.4 1.6-4.4 1.6L12 15.5l-1.6-4.4L6 9.5l4.4-1.6z" /><path d="M18.2 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" /></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3.5l1.6 4.4 4.4 1.6-4.4 1.6L12 15.5l-1.6-4.4L6 9.5l4.4-1.6z" /><path d="M18.2 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" /></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M3.8 12h16.4M12 3.5c2.4 2.4 3.6 5.4 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.4-3.6-8.5s1.2-6.1 3.6-8.5z" /></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4.5h6l-.8 5.2 2.8 2.8v1.5H7v-1.5l2.8-2.8L9 4.5zM12 14v6" /></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M15.8 5.2l3 3L8.5 18.5H5.5v-3z" /><path d="M13.6 7.4l3 3" /></symbol>
+    <!-- Formatting symbols for Selection Toolbar -->
+    <symbol id="i-bold" viewBox="0 0 24 24"><path d="M7 5.5h6a3.5 3.5 0 0 1 0 7H7zm0 7h7a3.5 3.5 0 0 1 0 7H7z" stroke-width="1.9" /></symbol>
+    <symbol id="i-italic" viewBox="0 0 24 24"><path d="M10 5.5h7M7 18.5h7M14 5.5l-4 13" /></symbol>
+    <symbol id="i-strike" viewBox="0 0 24 24"><path d="M4.5 12h15M16 7.8c0-1.6-1.7-2.6-4-2.6s-4 1-4 2.5c0 1.4 1.1 2.1 3.2 2.6M8 16.2c0 1.6 1.8 2.6 4.2 2.6s3.8-1 3.8-2.5c0-1.1-.7-1.9-2-2.4" /></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.5 1.5" /><path d="M14 10a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5L12.5 16.5" /></symbol>
+    <symbol id="i-heading" viewBox="0 0 24 24"><path d="M6.5 5.5v13M17.5 5.5v13M6.5 12h11" /></symbol>
+    <symbol id="i-quote" viewBox="0 0 24 24"><path d="M10 8H6.5a2 2 0 0 0-2 2v3h4.5v-3H7.5c0-1 .8-2 2.5-2zm9.5 0H16a2 2 0 0 0-2 2v3h4.5v-3H17c0-1 .8-2 2.5-2z" /></symbol>
   </svg>
 
   <div id="app">
-    <!-- 标题栏：macOS 用系统红绿灯（左侧留白），Windows/Linux 用右侧自绘按钮 -->
+    <!-- 标题栏：macOS 左侧预留红绿灯位，Windows/Linux 右侧自绘窗口按钮 -->
     <header id="titlebar" data-tauri-drag-region>
-      <div class="tb-brand" data-tauri-drag-region>
-        <svg class="logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
+      <div class="tb-left">
+        <div class="tb-brand" data-tauri-drag-region>
+          <svg class="logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
+        </div>
+        <button class="icon-btn" id="btn-sidebar" title="切换侧栏 (⇧⌘B)" data-i18n="tb.sidebar" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-sidebar" /></svg>
+        </button>
       </div>
-      <div id="tabstrip" class="tabstrip"></div>
+
+      <div class="tb-tabs-wrap" data-tauri-drag-region>
+        <div id="tabstrip" class="tabstrip"></div>
+        <button class="icon-btn tab-new-btn" id="tab-new" title="新建标签 (⌘N)" data-i18n="tb.newTab" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-plus" /></svg>
+        </button>
+      </div>
+
       <div class="tb-actions">
-        <button class="icon-btn" id="btn-new" title="新建 (⌘N)" data-i18n="tb.new" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-plus" /></svg></button>
-        <button class="icon-btn" id="btn-open" title="打开文件 (⌘O)" data-i18n="tb.open" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-file" /></svg></button>
-        <button class="icon-btn" id="btn-folder" title="打开文件夹" data-i18n="tb.folder" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-folder" /></svg></button>
+        <div class="tb-segmented mode-seg" role="group" aria-label="View Mode">
+          <button class="icon-btn mode-btn" id="mode-editor" data-mode="editor" title="源码" data-i18n="tb.editor" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-code" /></svg></button>
+          <button class="icon-btn mode-btn" id="mode-split" data-mode="split" title="分屏" data-i18n="tb.split" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-split" /></svg></button>
+          <button class="icon-btn mode-btn" id="mode-preview" data-mode="preview" title="预览" data-i18n="tb.preview" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-eye" /></svg></button>
+        </div>
+        <button class="icon-btn" id="btn-split-dir" title="切换分屏方向 (⌘\)" data-i18n="tb.splitDir" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-split-v" /></svg>
+        </button>
         <span class="tb-sep"></span>
-        <button class="icon-btn" id="btn-mode-editor" title="源码" data-i18n="tb.editor" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-code" /></svg></button>
-        <button class="icon-btn" id="btn-mode-split" title="分屏" data-i18n="tb.split" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-split" /></svg></button>
-        <button class="icon-btn" id="btn-mode-preview" title="预览" data-i18n="tb.preview" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-eye" /></svg></button>
-        <span class="tb-sep"></span>
-        <button class="icon-btn" id="btn-chat" title="Agent 对话 (⌘L)" data-i18n="tb.chat" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-chat" /></svg></button>
-        <button class="icon-btn" id="btn-menu" title="更多" data-i18n="tb.more" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-more" /></svg></button>
+        <button class="cmd-pill" id="btn-cmd-palette" title="命令面板 (⇧⌘P)" data-i18n="tb.cmdPalette" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-search" /></svg>
+          <kbd>⇧⌘P</kbd>
+        </button>
+        <button class="icon-btn" id="btn-theme-toggle" title="切换明暗主题" data-i18n="tb.themeToggle" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-moon" /></svg>
+        </button>
+        <button class="icon-btn" id="btn-zen" title="专注模式 (⇧⌘↵)" data-i18n="tb.zen" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-maximize" /></svg>
+        </button>
+        <button class="icon-btn" id="btn-chat" title="Agent 对话 (⌘L)" data-i18n="tb.chat" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
+        </button>
+        <button class="icon-btn" id="btn-menu" title="更多" data-i18n="tb.more" data-i18n-attr="title">
+          <svg viewBox="0 0 24 24"><use href="#i-more" /></svg>
+        </button>
       </div>
+
       <div class="win-controls" id="win-controls">
         <button data-win="minimize" title="最小化" data-i18n="tb.minimize" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-minus" /></svg></button>
         <button data-win="toggle-maximize" title="最大化" data-i18n="tb.maximize" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-max" /></svg></button>
@@ -68,35 +123,52 @@
     <div id="body">
       <aside id="sidebar">
         <div class="side-tabs" role="tablist">
-          <button class="side-tab active" data-pane="files" title="文件" data-i18n="side.files" data-i18n-attr="title">文件</button>
-          <button class="side-tab" data-pane="outline" title="大纲" data-i18n="side.outline" data-i18n-attr="title">大纲</button>
-          <button class="side-tab" data-pane="search" title="搜索" data-i18n="side.search" data-i18n-attr="title">搜索</button>
-          <button class="side-tab" data-pane="knowledge" title="知识库" data-i18n="side.knowledge" data-i18n-attr="title">知识库</button>
+          <button class="side-tab active" data-pane="files" title="文件" data-i18n="side.files">文件</button>
+          <button class="side-tab" data-pane="outline" title="大纲" data-i18n="side.outline">大纲</button>
+          <button class="side-tab" data-pane="search" title="搜索" data-i18n="side.search">搜索</button>
+          <button class="side-tab" data-pane="knowledge" title="知识库" data-i18n="side.knowledge">知识库</button>
         </div>
         <div class="side-body">
           <div class="pane active" data-pane="files">
             <div class="pane-head">
-              <span id="workspace-name" class="pane-title" data-i18n="side.noFolder">未打开文件夹</span>
-              <button class="mini-btn" id="btn-tree-refresh" title="刷新" data-i18n="side.refresh" data-i18n-attr="title">⟳</button>
+              <span id="workspace-name" class="pane-title">未打开文件夹</span>
+              <div id="tree-toolbar" class="tree-toolbar">
+                <button class="mini-btn" id="btn-tree-new-file" title="新建文件" data-i18n="tree.newFile" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-file-plus" /></svg></button>
+                <button class="mini-btn" id="btn-tree-new-folder" title="新建文件夹" data-i18n="tree.newFolder" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-folder-plus" /></svg></button>
+                <button class="mini-btn" id="btn-tree-locate" title="定位当前文件" data-i18n="tree.locateActive" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-crosshair" /></svg></button>
+                <button class="mini-btn" id="btn-tree-collapse" title="全部折叠" data-i18n="tree.collapseAll" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-collapse" /></svg></button>
+                <button class="mini-btn" id="btn-tree-hidden" title="显示隐藏文件" data-i18n="tree.showHidden" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-eye" /></svg></button>
+                <button class="mini-btn" id="btn-tree-refresh" title="刷新" data-i18n="side.refresh" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-refresh" /></svg></button>
+              </div>
+            </div>
+            <div class="tree-filter-wrap">
+              <svg class="tree-filter-ico" viewBox="0 0 24 24"><use href="#i-search" /></svg>
+              <input id="tree-filter-input" type="search" placeholder="筛选文件…" data-i18n="tree.filterPlaceholder" data-i18n-attr="placeholder" spellcheck="false" />
             </div>
             <div id="tree" class="tree"></div>
           </div>
+
           <div class="pane" data-pane="outline">
             <div class="pane-head"><span class="pane-title" data-i18n="side.outline">大纲</span></div>
             <div id="outline" class="outline"></div>
           </div>
+
           <div class="pane" data-pane="search">
             <div class="pane-head"><span class="pane-title" data-i18n="side.workspaceSearch">工作区搜索</span></div>
             <div class="search-bar">
               <input id="search-input" type="search" placeholder="搜索内容…" data-i18n="side.searchPlaceholder" data-i18n-attr="placeholder" spellcheck="false" />
-              <label class="chk" title="区分大小写" data-i18n="side.caseSensitive" data-i18n-attr="title"><input type="checkbox" id="search-case" />Aa</label>
+              <label class="chk" title="区分大小写" data-i18n="side.caseSensitive" data-i18n-attr="title"><input type="checkbox" id="search-case" /><span>Aa</span></label>
+              <label class="chk" title="正则" data-i18n="search.regex" data-i18n-attr="title"><input type="checkbox" id="search-regex" /><span>.*</span></label>
+              <label class="chk" title="搜索全部文本文件（默认仅 Markdown / TXT）" data-i18n="search.allFilesTip" data-i18n-attr="title"><input type="checkbox" id="search-all-files" /><span data-i18n="search.allFiles">*.*</span></label>
             </div>
+            <div id="search-summary" class="search-summary hidden"></div>
             <div id="search-results" class="search-results"></div>
           </div>
+
           <div class="pane" data-pane="knowledge">
             <div class="pane-head">
               <span class="pane-title" data-i18n="kb.title">知识库</span>
-              <button class="mini-btn" id="kb-new" title="新建知识库" data-i18n="kb.new" data-i18n-attr="title">+</button>
+              <button class="mini-btn" id="kb-new" title="新建知识库" data-i18n="kb.new" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-plus" /></svg></button>
             </div>
             <div id="kb-panel" class="kb-panel"></div>
           </div>
@@ -106,94 +178,144 @@
       <div id="splitter-side" class="splitter vertical"></div>
 
       <main id="workspace">
-        <div id="editor-pane">
-          <div id="editor-host">
-            <div class="ed-bg-layer" aria-hidden="true"></div>
-            <textarea id="editor" spellcheck="false"></textarea>
-          </div>
-          <div id="empty-state" class="empty-state">
-            <svg class="empty-logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
-            <div class="empty-title">LAME</div>
-            <div class="empty-sub" data-i18n="empty.tagline">轻量 · 跨平台 · Markdown</div>
-            <div class="empty-actions">
-              <button class="btn" id="empty-new" data-i18n="empty.new">新建文档 <kbd>⌘N</kbd></button>
-              <button class="btn ghost" id="empty-open" data-i18n="empty.open">打开文件 <kbd>⌘O</kbd></button>
-              <button class="btn ghost" id="empty-folder" data-i18n="empty.folder">打开文件夹</button>
+        <div id="doc-breadcrumb" class="doc-breadcrumb hidden"></div>
+        <div id="workspace-panes">
+          <div id="editor-pane">
+            <div id="editor-host">
+              <div class="ed-bg-layer" aria-hidden="true"></div>
+              <textarea id="editor" spellcheck="false"></textarea>
             </div>
-            <div id="recent-list" class="recent-list"></div>
+
+            <!-- 文档内浮层查找替换（置于编辑区右上角，不遮挡标题栏） -->
+            <div id="findbar" class="findbar hidden">
+              <div class="find-row">
+                <button class="mini-btn find-toggle" id="find-toggle-replace" title="切换替换" data-i18n="find.toggleReplace" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-chevron-right" /></svg></button>
+                <input id="find-input" type="text" placeholder="查找" data-i18n="find.find" data-i18n-attr="placeholder" spellcheck="false" />
+                <button class="mini-btn find-opt" id="find-case" title="区分大小写" data-i18n="find.case" data-i18n-attr="title">Aa</button>
+                <button class="mini-btn find-opt" id="find-regex" title="正则" data-i18n="find.regex" data-i18n-attr="title">.*</button>
+                <span id="find-count" class="find-count"></span>
+                <button class="mini-btn" id="find-prev" title="上一个 (⇧↵)" data-i18n="find.prev" data-i18n-attr="title">↑</button>
+                <button class="mini-btn" id="find-next" title="下一个 (↵)" data-i18n="find.next" data-i18n-attr="title">↓</button>
+                <button class="mini-btn" id="find-close" title="关闭 (Esc)" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
+              </div>
+              <div id="find-replace-row" class="find-replace-row hidden">
+                <input id="replace-input" type="text" placeholder="替换为…" data-i18n="find.replacePlaceholder" data-i18n-attr="placeholder" spellcheck="false" />
+                <button class="mini-btn" id="replace-one" title="替换" data-i18n="find.replaceOne">替换</button>
+                <button class="mini-btn" id="replace-all" title="全部替换" data-i18n="find.replaceAll">全部替换</button>
+              </div>
+            </div>
+
+            <div id="empty-state" class="empty-state">
+              <div class="empty-emblem">
+                <svg class="empty-logo" viewBox="0 0 24 24"><use href="#i-brand" /></svg>
+              </div>
+              <div class="empty-title">LAME</div>
+              <div class="empty-sub" data-i18n="empty.tagline">轻量 · 跨平台 · Markdown</div>
+              <div class="empty-actions">
+                <button class="btn" id="empty-new"><span data-i18n="empty.new">新建文档</span> <kbd>⌘N</kbd></button>
+                <button class="btn ghost" id="empty-open"><span data-i18n="empty.open">打开文件</span> <kbd>⌘O</kbd></button>
+                <button class="btn ghost" id="empty-folder"><span data-i18n="empty.folder">打开文件夹</span></button>
+                <button class="btn ghost" id="empty-welcome"><span data-i18n="empty.welcome">查看使用说明</span></button>
+              </div>
+              <div id="recent-list" class="recent-list"></div>
+              <div class="empty-shortcuts" aria-hidden="true">
+                <span><kbd>⌘N</kbd> <em data-i18n="empty.hintNew">新建</em></span>
+                <span><kbd>⌘P</kbd> <em data-i18n="empty.hintOpen">快速打开</em></span>
+                <span><kbd>⇧⌘P</kbd> <em data-i18n="empty.hintCmd">命令面板</em></span>
+                <span><kbd>⌘L</kbd> <em data-i18n="empty.hintAgent">Agent 对话</em></span>
+              </div>
+            </div>
           </div>
+
+          <div id="splitter-main" class="splitter horizontal"></div>
+
+          <section id="preview-pane">
+            <div id="preview-scroll">
+              <div class="ed-bg-layer" aria-hidden="true"></div>
+              <article id="preview" class="markdown-body"></article>
+            </div>
+          </section>
         </div>
-
-        <div id="splitter-main" class="splitter horizontal"></div>
-
-        <section id="preview-pane">
-          <div id="preview-scroll">
-            <div class="ed-bg-layer" aria-hidden="true"></div>
-            <article id="preview" class="markdown-body"></article>
-          </div>
-        </section>
       </main>
 
       <div id="splitter-chat" class="splitter vertical chat-splitter hidden"></div>
 
-      <aside id="chat-panel" class="hidden" aria-label="Agent 对话">
+      <aside id="chat-panel" class="hidden" aria-label="Agent">
         <header class="chat-head">
-          <div class="chat-head-title">
-            <svg viewBox="0 0 24 24"><use href="#i-spark" /></svg>
-            <span>Agent</span>
+          <div class="chat-head-left">
+            <div class="chat-head-title">
+              <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
+              <span>Agent</span>
+            </div>
+            <button class="chat-session-pill" id="chat-session-pill" title="展开/收起会话列表" data-i18n="chat.toggleSessions" data-i18n-attr="title" aria-expanded="false">
+              <span class="csp-title">会话</span>
+              <span class="csp-count"></span>
+              <svg class="csp-chev" viewBox="0 0 24 24"><use href="#i-chevron-down" /></svg>
+            </button>
           </div>
           <div class="chat-head-actions">
-            <button class="mini-btn" id="chat-new" title="新建会话"><svg viewBox="0 0 24 24"><use href="#i-plus" /></svg></button>
-            <button class="mini-btn" id="chat-templates" title="聊天问题模板">模板</button>
-            <button class="mini-btn" id="chat-edit" title="编辑模板">编辑</button>
-            <button class="mini-btn" id="chat-skills" title="Skills">技能</button>
-            <button class="mini-btn" id="chat-close" title="收起 (⌘L)"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
+            <button class="mini-btn" id="chat-new" title="新会话" data-i18n="chat.newSession" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-plus" /></svg></button>
+            <button class="mini-btn" id="chat-templates" title="聊天问题模板" data-i18n="chat.templates">模板</button>
+            <button class="mini-btn" id="chat-edit" title="编辑模板" data-i18n="chat.editTemplate">编辑</button>
+            <button class="mini-btn" id="chat-skills" title="管理与切换技能" data-i18n="chat.skill">技能</button>
+            <button class="mini-btn" id="chat-close" title="收起 (⌘L)" data-i18n="chat.closeTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
           </div>
         </header>
 
-        <div class="chat-session-bar">
-          <span class="chat-session-label">会话</span>
-          <div class="chat-session-actions">
-            <button class="mini-btn" id="chat-search-session" title="搜索会话">搜索</button>
-            <button class="mini-btn" id="chat-export" title="导出当前会话">导出</button>
-            <button class="mini-btn" id="chat-clear" title="清空当前会话">清空</button>
-            <button class="mini-btn" id="chat-sessions-toggle" title="展开/收起会话列表">⌄</button>
-          </div>
-        </div>
-        <div id="chat-sessions" class="chat-sessions"></div>
-
-        <div id="chat-messages" class="chat-messages">
-          <div class="chat-empty" id="chat-empty">
-            <svg viewBox="0 0 24 24"><use href="#i-spark" /></svg>
-            <div class="chat-empty-title">和 Agent 一起编辑</div>
-            <div class="chat-empty-sub">问问题、粘贴选区，或拖入文件与图片。回复可一键写回编辑器。</div>
-            <div class="chat-empty-actions">
-              <button class="btn ghost" data-edit-template="polish">润色当前选区</button>
-              <button class="btn ghost" data-template="explain">解释这段代码</button>
-              <button class="btn ghost" data-edit-template="layout">整理排版</button>
+        <div id="chat-sessions-drawer" class="chat-sessions-drawer collapsed">
+          <div class="chat-session-bar">
+            <div class="chat-session-filter-wrap">
+              <svg viewBox="0 0 24 24"><use href="#i-search" /></svg>
+              <input id="chat-session-filter" type="search" placeholder="筛选会话…" data-i18n="chat.sessionFilter" data-i18n-attr="placeholder" spellcheck="false" />
+            </div>
+            <div class="chat-session-actions">
+              <button class="mini-btn" id="chat-export" title="导出当前会话" data-i18n="chat.exportSession">导出</button>
+              <button class="mini-btn" id="chat-clear" title="清空当前会话" data-i18n="chat.clearSession">清空</button>
+              <button class="mini-btn collapsed" id="chat-sessions-toggle" title="展开/收起会话列表" data-i18n="chat.toggleSessions" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-chevron-down" /></svg></button>
             </div>
           </div>
+          <div id="chat-sessions" class="chat-sessions collapsed"></div>
+        </div>
+
+        <div class="chat-messages-wrap">
+          <div id="chat-messages" class="chat-messages">
+            <div class="chat-empty" id="chat-empty">
+              <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
+              <div class="chat-empty-title" data-i18n="chat.emptyTitle">和 Agent 一起编辑</div>
+              <div class="chat-empty-sub" data-i18n="chat.emptySub">问问题、粘贴选区，或拖入文件与图片。回复可一键写回编辑器。</div>
+              <div class="chat-empty-actions">
+                <button class="btn ghost" data-edit-template="polish" data-i18n="chat.starterPolish">润色当前选区</button>
+                <button class="btn ghost" data-template="explain" data-i18n="tpl.explain">解释这段代码</button>
+                <button class="btn ghost" data-edit-template="layout" data-i18n="chat.starterLayout">整理排版</button>
+              </div>
+            </div>
+          </div>
+          <button id="chat-jump-bottom" class="chat-jump-bottom hidden" type="button">
+            <svg viewBox="0 0 24 24"><use href="#i-arrow-down" /></svg>
+            <span data-i18n="chat.jumpBottom">回到底部</span>
+          </button>
         </div>
 
         <div class="chat-compose">
-          <div class="chat-context-row">
-            <button class="chat-chip" id="chat-context-btn" title="切换是否携带当前文档上下文">上下文：当前文档</button>
-            <button class="chat-chip" id="chat-kb-btn" title="选择只读本地知识库">知识库：关闭</button>
-            <button class="chat-chip" id="chat-skill-chip" title="当前使用的 skill">无技能</button>
-            <button class="chat-chip" id="chat-web-btn" title="联网搜索：写作或查证事实时自动联网检索并标注来源">🌐 联网搜索</button>
-          </div>
-          <div id="chat-attachments" class="chat-attachments"></div>
-          <div class="chat-input-wrap">
-            <textarea id="chat-input" rows="3" placeholder="问点什么…  ⌘↵ 发送" spellcheck="false"></textarea>
-          </div>
-          <div class="chat-model-row">
-            <span>模型</span>
-            <select id="chat-model" title="选择已配置的模型"></select>
-          </div>
-          <div class="chat-compose-actions">
-            <button class="mini-btn" id="chat-attach" title="添加文件或图片"><svg viewBox="0 0 24 24"><use href="#i-attach" /></svg></button>
-            <span class="chat-hint" id="chat-hint">⌘↵ 发送</span>
-            <button class="btn" id="chat-send"><svg viewBox="0 0 24 24"><use href="#i-send" /></svg> 发送</button>
+          <div class="chat-composer-card">
+            <div class="chat-context-row">
+              <button class="chat-chip" id="chat-context-btn" title="切换是否携带当前文档上下文" data-i18n="chat.contextBtnTip" data-i18n-attr="title">上下文：当前文档</button>
+              <button class="chat-chip" id="chat-kb-btn" title="选择只读本地知识库" data-i18n="chat.kbHint" data-i18n-attr="title">知识库：关闭</button>
+              <button class="chat-chip" id="chat-skill-chip" title="当前使用的技能" data-i18n="chat.skillChipTip" data-i18n-attr="title">无技能</button>
+              <button class="chat-chip" id="chat-web-btn" title="联网搜索" data-i18n="chat.webSearchHint" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-globe" /></svg><span data-i18n="chat.webSearch">联网搜索</span></button>
+            </div>
+            <div id="chat-attachments" class="chat-attachments"></div>
+            <div class="chat-input-wrap">
+              <textarea id="chat-input" rows="2" placeholder="问点什么…  ⌘↵ 发送" data-i18n="chat.inputPlaceholder" data-i18n-attr="placeholder" spellcheck="false"></textarea>
+            </div>
+            <div class="chat-compose-actions">
+              <button class="mini-btn" id="chat-attach" title="添加文件或图片" data-i18n="chat.attachTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-attach" /></svg></button>
+              <div class="chat-model-row">
+                <select id="chat-model" title="选择已配置的模型" data-i18n="chat.modelSelectTip" data-i18n-attr="title"></select>
+              </div>
+              <span class="chat-hint" id="chat-hint" data-i18n="chat.sendShortcut">⌘↵ 发送</span>
+              <button class="btn chat-send-btn" id="chat-send"><svg viewBox="0 0 24 24"><use href="#i-send" /></svg><span data-i18n="send">发送</span></button>
+            </div>
           </div>
         </div>
       </aside>
@@ -202,35 +324,36 @@
     <footer id="statusbar">
       <div class="sb-left">
         <span id="sb-path" class="sb-item">未命名</span>
-        <span id="sb-dirty" class="sb-item dirty hidden">● 未保存</span>
+        <span id="sb-dirty" class="sb-item dirty hidden" data-i18n="status.dirty">● 未保存</span>
+        <span id="sb-saved" class="sb-item saved hidden" data-i18n="status.autoSaved">✓ 已自动保存</span>
       </div>
       <div class="sb-right">
-        <span id="sb-words" class="sb-item">0 字</span>
-        <span id="sb-cursor" class="sb-item">行 1, 列 1</span>
-        <button class="sb-btn" id="sb-chat" title="Agent 对话 (⌘L)">Agent</button>
-        <button class="sb-btn" id="sb-wrap" title="自动换行">换行</button>
-        <button class="sb-btn" id="sb-split-dir" title="切换分屏方向">左右</button>
-        <button class="sb-btn" id="sb-sidebar" title="侧边栏">侧栏</button>
+        <button class="sb-btn sb-stat" id="sb-words" title="文档统计" data-i18n="stats.title" data-i18n-attr="title">0 字</button>
+        <button class="sb-btn sb-stat" id="sb-cursor" title="跳转到行 (Ctrl+G)" data-i18n="status.cursorTitle" data-i18n-attr="title">行 1, 列 1</button>
+        <span class="sb-sep"></span>
+        <button class="sb-btn" id="sb-autosave" title="自动保存" data-i18n="set.autoSave" data-i18n-attr="title">自动保存</button>
+        <button class="sb-btn" id="sb-wrap" title="自动换行" data-i18n="status.wrap">换行</button>
+        <button class="sb-btn" id="sb-split-dir" title="切换分屏方向" data-i18n="tb.splitDir" data-i18n-attr="title">左右</button>
       </div>
     </footer>
   </div>
 
-  <!-- 文档内查找替换 -->
-  <div id="findbar" class="findbar hidden">
-    <input id="find-input" type="text" placeholder="查找" spellcheck="false" />
-    <span id="find-count" class="find-count"></span>
-    <input id="replace-input" type="text" placeholder="替换为" spellcheck="false" />
-    <button class="mini-btn" id="find-prev" title="上一个 (⇧↵)">↑</button>
-    <button class="mini-btn" id="find-next" title="下一个 (↵)">↓</button>
-    <button class="mini-btn" id="find-replace" title="替换">替换</button>
-    <button class="mini-btn" id="find-replace-all" title="全部替换">全部</button>
-    <button class="mini-btn" id="find-close" title="关闭 (Esc)">✕</button>
-  </div>
+  <!-- 专注模式退出按钮 -->
+  <button id="zen-exit-btn" class="zen-exit-btn" type="button">
+    <svg viewBox="0 0 24 24"><use href="#i-minimize" /></svg>
+    <span data-i18n="zen.exit">退出专注模式 (⇧⌘↵)</span>
+  </button>
 
-  <!-- 快速打开 -->
+  <!-- 选区悬浮格式化与 AI 快捷栏 -->
+  <div id="selection-toolbar" class="selection-toolbar hidden" role="toolbar"></div>
+
+  <!-- 文档统计浮层 -->
+  <div id="stats-popover" class="stats-popover hidden"></div>
+
+  <!-- 统一命令面板 / 快速打开 -->
   <div id="quickopen" class="overlay hidden">
     <div class="quickopen-box">
-      <input id="quickopen-input" type="text" placeholder="按文件名跳转…" spellcheck="false" />
+      <input id="quickopen-input" type="text" placeholder="搜索文件，或输入 > 命令、@ 大纲、: 行号…" data-i18n="cmd.placeholder" data-i18n-attr="placeholder" spellcheck="false" />
       <div id="quickopen-list" class="quickopen-list"></div>
     </div>
   </div>
@@ -239,16 +362,16 @@
   <div id="settings" class="overlay hidden">
     <div class="settings-box">
       <header class="settings-head">
-        <h2>设置</h2>
-        <button class="mini-btn" id="settings-close">✕</button>
+        <h2 data-i18n="set.title">设置</h2>
+        <button class="mini-btn" id="settings-close" title="关闭" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
       </header>
       <div class="settings-main">
         <nav class="settings-nav" id="settings-nav" aria-label="设置分区"></nav>
         <div class="settings-body" id="settings-body"></div>
       </div>
       <footer class="settings-foot">
-        <button class="btn ghost" id="settings-reset">恢复默认</button>
-        <span class="settings-hint">改动即时生效并保存在本地</span>
+        <button class="btn ghost" id="settings-reset" data-i18n="set.reset">恢复默认</button>
+        <span class="settings-hint" data-i18n="set.liveHint">改动即时生效并保存在本地</span>
       </footer>
     </div>
   </div>
@@ -258,38 +381,38 @@
     <div class="ai-box skills-box">
       <header class="ai-head">
         <div class="ai-title">
-          <svg viewBox="0 0 24 24" class="ai-spark"><path d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7z" /></svg>
-          管理技能
+          <svg viewBox="0 0 24 24" class="ai-spark"><use href="#i-sparkles" /></svg>
+          <span data-i18n="skills.title">管理技能</span>
         </div>
         <span class="ai-scope" id="skills-count"></span>
-        <button class="mini-btn" id="skills-close" title="关闭 (Esc)">✕</button>
+        <button class="mini-btn" id="skills-close" title="关闭 (Esc)" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
       </header>
-      <div class="ai-source">技能是可复用的提示词片段。用 <code>/技能名</code> 单次调用，或在 Agent 面板里持续启用。</div>
+      <div class="ai-source" data-i18n="skills.intro">技能是可复用的提示词片段。用 /技能名 单次调用，或在 Agent 面板里持续启用。</div>
       <div class="skills-body">
         <div class="skills-list" id="skills-list"></div>
         <div class="skills-editor" id="skills-editor">
-          <div class="skills-editor-empty" id="skills-editor-empty">从左侧选择一个技能进行编辑，或点「新建技能」。</div>
+          <div class="skills-editor-empty" id="skills-editor-empty" data-i18n="skills.emptySelect">从左侧选择一个技能进行编辑，或点「新建技能」。</div>
           <div id="skills-editor-form" class="hidden">
-            <label>名称<input type="text" id="skill-name" maxlength="40" placeholder="例如：技术写作" /></label>
-            <label>描述<input type="text" id="skill-desc" maxlength="120" placeholder="一句话说明何时使用" /></label>
-            <label>正文（SKILL.md 内容）<textarea id="skill-prompt" rows="10" spellcheck="false" placeholder="---&#10;name: 技术写作&#10;description: 强调准确性&#10;---&#10;&#10;以资深技术写作者身份回答……"></textarea></label>
+            <label><span data-i18n="skills.fieldName">名称</span><input type="text" id="skill-name" maxlength="40" placeholder="例如：技术写作" data-i18n="skills.namePlaceholder" data-i18n-attr="placeholder" /></label>
+            <label><span data-i18n="skills.fieldDesc">描述</span><input type="text" id="skill-desc" maxlength="120" placeholder="一句话说明何时使用" data-i18n="skills.descPlaceholder" data-i18n-attr="placeholder" /></label>
+            <label><span data-i18n="skills.fieldBody">正文（SKILL.md 内容）</span><textarea id="skill-prompt" rows="10" spellcheck="false" placeholder="---&#10;name: 技术写作&#10;description: 强调准确性&#10;---&#10;&#10;以资深技术写作者身份回答……"></textarea></label>
             <div class="skills-form-msg" id="skills-form-msg"></div>
             <div class="skills-form-actions">
-              <button class="btn ghost" id="skill-delete">删除</button>
-              <button class="btn ghost" id="skill-export">导出 .md</button>
+              <button class="btn ghost" id="skill-delete" data-i18n="delete">删除</button>
+              <button class="btn ghost" id="skill-export" data-i18n="skills.exportMd">导出 .md</button>
               <span class="spacer"></span>
-              <button class="btn ghost" id="skill-cancel">取消</button>
-              <button class="btn success" id="skill-save">保存技能</button>
+              <button class="btn ghost" id="skill-cancel" data-i18n="cancel">取消</button>
+              <button class="btn success" id="skill-save" data-i18n="skills.saveBtn">保存技能</button>
             </div>
           </div>
         </div>
       </div>
       <footer class="ai-foot">
-        <span class="ai-meta">支持 WorkBuddy 风格的 SKILL.md（frontmatter + 正文）</span>
+        <span class="ai-meta" data-i18n="skills.meta">支持 WorkBuddy 风格的 SKILL.md（frontmatter + 正文）</span>
         <div class="ai-foot-actions">
-          <button class="btn ghost" id="skill-paste">粘贴 SKILL.md</button>
-          <button class="btn" id="skill-import">导入文件…</button>
-          <button class="btn success" id="skill-new">新建技能</button>
+          <button class="btn ghost" id="skill-paste" data-i18n="skills.pasteBtn">粘贴 SKILL.md</button>
+          <button class="btn" id="skill-import" data-i18n="skills.importBtn">导入文件…</button>
+          <button class="btn success" id="skill-new" data-i18n="skills.newBtn">新建技能</button>
         </div>
       </footer>
     </div>
@@ -300,13 +423,13 @@
     <div class="ai-box">
       <header class="ai-head">
         <div class="ai-title">
-          <svg viewBox="0 0 24 24" class="ai-spark"><path d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7z" /></svg>
-          确认修改文档
+          <svg viewBox="0 0 24 24" class="ai-spark"><use href="#i-sparkles" /></svg>
+          <span data-i18n="apply.title">确认修改文档</span>
         </div>
         <span id="apply-scope" class="ai-scope"></span>
-        <button class="mini-btn" id="apply-close" title="关闭">✕</button>
+        <button class="mini-btn" id="apply-close" title="关闭" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
       </header>
-      <div class="ai-source">以下是文档修改前后的差异。勾选要接受的改动，确认后才会写入文档。</div>
+      <div class="ai-source" data-i18n="apply.intro">以下是文档修改前后的差异。勾选要接受的改动，确认后才会写入文档。</div>
       <div id="apply-warning" class="apply-warning hidden"></div>
       <div class="ai-body">
         <div id="apply-diff" class="ai-diff"></div>
@@ -314,9 +437,9 @@
       <footer class="ai-foot">
         <span class="ai-meta" id="apply-meta"></span>
         <div class="ai-foot-actions">
-          <button class="btn ghost" id="apply-cancel">取消</button>
-          <button class="btn ghost hidden" id="apply-all">全部应用</button>
-          <button class="btn success" id="apply-accept">同意修改</button>
+          <button class="btn ghost" id="apply-cancel" data-i18n="cancel">取消</button>
+          <button class="btn ghost hidden" id="apply-all" data-i18n="apply.allBtn">全部应用</button>
+          <button class="btn success" id="apply-accept" data-i18n="apply.acceptBtn">同意修改</button>
         </div>
       </footer>
     </div>
@@ -328,7 +451,7 @@
       <header class="ai-head">
         <div class="ai-title" data-i18n="hist.title">编辑历史</div>
         <span id="history-scope" class="ai-scope"></span>
-        <button class="mini-btn" id="history-close" title="关闭 (Esc)">✕</button>
+        <button class="mini-btn" id="history-close" title="关闭 (Esc)" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
       </header>
       <div class="ai-source" id="history-hint" data-i18n="hist.hint"></div>
       <div class="history-body">
@@ -352,11 +475,11 @@
     <div class="ai-box">
       <header class="ai-head">
         <div class="ai-title">
-          <svg viewBox="0 0 24 24" class="ai-spark"><path d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7z" /><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z" /></svg>
-          Agent 编辑
+          <svg viewBox="0 0 24 24" class="ai-spark"><use href="#i-sparkles" /></svg>
+          <span data-i18n="ai.title">Agent 编辑</span>
         </div>
         <span id="ai-scope" class="ai-scope"></span>
-        <button class="mini-btn" id="ai-close" title="关闭 (Esc)">✕</button>
+        <button class="mini-btn" id="ai-close" title="关闭 (Esc)" data-i18n="find.close" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
       </header>
 
       <div class="ai-source" id="ai-source"></div>
@@ -366,7 +489,7 @@
       <div class="ai-params" id="ai-params"></div>
 
       <div class="ai-body">
-        <div class="ai-hint" id="ai-hint">
+        <div class="ai-hint" id="ai-hint" data-i18n="ai.hint">
           选好动作后点「生成」。只把下面标明的范围发给模型，先看差异再决定应用。
         </div>
         <div class="ai-diff hidden" id="ai-diff"></div>
@@ -375,11 +498,11 @@
       <footer class="ai-foot">
         <span class="ai-meta" id="ai-meta"></span>
         <div class="ai-foot-actions">
-          <button class="btn ghost" id="ai-cancel">取消</button>
-          <button class="btn ghost" id="ai-regen">重新生成</button>
-          <button class="btn" id="ai-generate">生成</button>
-          <button class="btn ghost hidden" id="ai-apply-all">全部替换</button>
-          <button class="btn success hidden" id="ai-apply">应用替换</button>
+          <button class="btn ghost" id="ai-cancel" data-i18n="cancel">取消</button>
+          <button class="btn ghost" id="ai-regen" data-i18n="ai.regenBtn">重新生成</button>
+          <button class="btn" id="ai-generate" data-i18n="ai.generateBtn">生成</button>
+          <button class="btn ghost hidden" id="ai-apply-all" data-i18n="ai.applyAllBtn">全部替换</button>
+          <button class="btn success hidden" id="ai-apply" data-i18n="edit.apply">应用替换</button>
         </div>
       </footer>
     </div>

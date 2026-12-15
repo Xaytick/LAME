@@ -72,32 +72,41 @@ fn sub<R: Runtime, M: Manager<R>>(
 pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Result<Menu<R>> {
     let sep = || PredefinedMenuItem::separator(app);
 
-    // ---- 应用菜单（macOS 第一项）：关于 / 服务 / 隐藏 / 退出 ----
-    let app_menu = sub(app, "app", locale, "&LAME", "&LAME")?;
-    app_menu.append(&PredefinedMenuItem::about(
-        app,
-        Some(&t(locale, "关于 LAME", "About LAME")),
-        None,
-    )?)?;
-    app_menu.append(&sep()?)?;
-    app_menu.append(&PredefinedMenuItem::services(
-        app,
-        Some(&t(locale, "服务", "Services")),
-    )?)?;
-    app_menu.append(&sep()?)?;
-    app_menu.append(&PredefinedMenuItem::hide(
-        app,
-        Some(&t(locale, "隐藏 LAME", "Hide LAME")),
-    )?)?;
-    app_menu.append(&PredefinedMenuItem::hide_others(
-        app,
-        Some(&t(locale, "隐藏其他", "Hide Others")),
-    )?)?;
-    app_menu.append(&sep()?)?;
-    app_menu.append(&PredefinedMenuItem::quit(
-        app,
-        Some(&t(locale, "退出 LAME", "Quit LAME")),
-    )?)?;
+    // ---- 应用菜单（仅 macOS）：关于 / 服务 / 隐藏 / 退出 ----
+    // 退出改为自定义 MenuItem（app.quit），避免 NSApplication.terminate: 绕过前端未保存提示。
+    #[cfg(target_os = "macos")]
+    let app_menu = {
+        let m = sub(app, "app", locale, "&LAME", "&LAME")?;
+        m.append(&PredefinedMenuItem::about(
+            app,
+            Some(&t(locale, "关于 LAME", "About LAME")),
+            None,
+        )?)?;
+        m.append(&sep()?)?;
+        m.append(&PredefinedMenuItem::services(
+            app,
+            Some(&t(locale, "服务", "Services")),
+        )?)?;
+        m.append(&sep()?)?;
+        m.append(&PredefinedMenuItem::hide(
+            app,
+            Some(&t(locale, "隐藏 LAME", "Hide LAME")),
+        )?)?;
+        m.append(&PredefinedMenuItem::hide_others(
+            app,
+            Some(&t(locale, "隐藏其他", "Hide Others")),
+        )?)?;
+        m.append(&sep()?)?;
+        m.append(&item(
+            app,
+            locale,
+            "app.quit",
+            "退出 LAME",
+            "Quit LAME",
+            Some("CmdOrCtrl+Q"),
+        )?)?;
+        m
+    };
 
     // ---- 文件 ----
     let file = sub(app, "file", locale, "&文件", "&File")?;
@@ -114,7 +123,26 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     export.append(&item(app, locale, "file.export_pdf", "导出 PDF", "Export PDF", None)?)?;
     file.append(&export)?;
     file.append(&sep()?)?;
-    file.append(&item(app, locale, "file.close", "关闭标签", "Close Tab", None)?)?;
+    // macOS 上显式绑定 CmdOrCtrl+W 给「关闭标签」，防止原生关闭窗口抢占 ⌘W；
+    // Windows/Linux 无原生顶栏（decorations: false），由前端 keydown 处理 Ctrl+W，避免双触发。
+    let close_tab_accel = if cfg!(target_os = "macos") {
+        Some("CmdOrCtrl+W")
+    } else {
+        None
+    };
+    file.append(&item(app, locale, "file.close", "关闭标签", "Close Tab", close_tab_accel)?)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.append(&sep()?)?;
+        file.append(&item(
+            app,
+            locale,
+            "app.quit",
+            "退出 LAME",
+            "Quit LAME",
+            Some("CmdOrCtrl+Q"),
+        )?)?;
+    }
 
     // ---- 编辑 ----
     // 撤销/重做/剪切/复制/粘贴/全选必须用系统标准项（PredefinedMenuItem），
@@ -142,18 +170,29 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     view.append(&sep()?)?;
     view.append(&item(app, locale, "view.sidebar", "切换侧栏", "Toggle Sidebar", None)?)?;
     view.append(&item(app, locale, "view.outline", "大纲", "Outline", None)?)?;
+    view.append(&item(app, locale, "view.typewriter", "打字机模式", "Typewriter Mode", None)?)?;
     view.append(&sep()?)?;
     view.append(&item(app, locale, "view.devtools", "开发者工具", "Developer Tools", None)?)?;
 
     // ---- 窗口 ----
+    // 不使用 PredefinedMenuItem::close_window，避免 macOS 原生抢占 ⌘W 导致关闭整个窗口；
+    // 改为 window.close (⇧⌘W)，由 on_menu_event 调 window.close() 触发前端未保存拦截。
     let window = sub(app, "window", locale, "&窗口", "&Window")?;
     window.append(&PredefinedMenuItem::minimize(app, Some(&t(locale, "最小化", "Minimize")))?)?;
     window.append(&PredefinedMenuItem::maximize(app, Some(&t(locale, "最大化", "Maximize")))?)?;
     window.append(&sep()?)?;
-    window.append(&PredefinedMenuItem::close_window(app, Some(&t(locale, "关闭窗口", "Close Window")))?)?;
+    window.append(&item(
+        app,
+        locale,
+        "window.close",
+        "关闭窗口",
+        "Close Window",
+        Some("CmdOrCtrl+Shift+W"),
+    )?)?;
 
     // ---- 帮助 ----
     let help = sub(app, "help", locale, "&帮助", "&Help")?;
+    #[cfg(not(target_os = "macos"))]
     help.append(&PredefinedMenuItem::about(
         app,
         Some(&t(locale, "关于 LAME", "About LAME")),
@@ -161,7 +200,14 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
     )?)?;
     help.append(&item(app, locale, "help.shortcuts", "快捷键", "Keyboard Shortcuts", None)?)?;
 
-    Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window, &help])
+    #[cfg(target_os = "macos")]
+    {
+        Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window, &help])
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Menu::with_items(app, &[&file, &edit, &view, &window, &help])
+    }
 }
 
 /// 切换语言：保存 + 重建菜单栏。前端设置面板调用；返回新语言确认。

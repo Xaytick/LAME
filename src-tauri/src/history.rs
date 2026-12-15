@@ -10,7 +10,14 @@ use git2::{Commit, Repository, Signature};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{Mutex, OnceLock};
 use tauri::Manager;
+
+/// 串行化对应用私有 git 历史仓库的所有访问，避免并发写入触发 `.lock` 冲突或竞态初始化。
+fn history_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// git ref 前缀，与任何用户分支命名隔离。
 const REF_PREFIX: &str = "refs/lame/";
@@ -75,19 +82,16 @@ fn parse_label(message: &str) -> String {
     rest.split(" · ").next().unwrap_or(rest).trim().to_string()
 }
 
-/// 记录一个 AI 编辑版本。doc 是即将写入的新全文；不碰任何用户文件/仓库。
-#[tauri::command]
-pub fn history_record(
-    app: tauri::AppHandle,
-    doc_key: String,
-    doc: String,
-    label: String,
-    meta: Option<Value>,
+fn record_in_repo(
+    repo: &Repository,
+    doc_key: &str,
+    doc: &str,
+    label: &str,
+    meta: Option<&Value>,
 ) -> Result<String, String> {
-    let (repo, _) = open_history_repo(&app)?;
-    let refname = ref_name(&doc_key);
+    let refname = ref_name(doc_key);
     // 私有仓库无 HEAD：仅当该 ref 已有历史时串父节点，第一版父节点留空。
-    let parent = find_ref_commit(&repo, &refname);
+    let parent = find_ref_commit(repo, &refname);
 
     // 1. 写 blob（内容寻址，重复内容自动去重）
     let blob_id = repo.blob(doc.as_bytes()).map_err(|e| e.to_string())?;
@@ -106,7 +110,7 @@ pub fn history_record(
         .unwrap_or_default()
         .as_secs() as i64;
     let mut message = format!("lame: {} · {}\n", label, chrono_like_utc(ts));
-    if let Some(m) = &meta {
+    if let Some(m) = meta {
         if let Ok(s) = serde_json::to_string(m) {
             message.push_str(&format!("\nlame-meta: {}\n", s));
         }
@@ -121,12 +125,9 @@ pub fn history_record(
     Ok(commit_id.to_string())
 }
 
-/// 列出某文档的版本历史（新→旧）。
-#[tauri::command]
-pub fn history_list(app: tauri::AppHandle, doc_key: String) -> Result<Vec<VersionInfo>, String> {
-    let (repo, _) = open_history_repo(&app)?;
-    let refname = ref_name(&doc_key);
-    let Some(head) = find_ref_commit(&repo, &refname) else {
+fn list_in_repo(repo: &Repository, doc_key: &str) -> Result<Vec<VersionInfo>, String> {
+    let refname = ref_name(doc_key);
+    let Some(head) = find_ref_commit(repo, &refname) else {
         return Ok(vec![]);
     };
     let mut out = vec![];
@@ -153,11 +154,8 @@ pub fn history_list(app: tauri::AppHandle, doc_key: String) -> Result<Vec<Versio
     Ok(out)
 }
 
-/// 取出某版本的文档全文（等价于 `git show <commit>:document.md`）。
-#[tauri::command]
-pub fn history_doc(app: tauri::AppHandle, commit_id: String) -> Result<String, String> {
-    let (repo, _) = open_history_repo(&app)?;
-    let oid = git2::Oid::from_str(&commit_id).map_err(|_| "无效的 commit id".to_string())?;
+fn doc_in_repo(repo: &Repository, commit_id: &str) -> Result<String, String> {
+    let oid = git2::Oid::from_str(commit_id).map_err(|_| "无效的 commit id".to_string())?;
     let commit = repo.find_commit(oid).map_err(|e| e.to_string())?;
     let tree = commit.tree().map_err(|e| e.to_string())?;
     let entry = tree.get_name("document.md").ok_or("该版本没有文档内容")?;
@@ -165,9 +163,78 @@ pub fn history_doc(app: tauri::AppHandle, commit_id: String) -> Result<String, S
     String::from_utf8(blob.content().to_vec()).map_err(|e| format!("文档不是 UTF-8：{}", e))
 }
 
+/// 文档重命名或另存为时，把旧 doc_key 对应的历史 ref 迁移到新 doc_key。
+/// 返回 true 表示迁移了历史；若源文档尚无历史或新旧键归一化后相同，返回 false。
+fn rename_in_repo(repo: &Repository, old_doc_key: &str, new_doc_key: &str) -> Result<bool, String> {
+    if old_doc_key.trim().is_empty() || new_doc_key.trim().is_empty() {
+        return Ok(false);
+    }
+    let old_ref = ref_name(old_doc_key);
+    let new_ref = ref_name(new_doc_key);
+    if old_ref == new_ref {
+        return Ok(false);
+    }
+    let mut existing = match repo.find_reference(&old_ref) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    let Some(oid) = existing.target() else {
+        return Ok(false);
+    };
+    repo.reference(&new_ref, oid, true, "lame: rename history")
+        .map_err(|e| format!("迁移历史 ref 失败：{}", e))?;
+    existing
+        .delete()
+        .map_err(|e| format!("清理旧历史 ref 失败：{}", e))?;
+    Ok(true)
+}
+
+/// 记录一个 AI 编辑版本。doc 是即将写入的新全文；不碰任何用户文件/仓库。
+#[tauri::command]
+pub fn history_record(
+    app: tauri::AppHandle,
+    doc_key: String,
+    doc: String,
+    label: String,
+    meta: Option<Value>,
+) -> Result<String, String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (repo, _) = open_history_repo(&app)?;
+    record_in_repo(&repo, &doc_key, &doc, &label, meta.as_ref())
+}
+
+/// 列出某文档的版本历史（新→旧）。
+#[tauri::command]
+pub fn history_list(app: tauri::AppHandle, doc_key: String) -> Result<Vec<VersionInfo>, String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (repo, _) = open_history_repo(&app)?;
+    list_in_repo(&repo, &doc_key)
+}
+
+/// 取出某版本的文档全文（等价于 `git show <commit>:document.md`）。
+#[tauri::command]
+pub fn history_doc(app: tauri::AppHandle, commit_id: String) -> Result<String, String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (repo, _) = open_history_repo(&app)?;
+    doc_in_repo(&repo, &commit_id)
+}
+
+/// 文档重命名 / 另存为时迁移历史 ref（旧路径 -> 新路径）。
+#[tauri::command]
+pub fn history_rename(
+    app: tauri::AppHandle,
+    old_doc_key: String,
+    new_doc_key: String,
+) -> Result<bool, String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (repo, _) = open_history_repo(&app)?;
+    rename_in_repo(&repo, &old_doc_key, &new_doc_key)
+}
+
 /// 删除某文档的全部历史 ref。
 #[tauri::command]
 pub fn history_clear(app: tauri::AppHandle, doc_key: String) -> Result<(), String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (repo, _) = open_history_repo(&app)?;
     let refname = ref_name(&doc_key);
     let result = match repo.find_reference(&refname) {
@@ -180,6 +247,7 @@ pub fn history_clear(app: tauri::AppHandle, doc_key: String) -> Result<(), Strin
 /// 删除私有仓库中所有 lame 历史 ref（不删仓库本身、不碰任何用户仓库）。
 #[tauri::command]
 pub fn history_clear_all(app: tauri::AppHandle) -> Result<usize, String> {
+    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (repo, _) = open_history_repo(&app)?;
     let mut removed = 0usize;
     let refs: Vec<String> = repo
@@ -299,6 +367,97 @@ mod tests {
             assert_eq!(entries.len(), 1, "私有仓库目录只应有 .git");
             assert!(entries[0].file_name().to_str().unwrap() == ".git");
         }
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_rename_migrates_chain_and_handles_edge_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "fm-history-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init(&dir).unwrap();
+
+        let old_key = "/ws/draft.md";
+        let new_key = "/ws/published.md";
+
+        let c1 = record_in_repo(&repo, old_key, "first\n", "保存", None).unwrap();
+        let c2 = record_in_repo(&repo, old_key, "second\n", "润色", None).unwrap();
+
+        // 不存在的文档键迁移返回 false，不报错
+        assert!(!rename_in_repo(&repo, "/ws/missing.md", "/ws/other.md").unwrap());
+        // 空键迁移返回 false
+        assert!(!rename_in_repo(&repo, "", new_key).unwrap());
+        assert!(!rename_in_repo(&repo, old_key, "   ").unwrap());
+        // 同路径分隔符归一化相同：no-op 且不丢历史
+        assert!(!rename_in_repo(&repo, "C:\\ws\\same.md", "C:/ws/same.md").unwrap());
+
+        // 正常迁移
+        assert!(rename_in_repo(&repo, old_key, new_key).unwrap());
+        assert!(list_in_repo(&repo, old_key).unwrap().is_empty());
+
+        let moved = list_in_repo(&repo, new_key).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert_eq!(moved[0].full_id, c2);
+        assert_eq!(moved[1].full_id, c1);
+        assert_eq!(doc_in_repo(&repo, &c1).unwrap(), "first\n");
+        assert_eq!(doc_in_repo(&repo, &c2).unwrap(), "second\n");
+
+        // 迁移后继续记录新版本，应正确串在原链之上
+        let c3 = record_in_repo(&repo, new_key, "third\n", "继续", None).unwrap();
+        let after = list_in_repo(&repo, new_key).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].full_id, c3);
+        assert_eq!(after[1].full_id, c2);
+        assert_eq!(after[2].full_id, c1);
+
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_mutex_serializes_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fm-history-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = Repository::init(&dir).unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let repo_dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let repo = Repository::open(&repo_dir).unwrap();
+                record_in_repo(
+                    &repo,
+                    "/ws/shared.md",
+                    &format!("revision {}\n", idx),
+                    "并发",
+                    None,
+                )
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let repo = Repository::open(&dir).unwrap();
+        let list = list_in_repo(&repo, "/ws/shared.md").unwrap();
+        assert_eq!(list.len(), 8);
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);

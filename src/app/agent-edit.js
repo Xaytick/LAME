@@ -1,4 +1,4 @@
-import { t as tr } from './i18n.js';
+import { t as tr, locale as uiLocale } from './i18n.js';
 // Agent 编辑模板流程。
 //
 // 这是原「AI 编辑」弹窗的收敛版：动作来自共享编辑模板，参数按模板动态渲染，
@@ -6,7 +6,7 @@ import { t as tr } from './i18n.js';
 import * as ipc from './ipc.js';
 import { toast } from './ui.js';
 import { runAgent } from './agent.js';
-import { EDIT_TEMPLATES, templateById, defaultParams, buildEditTask } from './edit-templates.js';
+import { getEditTemplates, templateById, defaultParams, buildEditTask } from './edit-templates.js';
 import { buildDiffView } from './diff-view.js';
 import { buildKnowledgeReference } from './context-builder.js';
 import { DEFAULT_KB_BUDGET } from './token-budget.js';
@@ -29,6 +29,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
 
   let template = templateById('polish');
   let params = defaultParams(template);
+  let lastSource = 'agent';
   let scope = null;
   let result = null;
   let view = null;
@@ -38,7 +39,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
 
   function renderChips() {
     chipsEl.innerHTML = '';
-    for (const t of EDIT_TEMPLATES) {
+    for (const t of getEditTemplates()) {
       const b = document.createElement('button');
       b.className = 'chip' + (t.id === template.id ? ' active' : '');
       b.dataset.act = t.id;
@@ -175,6 +176,22 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
   }
 
   const took = (ms) => (ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`);
+  function trOr(key, vars, fallbackZh, fallbackEn) {
+    const out = tr(key, vars);
+    if (out && out !== key) return out;
+    const isEn = typeof uiLocale === 'function' && uiLocale() === 'en';
+    let s = String((isEn && fallbackEn) ? fallbackEn : (fallbackZh || key));
+    for (const [k, v] of Object.entries(vars || {})) {
+      s = s.replaceAll(`{${k}}`, String(v));
+    }
+    return s;
+  }
+
+  function renderSourceLabel() {
+    sourceEl.textContent = lastSource === 'agent'
+      ? trOr('edit.sourceAgent', {}, '由 Agent 面板发起 · 使用编辑模板', 'Started from Agent panel · Edit template')
+      : trOr('edit.sourceShortcut', {}, '快捷入口 · 使用编辑模板', 'Quick entry · Edit template');
+  }
 
   function refreshApplyState() {
     if (!view || !result) return;
@@ -187,6 +204,9 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
     metaEl.classList.remove('error');
     const parts = [result.model || tr('edit.model')];
     parts.push(tr('edit.patchCount', { n: result.edits || total }));
+    if (Array.isArray(result.relocated) && result.relocated.length) {
+      parts.push(trOr('edit.patchRelocated', { n: result.relocated.length }, '已校准 {n} 处行号', 'Relocated {n} line offset(s)'));
+    }
     if (result.promptTokens || result.completionTokens) {
       parts.push(tr('edit.tokens', { p: result.promptTokens, c: result.completionTokens }));
     }
@@ -225,7 +245,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
     hintEl.classList.add('hidden');
     diffEl.classList.remove('hidden');
     diffEl.className = 'ai-diff loading';
-    diffEl.textContent = '正在生成编辑指令…';
+    diffEl.textContent = trOr('edit.generating', {}, '正在生成编辑指令…', 'Generating edit instructions…');
     metaEl.classList.remove('error');
     metaEl.textContent = '';
 
@@ -237,7 +257,7 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
       const warnings = [];
       if (kbIds.length) {
         activeKbOpId = `kb-edit-${Date.now()}`;
-        if (diffEl.className.includes('loading')) diffEl.textContent = '正在检索本地知识库…';
+        if (diffEl.className.includes('loading')) diffEl.textContent = tr('chat.kbSearchingEllipsis');
         try {
           const kbRes = await knowledgeService.query({
             query: task,
@@ -250,10 +270,23 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
           const built = buildKnowledgeReference(kbRes.hits || [], DEFAULT_KB_BUDGET);
           knowledgeContext = built.text;
           usedKnowledgeCount = (built.usedSources || []).length;
-          if (kbRes.status === 'failed') warnings.push('知识库检索失败，本次未使用知识资料');
-          else if (kbRes.status === 'empty') warnings.push('知识库未命中，本次按文档上下文生成');
+          if (usedKnowledgeCount && diffEl.className.includes('loading')) {
+            diffEl.textContent = trOr(
+              'edit.kbMatchedGenerating',
+              { n: usedKnowledgeCount },
+              '命中 {n} 条知识资料 · 正在生成编辑指令…',
+              'Matched {n} knowledge item(s) · Generating edit instructions…',
+            );
+          }
+          if (kbRes.status === 'failed') {
+            warnings.push(trOr('edit.kbFailedWarn', {}, '知识库检索失败，本次未使用知识资料', 'Knowledge search failed; continuing without knowledge context'));
+          } else if (kbRes.status === 'empty') {
+            warnings.push(trOr('edit.kbEmptyWarn', {}, '知识库未命中，本次按文档上下文生成', 'No knowledge matches; generating from document context'));
+          }
         } catch (e) {
-          warnings.push('知识库检索失败，本次未使用知识资料：' + ipc.describeError(e));
+          warnings.push(
+            trOr('edit.kbFailedDetail', { e: ipc.describeError(e) }, '知识库检索失败，本次未使用知识资料：{e}', 'Knowledge search failed; continuing without knowledge context: {e}'),
+          );
         } finally {
           activeKbOpId = null;
         }
@@ -272,7 +305,9 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
           if (diffEl.className.includes('loading')) diffEl.textContent = msg;
         },
       });
-      if (usedKnowledgeCount) warnings.push(`本次参考了 ${usedKnowledgeCount} 条知识资料`);
+      if (usedKnowledgeCount) {
+        warnings.push(trOr('edit.kbUsedWarn', { n: usedKnowledgeCount }, '本次参考了 {n} 条知识资料', 'Referenced {n} knowledge item(s)'));
+      }
 
       result = {
         text: res.text,
@@ -283,6 +318,10 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
         mode: res.mode,
         rounds: res.rounds,
         edits: res.edits,
+        skippedEdits: res.skippedEdits || 0,
+        relocated: Array.isArray(res.relocated) ? res.relocated : [],
+        errors: Array.isArray(res.errors) ? res.errors : [],
+        recoveryHint: res.recoveryHint || '',
         warnings: [...warnings, ...(res.warnings || [])],
       };
       view = buildDiffView(scope.text, res.text);
@@ -290,9 +329,35 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
 
       diffEl.className = 'ai-diff';
       diffEl.innerHTML = '';
+      if (result.mode === 'partial' && result.skippedEdits > 0) {
+        const notice = document.createElement('div');
+        notice.className = 'chat-patch-hint is-partial';
+        notice.textContent = trOr(
+          'edit.patchPartialWarn',
+          {
+            applied: result.edits,
+            total: result.edits + result.skippedEdits,
+            skipped: result.skippedEdits,
+            reason: result.errors[0] || '',
+          },
+          result.recoveryHint || '部分补丁已安全应用（{applied}/{total}），跳过 {skipped} 处：{reason}；可先应用有效改动或点「重新生成」',
+          'Partially applied ({applied}/{total}), skipped {skipped}: {reason}; apply valid changes or Regenerate',
+        );
+        diffEl.appendChild(notice);
+      } else if (result.relocated.length > 0) {
+        const notice = document.createElement('div');
+        notice.className = 'chat-patch-hint is-info';
+        notice.textContent = trOr(
+          'chat.patchRelocated',
+          { n: result.relocated.length },
+          '已自动校准 {n} 处行号偏移（±3 行精确匹配）',
+          'Auto-relocated {n} line offset(s) (±3 line exact match)',
+        );
+        diffEl.appendChild(notice);
+      }
       diffEl.appendChild(view.node);
 
-      if (result.warnings.length) toast(result.warnings[0], { duration: 3200 });
+      if (result.warnings.length) toast(result.warnings[0], { duration: 3600 });
       btnApply.classList.remove('hidden');
       btnGen.classList.add('hidden');
       refreshApplyState();
@@ -302,16 +367,27 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
       diffEl.innerHTML = '';
       const err = document.createElement('div');
       err.className = 'ai-plain';
-      err.style.color = '#e5484d';
+      err.style.color = 'var(--danger, #e5484d)';
       err.textContent = msg;
       diffEl.appendChild(err);
-      metaEl.textContent = '请求失败';
+      if (/超出可编辑范围|越界|行号|锚点|重叠|没有识别到可用的编辑指令/.test(msg)) {
+        const tip = document.createElement('div');
+        tip.className = 'chat-patch-hint is-partial';
+        tip.textContent = trOr(
+          'chat.patchFailedHint',
+          { reason: msg },
+          '本次补丁未能安全定位到文档行号：{reason}。建议选中目标段落后用 ⌘J 局部编辑，或点击「重新生成」。',
+          'Could not safely anchor patch lines: {reason}. Try selecting a paragraph and pressing ⌘J, or Regenerate.',
+        );
+        diffEl.appendChild(tip);
+      }
+      metaEl.textContent = trOr('edit.requestFailed', {}, '请求失败', 'Request failed');
       metaEl.classList.add('error');
       if (/配置|API Key|Base URL/i.test(msg) && onNeedConfig) {
         const go = document.createElement('button');
         go.className = 'btn ghost';
         go.style.margin = '0 14px 14px';
-        go.textContent = '打开设置配置 AI';
+        go.textContent = trOr('edit.openAiSettings', {}, '打开设置配置 AI', 'Open AI Settings');
         go.addEventListener('click', () => {
           close();
           onNeedConfig();
@@ -327,26 +403,34 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
     if (!view || !scope) return;
     const cm = editor.cm;
     if (cm.getValue() !== scope.snapshot) {
-      metaEl.textContent = '文档在生成期间被改动，为避免覆盖你的编辑，请重新生成';
+      metaEl.textContent = trOr(
+        'edit.docChanged',
+        {},
+        '文档在生成期间被改动，为避免覆盖你的编辑，请重新生成',
+        'Document changed during generation. Please regenerate to avoid overwriting edits.',
+      );
       metaEl.classList.add('error');
       return;
     }
     const total = view.changeCount;
     const accepted = mode === 'all' ? total : view.acceptedCount();
     if (total === 0) {
-      toast('模型没有给出改动', { error: true });
+      toast(tr('chat.noChanges'), { error: true });
       return;
     }
     if (accepted === 0) {
-      toast('没有勾选任何改动，先勾选要接受的部分', { error: true });
+      toast(tr('chat.noSelected'), { error: true });
       return;
     }
     const next = view.compose(mode);
     // 写回前记录历史版本（fire-and-forget：历史写入失败不应阻止编辑）。
     if (onVersionRecorded) {
+      const fullSuffix = result.mode === 'fallback'
+        ? trOr('edit.fullDocSuffix', {}, '（整篇）', ' (Full doc)')
+        : '';
       onVersionRecorded({
         afterDoc: next,
-        label: template.label + (result.mode === 'fallback' ? '（整篇）' : ''),
+        label: template.label + fullSuffix,
         meta: {
           source: 'template',
           model: result.model,
@@ -359,7 +443,11 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
     cm.operation(() => cm.replaceRange(next, scope.from, scope.to));
     cm.focus();
     close();
-    toast(accepted === total ? '已应用全部修改，⌘Z 可撤销' : `已应用 ${accepted}/${total} 处修改，⌘Z 可撤销`);
+    toast(
+      accepted === total
+        ? trOr('edit.appliedAll', {}, '已应用全部修改，⌘Z 可撤销', 'Applied all changes (⌘Z to undo)')
+        : tr('chat.appliedPartial', { a: accepted, t: total }),
+    );
   }
 
   function open(templateId = null, { source = 'agent', initialInstruction = '' } = {}) {
@@ -368,13 +456,13 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
       toast(tr('edit.docEmpty'), { error: true });
       return;
     }
+    lastSource = source || 'agent';
     template = templateById(templateId || 'polish');
     params = defaultParams(template);
     if (initialInstruction && template.params.some((p) => p.key === 'instruction')) {
       params.instruction = initialInstruction;
     }
-    sourceEl.textContent =
-      source === 'agent' ? '由 Agent 面板发起 · 使用编辑模板' : '快捷入口 · 使用编辑模板';
+    renderSourceLabel();
     renderChips();
     renderParams();
     resetResult();
@@ -417,6 +505,21 @@ export function createAgentEdit({ editor, onNeedConfig, onVersionRecorded, knowl
       if (!btnApply.classList.contains('hidden')) applyChanges('accepted');
       else generate();
     }
+  });
+
+  document.addEventListener('languagechange', () => {
+    template = templateById(template.id);
+    if (dialog.classList.contains('hidden')) return;
+    renderSourceLabel();
+    renderChips();
+    renderParams();
+    if (scope) {
+      scopeEl.textContent = scope.isSelection
+        ? tr('edit.scopeSel', { n: scope.toLine - scope.fromLine + 1 })
+        : tr('edit.scopeDoc', { n: scope.docLines.length });
+    }
+    if (view && result) refreshApplyState();
+    else if (!busy) hintEl.textContent = tr('edit.hint');
   });
 
   return { open, close, isOpen: () => !dialog.classList.contains('hidden'), generate };

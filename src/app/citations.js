@@ -95,6 +95,7 @@ export function normalizeKnowledgeHits(hits) {
       matchedTerms: Array.isArray(h.matchedTerms) ? h.matchedTerms.slice(0, 6).map((x) => String(x)) : [],
       profile: String(h.profile || ''),
       updatedDate: String(h.updatedDate || ''),
+      reranked: Boolean(h.reranked),
     });
   }
   return out;
@@ -215,6 +216,146 @@ export function formatCitationLabel(cite) {
   }
   const secondary = baseName && baseName !== primary ? baseName : '';
   return { primary: primary || baseName || String(cite?.citationId || ''), secondary };
+}
+
+const DEFAULT_TELEMETRY_STRINGS = {
+  'chat.kbFailedTag': '本次未使用知识库',
+  'chat.kbEmptyTag': '知识库未命中',
+  'chat.kbUsedTag': '知识 {n} 条',
+  'chat.kbModeBm25': '关键词',
+  'chat.kbModeHybrid': '混合检索',
+  'chat.kbModeBm25Rerank': 'BM25 + 精排',
+  'chat.kbModeHybridRerank': 'Rerank 精排',
+  'chat.kbCacheHit': '缓存命中',
+  'chat.kbTelemetryTag': '知识库 {n} 条 · {detail}',
+  'chat.kbTelemetryEmpty': '知识库未命中 · {ms}',
+};
+
+function translateTelemetry(trFn, key, params = {}) {
+  let out = typeof trFn === 'function' ? trFn(key, params) : '';
+  if (!out || out === key) {
+    let tpl = DEFAULT_TELEMETRY_STRINGS[key] || key;
+    for (const [k, v] of Object.entries(params)) {
+      tpl = tpl.replaceAll(`{${k}}`, String(v));
+    }
+    return tpl;
+  }
+  return out;
+}
+
+/** 格式化检索耗时（<1ms / 42ms / 1.2s）。 */
+export function formatDurationShort(ms) {
+  if (ms == null || !Number.isFinite(Number(ms)) || Number(ms) < 0) return '';
+  const n = Number(ms);
+  if (n < 1) return '<1ms';
+  if (n < 1000) return `${Math.round(n)}ms`;
+  return `${(n / 1000).toFixed(1)}s`;
+}
+
+/** 从后端 RetrievalResult 归一化轻量遥测结构（兼容旧响应缺省字段）。 */
+export function extractRetrievalTelemetry(kbRes, { usedCount = 0, fallbackElapsedMs = null, query = '' } = {}) {
+  const res = kbRes && typeof kbRes === 'object' ? kbRes : {};
+  const hits = Array.isArray(res.hits) ? res.hits : [];
+  const rawMode = String(res.retrievalMode || '').trim().toLowerCase();
+  const validModes = new Set(['bm25', 'hybrid', 'bm25+rerank', 'hybrid+rerank']);
+  const rerankUsed = Boolean(res.rerankUsed)
+    || rawMode.includes('rerank')
+    || hits.some((h) => Boolean(h && h.reranked));
+  const retrievalMode = validModes.has(rawMode)
+    ? rawMode
+    : (rerankUsed ? 'hybrid+rerank' : '');
+  const rawElapsed = typeof res.elapsedMs === 'number' && Number.isFinite(res.elapsedMs)
+    ? res.elapsedMs
+    : (typeof fallbackElapsedMs === 'number' && Number.isFinite(fallbackElapsedMs) ? Math.max(0, Math.round(fallbackElapsedMs)) : null);
+  return {
+    retrievalMode,
+    cacheHit: Boolean(res.cacheHit),
+    elapsedMs: rawElapsed,
+    rerankUsed,
+    hitCount: hits.length,
+    usedCount: Math.max(0, Number(usedCount) || 0),
+    query: String(query || '').trim(),
+  };
+}
+
+/**
+ * 格式化对话消息头的知识库检索遥测徽标：
+ * 如「知识库 3 条 · Rerank 精排 · 42ms」或「知识库 3 条 · 缓存命中 · <1ms」。
+ */
+export function formatRetrievalTelemetry(info, trFn = null) {
+  if (!info || typeof info !== 'object') return null;
+  const kbState = String(info.kbState || 'off');
+  const usedCount = Math.max(0, Number(info.usedCount ?? info.hitCount ?? 0) || 0);
+  if (kbState === 'off' && usedCount === 0) return null;
+
+  const elapsedText = formatDurationShort(info.elapsedMs);
+  if (kbState === 'failed') {
+    return {
+      label: translateTelemetry(trFn, 'chat.kbFailedTag'),
+      tooltip: String(info.kbError || ''),
+      variant: 'failed',
+      modeLabel: '',
+      elapsedText,
+    };
+  }
+
+  const mode = String(info.retrievalMode || '').toLowerCase();
+  const modeKeyMap = {
+    bm25: 'chat.kbModeBm25',
+    hybrid: 'chat.kbModeHybrid',
+    'bm25+rerank': 'chat.kbModeBm25Rerank',
+    'hybrid+rerank': 'chat.kbModeHybridRerank',
+  };
+  const modeLabel = modeKeyMap[mode]
+    ? translateTelemetry(trFn, modeKeyMap[mode])
+    : (info.rerankUsed ? translateTelemetry(trFn, 'chat.kbModeHybridRerank') : '');
+  const cacheHit = Boolean(info.cacheHit);
+  const rerankUsed = Boolean(info.rerankUsed) || mode.includes('rerank');
+
+  if (kbState === 'empty' || usedCount === 0) {
+    const label = elapsedText
+      ? translateTelemetry(trFn, 'chat.kbTelemetryEmpty', { ms: elapsedText })
+      : translateTelemetry(trFn, 'chat.kbEmptyTag');
+    const tipParts = [label];
+    if (modeLabel) tipParts.push(modeLabel);
+    if (cacheHit) tipParts.push(translateTelemetry(trFn, 'chat.kbCacheHit'));
+    if (info.query) tipParts.push(`Query: ${info.query}`);
+    return {
+      label,
+      tooltip: tipParts.join(' · '),
+      variant: 'empty',
+      modeLabel,
+      elapsedText,
+    };
+  }
+
+  const detailParts = [];
+  if (cacheHit) {
+    detailParts.push(translateTelemetry(trFn, 'chat.kbCacheHit'));
+  } else if (modeLabel) {
+    detailParts.push(modeLabel);
+  }
+  if (elapsedText) detailParts.push(elapsedText);
+
+  const label = detailParts.length
+    ? translateTelemetry(trFn, 'chat.kbTelemetryTag', { n: usedCount, detail: detailParts.join(' · ') })
+    : translateTelemetry(trFn, 'chat.kbUsedTag', { n: usedCount });
+
+  const tipParts = [label];
+  if (cacheHit && modeLabel) tipParts.push(modeLabel);
+  if (info.hitCount && info.hitCount > usedCount) {
+    tipParts.push(`${usedCount}/${info.hitCount}`);
+  }
+  if (info.query) tipParts.push(`Query: ${info.query}`);
+
+  const variant = cacheHit ? 'cache' : (rerankUsed ? 'rerank' : 'normal');
+  return {
+    label,
+    tooltip: tipParts.join(' · '),
+    variant,
+    modeLabel,
+    elapsedText,
+  };
 }
 
 /**

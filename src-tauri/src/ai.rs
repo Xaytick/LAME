@@ -8,13 +8,31 @@
 // 只支持 OpenAI 兼容协议（/chat/completions + /models）：
 // DeepSeek、OpenAI、Moonshot、智谱、SiliconFlow、Ollama、vLLM、LM Studio 都吃这一套。
 use futures_util::StreamExt;
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
+
+/// 已保存的模型配置记录：绑定地址、模型名、API Key 与用户备注名。
+/// 仅存在本机 `0600` 权限配置文件中，前端永远只收到脱敏视图（`has_key` / `key_hint`）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AiConfig {
@@ -51,6 +69,28 @@ pub struct AiConfig {
     pub embedding_model: String,
     #[serde(default)]
     pub embedding_api_key: String,
+    /// 可选交叉重排（Rerank）：兼容 Cohere / SiliconFlow / Jina / BGE / vLLM / TEI /rerank，默认关闭
+    #[serde(default)]
+    pub rerank_enabled: bool,
+    #[serde(default)]
+    pub rerank_base_url: String,
+    #[serde(default)]
+    pub rerank_model: String,
+    #[serde(default)]
+    pub rerank_api_key: String,
+    /// 三类模型独立保存的配置记录（llm / embedding / reranker 互不混用）
+    #[serde(default)]
+    pub llm_profiles: Vec<ModelProfile>,
+    #[serde(default)]
+    pub embedding_profiles: Vec<ModelProfile>,
+    #[serde(default)]
+    pub rerank_profiles: Vec<ModelProfile>,
+    #[serde(default)]
+    pub active_llm_profile_id: String,
+    #[serde(default)]
+    pub active_embedding_profile_id: String,
+    #[serde(default)]
+    pub active_rerank_profile_id: String,
 }
 
 fn default_search_api_url() -> String {
@@ -84,8 +124,372 @@ impl Default for AiConfig {
             embedding_base_url: String::new(),
             embedding_model: String::new(),
             embedding_api_key: String::new(),
+            rerank_enabled: false,
+            rerank_base_url: String::new(),
+            rerank_model: String::new(),
+            rerank_api_key: String::new(),
+            llm_profiles: Vec::new(),
+            embedding_profiles: Vec::new(),
+            rerank_profiles: Vec::new(),
+            active_llm_profile_id: String::new(),
+            active_embedding_profile_id: String::new(),
+            active_rerank_profile_id: String::new(),
         }
     }
+}
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+
+const EMBEDDING_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const RERANK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
+
+const EMBED_BATCH_SIZE: usize = 16;
+const EMBED_MAX_CONCURRENCY: usize = 4;
+
+const RETRY_MAX_ATTEMPTS: usize = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(3);
+
+const QUERY_EMBED_CACHE_CAP: usize = 128;
+const QUERY_EMBED_CACHE_TTL: Duration = Duration::from_secs(600);
+const RERANK_CACHE_CAP: usize = 64;
+const RERANK_CACHE_TTL: Duration = Duration::from_secs(300);
+const SEARCH_CACHE_CAP: usize = 64;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
+
+const SSE_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(24);
+const SSE_BATCH_FLUSH_CHARS: usize = 24;
+
+/// 进程级复用连接池：跨聊天、联网检索、Embedding、Rerank 共享 DNS/TCP/TLS 会话与 Keep-Alive 连接，
+/// 避免每次请求重建 rustls 连接器和重复握手；各类请求通过 `.timeout(...)` 独立控制超时。
+static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+                .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+                .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+                .build()
+                .map_err(|e| format!("初始化 HTTP 客户端失败：{}", e))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+struct CacheEntry<V> {
+    value: V,
+    inserted_at: Instant,
+    last_used_seq: u64,
+}
+
+/// 线程安全外包装使用的有界 TTL + LRU 缓存。绝不缓存或记录 API Key。
+struct TtlLruCache<K, V> {
+    capacity: usize,
+    ttl: Duration,
+    access_seq: u64,
+    entries: HashMap<K, CacheEntry<V>>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> TtlLruCache<K, V> {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl,
+            access_seq: 0,
+            entries: HashMap::with_capacity(capacity.min(256)),
+        }
+    }
+
+    fn get_at(&mut self, key: &K, now: Instant) -> Option<V> {
+        let expired = self
+            .entries
+            .get(key)
+            .map(|e| now.saturating_duration_since(e.inserted_at) >= self.ttl)
+            .unwrap_or(false);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.access_seq = self.access_seq.wrapping_add(1);
+            entry.last_used_seq = self.access_seq;
+            return Some(entry.value.clone());
+        }
+        None
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.get_at(key, Instant::now())
+    }
+
+    fn insert_at(&mut self, key: K, value: V, now: Instant) {
+        if self.entries.contains_key(&key) {
+            self.access_seq = self.access_seq.wrapping_add(1);
+            self.entries.insert(
+                key,
+                CacheEntry {
+                    value,
+                    inserted_at: now,
+                    last_used_seq: self.access_seq,
+                },
+            );
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, e| now.saturating_duration_since(e.inserted_at) < ttl);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&evict_key);
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                inserted_at: now,
+                last_used_seq: self.access_seq,
+            },
+        );
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.insert_at(key, value, Instant::now());
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QueryEmbedCacheKey {
+    endpoint: String,
+    model: String,
+    query: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RerankCacheKey {
+    endpoint: String,
+    model: String,
+    query_hash: [u8; 16],
+    docs_hash: [u8; 16],
+    top_n: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchCacheKey {
+    endpoint: String,
+    query: String,
+}
+
+static QUERY_EMBED_CACHE: OnceLock<Mutex<TtlLruCache<QueryEmbedCacheKey, Vec<f32>>>> =
+    OnceLock::new();
+static RERANK_CACHE: OnceLock<Mutex<TtlLruCache<RerankCacheKey, Vec<(usize, f64)>>>> =
+    OnceLock::new();
+static SEARCH_CACHE: OnceLock<Mutex<TtlLruCache<SearchCacheKey, Vec<SearchHit>>>> =
+    OnceLock::new();
+
+fn query_embed_cache() -> &'static Mutex<TtlLruCache<QueryEmbedCacheKey, Vec<f32>>> {
+    QUERY_EMBED_CACHE
+        .get_or_init(|| Mutex::new(TtlLruCache::new(QUERY_EMBED_CACHE_CAP, QUERY_EMBED_CACHE_TTL)))
+}
+
+fn rerank_cache() -> &'static Mutex<TtlLruCache<RerankCacheKey, Vec<(usize, f64)>>> {
+    RERANK_CACHE.get_or_init(|| Mutex::new(TtlLruCache::new(RERANK_CACHE_CAP, RERANK_CACHE_TTL)))
+}
+
+fn search_cache() -> &'static Mutex<TtlLruCache<SearchCacheKey, Vec<SearchHit>>> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(TtlLruCache::new(SEARCH_CACHE_CAP, SEARCH_CACHE_TTL)))
+}
+
+/// 清空进程内查询向量、重排与搜索缓存（配置或模型切换时自动调用，也可供知识库模块显式失效）。
+pub fn clear_ai_caches() {
+    query_embed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    rerank_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    search_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn md5_hash_str(s: &str) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update(s.as_bytes());
+    let out = hasher.finalize();
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn md5_hash_strings(items: &[String]) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update((items.len() as u64).to_le_bytes());
+    for item in items {
+        hasher.update((item.len() as u64).to_le_bytes());
+        hasher.update(item.as_bytes());
+    }
+    let out = hasher.finalize();
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_decode() {
+        return false;
+    }
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = val.parse().ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_MAX_DELAY))
+}
+
+fn compute_retry_delay(
+    attempt: usize,
+    retry_after: Option<Duration>,
+    base_delay: Duration,
+) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(RETRY_MAX_DELAY);
+    }
+    let shift = (attempt as u32).min(4);
+    let factor = 1u32 << shift;
+    base_delay.saturating_mul(factor).min(RETRY_MAX_DELAY)
+}
+
+async fn sleep_with_cancel(duration: Duration, cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if duration.is_zero() {
+        return if is_cancelled(cancel) {
+            Err("CANCELLED".to_string())
+        } else {
+            Ok(())
+        };
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if is_cancelled(cancel) {
+            return Err("CANCELLED".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let slice = (deadline - now).min(Duration::from_millis(25));
+        let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(slice)).await;
+    }
+}
+
+/// 幂等 JSON POST 请求辅助：使用共享连接池，对瞬态网络抖动与 408/429/502/503/504 做指数退避重试，
+/// 并在发送前、响应后和退避等待期间检查取消标记。
+#[allow(clippy::too_many_arguments)]
+async fn post_json_with_retry(
+    cli: &reqwest::Client,
+    url: &str,
+    bearer_key: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+    max_attempts: usize,
+    base_delay: Duration,
+    cancel: Option<&AtomicBool>,
+    err_prefix: &str,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if is_cancelled(cancel) {
+            return Err("CANCELLED".to_string());
+        }
+        let mut req = cli.post(url).timeout(timeout).json(body);
+        if !bearer_key.is_empty() {
+            req = req.bearer_auth(bearer_key);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                if is_cancelled(cancel) {
+                    return Err("CANCELLED".to_string());
+                }
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                match resp.text().await {
+                    Ok(raw) => {
+                        if status.is_success() {
+                            return Ok((status, raw));
+                        }
+                        if attempt + 1 < attempts && is_retryable_status(status) {
+                            let delay = compute_retry_delay(attempt, retry_after, base_delay);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Ok((status, raw));
+                    }
+                    Err(e) => {
+                        if is_cancelled(cancel) {
+                            return Err("CANCELLED".to_string());
+                        }
+                        if attempt + 1 < attempts && is_retryable_reqwest_error(&e) {
+                            let delay = compute_retry_delay(attempt, None, base_delay);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Err(format!("{}：{}", err_prefix, friendly_error(&e)));
+                    }
+                }
+            }
+            Err(e) => {
+                if is_cancelled(cancel) {
+                    return Err("CANCELLED".to_string());
+                }
+                if attempt + 1 < attempts && is_retryable_reqwest_error(&e) {
+                    let delay = compute_retry_delay(attempt, None, base_delay);
+                    sleep_with_cancel(delay, cancel).await?;
+                    continue;
+                }
+                return Err(format!("{}：{}", err_prefix, friendly_error(&e)));
+            }
+        }
+    }
+    Err(format!("{}：重试次数已耗尽", err_prefix))
 }
 
 pub fn load_config_for_knowledge(app: &tauri::AppHandle) -> Option<AiConfig> {
@@ -118,7 +522,278 @@ fn embedding_endpoint(cfg: &AiConfig) -> String {
     }
 }
 
-/// 调用 OpenAI / Ollama 兼容 `/embeddings` 接口批量生成向量；支持按批次检查取消标记。
+fn embedding_api_key(cfg: &AiConfig) -> &str {
+    if cfg.embedding_api_key.trim().is_empty() {
+        cfg.api_key.trim()
+    } else {
+        cfg.embedding_api_key.trim()
+    }
+}
+
+fn parse_embedding_response(raw: &str, expected_len: usize) -> Result<Vec<Vec<f32>>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Embedding 响应解析失败：{}", e))?;
+    let data = parsed
+        .get("data")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Embedding 响应缺少 data 数组".to_string())?;
+    let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+    for (pos, item) in data.iter().enumerate() {
+        let idx = item
+            .get("index")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(pos);
+        let vec_vals = item
+            .get("embedding")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Embedding 条目缺少向量数据".to_string())?;
+        let vec_f32: Vec<f32> = vec_vals
+            .iter()
+            .filter_map(|v| v.as_f64().map(|x| x as f32))
+            .collect();
+        if vec_f32.is_empty() {
+            return Err("Embedding 返回了空向量".to_string());
+        }
+        indexed.push((idx, vec_f32));
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    if indexed.len() != expected_len {
+        return Err(format!(
+            "Embedding 返回数量不匹配：预期 {}，实际 {}",
+            expected_len,
+            indexed.len()
+        ));
+    }
+    Ok(indexed.into_iter().map(|(_, v)| v).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn embed_single_batch(
+    cli: &reqwest::Client,
+    url: &str,
+    model: &str,
+    key: &str,
+    batch: &[String],
+    cancel: Option<&AtomicBool>,
+    max_attempts: usize,
+    base_delay: Duration,
+) -> Result<Vec<Vec<f32>>, String> {
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let truncated: Vec<String> = batch.iter().map(|t| truncate(t.trim(), 1600)).collect();
+    let body = serde_json::json!({
+        "model": model,
+        "input": truncated,
+    });
+    let (status, raw) = post_json_with_retry(
+        cli,
+        url,
+        key,
+        &body,
+        EMBEDDING_REQUEST_TIMEOUT,
+        max_attempts,
+        base_delay,
+        cancel,
+        "Embedding 请求失败",
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(format!(
+            "Embedding 接口返回 {} {} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or(""),
+            truncate(raw.trim(), 180)
+        ));
+    }
+    parse_embedding_response(&raw, batch.len())
+}
+
+async fn embed_batches_concurrent<F>(
+    cfg: &AiConfig,
+    texts: &[String],
+    cancel: Option<&AtomicBool>,
+    max_attempts: usize,
+    base_delay: Duration,
+    mut on_progress: F,
+) -> Result<Vec<Vec<f32>>, String>
+where
+    F: FnMut(usize, usize),
+{
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !embedding_configured(cfg) {
+        return Err("未启用或未完整配置 Embedding 模型".to_string());
+    }
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let url = embedding_endpoint(cfg);
+    let model = cfg.embedding_model.trim().to_string();
+    let key = embedding_api_key(cfg);
+    let cli = shared_http_client()?;
+
+    let num_batches = texts.len().div_ceil(EMBED_BATCH_SIZE);
+    if num_batches == 1 {
+        let vecs = embed_single_batch(
+            cli,
+            &url,
+            &model,
+            key,
+            texts,
+            cancel,
+            max_attempts,
+            base_delay,
+        )
+        .await?;
+        on_progress(vecs.len(), texts.len());
+        return Ok(vecs);
+    }
+
+    let abort = AtomicBool::new(false);
+    let abort_ref = &abort;
+    let url_ref = url.as_str();
+    let model_ref = model.as_str();
+    let mut batch_futs = Vec::with_capacity(num_batches);
+    for (batch_idx, batch) in texts.chunks(EMBED_BATCH_SIZE).enumerate() {
+        batch_futs.push(async move {
+            if is_cancelled(cancel) {
+                return Err("CANCELLED".to_string());
+            }
+            if abort_ref.load(Ordering::Relaxed) {
+                return Err("ABORTED".to_string());
+            }
+            let vecs = embed_single_batch(
+                cli,
+                url_ref,
+                model_ref,
+                key,
+                batch,
+                cancel,
+                max_attempts,
+                base_delay,
+            )
+            .await?;
+            Ok::<(usize, Vec<Vec<f32>>), String>((batch_idx, vecs))
+        });
+    }
+
+    let mut stream = futures_util::stream::iter(batch_futs).buffer_unordered(EMBED_MAX_CONCURRENCY);
+    let mut ordered: Vec<Option<Vec<Vec<f32>>>> = vec![None; num_batches];
+    let mut completed = 0usize;
+
+    while let Some(res) = stream.next().await {
+        if is_cancelled(cancel) {
+            abort.store(true, Ordering::Relaxed);
+            return Err("CANCELLED".to_string());
+        }
+        match res {
+            Ok((batch_idx, vecs)) => {
+                completed += vecs.len();
+                ordered[batch_idx] = Some(vecs);
+                on_progress(completed, texts.len());
+                if is_cancelled(cancel) {
+                    abort.store(true, Ordering::Relaxed);
+                    return Err("CANCELLED".to_string());
+                }
+            }
+            Err(e) => {
+                abort.store(true, Ordering::Relaxed);
+                return Err(if is_cancelled(cancel) {
+                    "CANCELLED".to_string()
+                } else {
+                    e
+                });
+            }
+        }
+    }
+
+    let mut all: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for slot in ordered {
+        let vecs = slot.ok_or_else(|| "Embedding 批次结果缺失".to_string())?;
+        all.extend(vecs);
+    }
+    Ok(all)
+}
+
+/// 单条查询向量生成（带进程内 128 条 / 10 分钟 TTL+LRU 缓存），返回 `(向量, 是否命中缓存)`。
+pub async fn embed_query_cached(
+    cfg: &AiConfig,
+    query: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f32>, bool), String> {
+    if !embedding_configured(cfg) {
+        return Err("未启用或未完整配置 Embedding 模型".to_string());
+    }
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let url = embedding_endpoint(cfg);
+    let model = cfg.embedding_model.trim().to_string();
+    let norm_query = truncate(query.trim(), 1600);
+    let cache_key = QueryEmbedCacheKey {
+        endpoint: url.clone(),
+        model: model.clone(),
+        query: norm_query.clone(),
+    };
+
+    if let Some(hit) = query_embed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        return Ok((hit, true));
+    }
+
+    let cli = shared_http_client()?;
+    let key = embedding_api_key(cfg);
+    let mut vecs = embed_single_batch(
+        cli,
+        &url,
+        &model,
+        key,
+        &[norm_query],
+        cancel,
+        RETRY_MAX_ATTEMPTS,
+        RETRY_BASE_DELAY,
+    )
+    .await?;
+    let vec = vecs
+        .pop()
+        .ok_or_else(|| "Embedding 返回了空向量".to_string())?;
+    query_embed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, vec.clone());
+    Ok((vec, false))
+}
+
+/// 并发批量生成向量（最多 4 路并发、每批 16 条，严格保持输入顺序），支持进度回调 `(已完成条数, 总条数)`。
+/// 绕过查询 LRU 缓存，避免大批量建索引挤出用户的查询缓存。
+pub async fn embed_texts_with_progress<F>(
+    cfg: &AiConfig,
+    texts: &[String],
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<Vec<f32>>, String>
+where
+    F: FnMut(usize, usize),
+{
+    embed_batches_concurrent(
+        cfg,
+        texts,
+        cancel,
+        RETRY_MAX_ATTEMPTS,
+        RETRY_BASE_DELAY,
+        on_progress,
+    )
+    .await
+}
+
+/// 调用 OpenAI / Ollama 兼容 `/embeddings` 接口批量生成向量；
+/// 单条查询自动命中进程内 LRU 缓存，多条批量走 4 路并发 + 瞬态重试并严格保持输入顺序。
 pub async fn embed_texts(
     cfg: &AiConfig,
     texts: &[String],
@@ -127,88 +802,11 @@ pub async fn embed_texts(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    if !embedding_configured(cfg) {
-        return Err("未启用或未完整配置 Embedding 模型".to_string());
+    if texts.len() == 1 {
+        let (vec, _) = embed_query_cached(cfg, &texts[0], cancel).await?;
+        return Ok(vec![vec]);
     }
-    let url = embedding_endpoint(cfg);
-    let key = if cfg.embedding_api_key.trim().is_empty() {
-        cfg.api_key.trim()
-    } else {
-        cfg.embedding_api_key.trim()
-    };
-    let cli = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("初始化 Embedding 客户端失败：{}", e))?;
-
-    let mut all: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-    for batch in texts.chunks(16) {
-        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-            return Err("CANCELLED".to_string());
-        }
-        let truncated: Vec<String> = batch.iter().map(|t| truncate(t.trim(), 1600)).collect();
-        let body = serde_json::json!({
-            "model": cfg.embedding_model.trim(),
-            "input": truncated,
-        });
-        let mut req = cli.post(&url).json(&body);
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Embedding 请求失败：{}", friendly_error(&e)))?;
-        let status = resp.status();
-        let raw = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "Embedding 接口返回 {} {} {}",
-                status.as_u16(),
-                status.canonical_reason().unwrap_or(""),
-                truncate(raw.trim(), 180)
-            ));
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("Embedding 响应解析失败：{}", e))?;
-        let data = parsed
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Embedding 响应缺少 data 数组".to_string())?;
-        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
-        for (pos, item) in data.iter().enumerate() {
-            let idx = item
-                .get("index")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(pos);
-            let vec_vals = item
-                .get("embedding")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| "Embedding 条目缺少向量数据".to_string())?;
-            let vec_f32: Vec<f32> = vec_vals
-                .iter()
-                .filter_map(|v| v.as_f64().map(|x| x as f32))
-                .collect();
-            if vec_f32.is_empty() {
-                return Err("Embedding 返回了空向量".to_string());
-            }
-            indexed.push((idx, vec_f32));
-        }
-        indexed.sort_by_key(|(idx, _)| *idx);
-        if indexed.len() != batch.len() {
-            return Err(format!(
-                "Embedding 返回数量不匹配：预期 {}，实际 {}",
-                batch.len(),
-                indexed.len()
-            ));
-        }
-        for (_, v) in indexed {
-            all.push(v);
-        }
-    }
-    Ok(all)
+    embed_texts_with_progress(cfg, texts, cancel, |_, _| {}).await
 }
 
 #[tauri::command]
@@ -218,11 +816,268 @@ pub async fn ai_embedding_test(app: tauri::AppHandle) -> Result<serde_json::Valu
         return Err("请先开启语义向量检索并填写 Embedding 模型与接口地址".to_string());
     }
     let started = Instant::now();
-    let vecs = embed_texts(&cfg, &[String::from("LAME embedding ping")], None).await?;
+    // 连通性测试始终直连远端（不读缓存、不静默重试），如实反映配置是否可用与真实延迟
+    let vecs = embed_batches_concurrent(
+        &cfg,
+        &[String::from("LAME embedding ping")],
+        None,
+        1,
+        RETRY_BASE_DELAY,
+        |_, _| {},
+    )
+    .await?;
     let dim = vecs.first().map(|v| v.len()).unwrap_or(0);
     Ok(serde_json::json!({
         "model": cfg.embedding_model,
         "dim": dim,
+        "latency_ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+pub fn rerank_configured(cfg: &AiConfig) -> bool {
+    if !cfg.rerank_enabled || cfg.rerank_model.trim().is_empty() {
+        return false;
+    }
+    let base = if cfg.rerank_base_url.trim().is_empty() {
+        cfg.base_url.trim()
+    } else {
+        cfg.rerank_base_url.trim()
+    };
+    !base.is_empty()
+}
+
+fn rerank_endpoint(cfg: &AiConfig) -> String {
+    let raw = if cfg.rerank_base_url.trim().is_empty() {
+        cfg.base_url.trim()
+    } else {
+        cfg.rerank_base_url.trim()
+    };
+    let clean = raw.trim_end_matches('/');
+    if clean.ends_with("/rerank") || clean.ends_with("/reranks") {
+        clean.to_string()
+    } else {
+        format!("{}/rerank", clean)
+    }
+}
+
+/// 解析多服务商 Rerank 响应：兼容 Cohere / SiliconFlow / Jina / vLLM (`results`)、
+/// DashScope (`output.results`)、OpenAI 风格 (`data`) 以及 HuggingFace TEI（顶层数组）。
+fn parse_rerank_response(
+    parsed: &serde_json::Value,
+    doc_count: usize,
+) -> Result<Vec<(usize, f64)>, String> {
+    if doc_count == 0 {
+        return Ok(Vec::new());
+    }
+    let arr = parsed
+        .get("results")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            parsed
+                .get("output")
+                .and_then(|o| o.get("results"))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| parsed.get("data").and_then(|v| v.as_array()))
+        .or_else(|| parsed.as_array())
+        .ok_or_else(|| "Rerank 响应缺少 results 数组".to_string())?;
+
+    let mut best_by_idx: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    for item in arr {
+        let Some(idx) = item.get("index").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+            continue;
+        };
+        if idx >= doc_count {
+            continue;
+        }
+        let Some(score) = item
+            .get("relevance_score")
+            .or_else(|| item.get("score"))
+            .and_then(|v| v.as_f64())
+        else {
+            continue;
+        };
+        if !score.is_finite() {
+            continue;
+        }
+        best_by_idx
+            .entry(idx)
+            .and_modify(|cur| {
+                if score > *cur {
+                    *cur = score;
+                }
+            })
+            .or_insert(score);
+    }
+
+    if best_by_idx.is_empty() {
+        return Err("Rerank 响应未包含有效的 index/relevance_score 条目".to_string());
+    }
+    let mut ranked: Vec<(usize, f64)> = best_by_idx.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    Ok(ranked)
+}
+
+fn rerank_api_key(cfg: &AiConfig) -> &str {
+    if cfg.rerank_api_key.trim().is_empty() {
+        cfg.api_key.trim()
+    } else {
+        cfg.rerank_api_key.trim()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rerank_documents_uncached_prepared(
+    cfg: &AiConfig,
+    url: &str,
+    truncated_query: &str,
+    truncated_docs: &[String],
+    effective_top_n: usize,
+    cancel: Option<&AtomicBool>,
+    max_attempts: usize,
+    base_delay: Duration,
+) -> Result<Vec<(usize, f64)>, String> {
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let cli = shared_http_client()?;
+    let key = rerank_api_key(cfg);
+    let body = serde_json::json!({
+        "model": cfg.rerank_model.trim(),
+        "query": truncated_query,
+        "documents": truncated_docs,
+        "top_n": effective_top_n,
+        "return_documents": false,
+    });
+    let (status, raw) = post_json_with_retry(
+        cli,
+        url,
+        key,
+        &body,
+        RERANK_REQUEST_TIMEOUT,
+        max_attempts,
+        base_delay,
+        cancel,
+        "Rerank 请求失败",
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(format!(
+            "Rerank 接口返回 {} {} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or(""),
+            truncate(raw.trim(), 180)
+        ));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Rerank 响应解析失败：{}", e))?;
+    parse_rerank_response(&parsed, truncated_docs.len())
+}
+
+/// 调用 Cross-Encoder `/rerank` 接口对候选文档按查询相关性交叉打分（带 64 条 / 5 分钟 TTL+LRU 缓存与瞬态重试）。
+/// 返回 `(按相关性降序的 (文档索引, 分数) 列表, 是否命中缓存)`。
+pub async fn rerank_documents_cached(
+    cfg: &AiConfig,
+    query: &str,
+    documents: &[String],
+    top_n: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<(usize, f64)>, bool), String> {
+    if documents.is_empty() || query.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    if !rerank_configured(cfg) {
+        return Err("未启用或未完整配置 Rerank 模型".to_string());
+    }
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let url = rerank_endpoint(cfg);
+    let model = cfg.rerank_model.trim().to_string();
+    let truncated_query = truncate(query.trim(), 1000);
+    let truncated_docs: Vec<String> = documents.iter().map(|d| truncate(d.trim(), 1800)).collect();
+    let effective_top_n = top_n
+        .unwrap_or(truncated_docs.len())
+        .clamp(1, truncated_docs.len());
+
+    let cache_key = RerankCacheKey {
+        endpoint: url.clone(),
+        model,
+        query_hash: md5_hash_str(&truncated_query),
+        docs_hash: md5_hash_strings(&truncated_docs),
+        top_n: effective_top_n,
+    };
+    if let Some(hit) = rerank_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        return Ok((hit, true));
+    }
+
+    let ranked = rerank_documents_uncached_prepared(
+        cfg,
+        &url,
+        &truncated_query,
+        &truncated_docs,
+        effective_top_n,
+        cancel,
+        RETRY_MAX_ATTEMPTS,
+        RETRY_BASE_DELAY,
+    )
+    .await?;
+    rerank_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, ranked.clone());
+    Ok((ranked, false))
+}
+
+/// 调用 Cross-Encoder `/rerank` 接口对候选文档按查询相关性交叉打分；支持取消检查、瞬态重试与 LRU 缓存。
+pub async fn rerank_documents(
+    cfg: &AiConfig,
+    query: &str,
+    documents: &[String],
+    top_n: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<(usize, f64)>, String> {
+    let (ranked, _) = rerank_documents_cached(cfg, query, documents, top_n, cancel).await?;
+    Ok(ranked)
+}
+
+#[tauri::command]
+pub async fn ai_rerank_test(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let cfg = load_config(&app)?;
+    if !rerank_configured(&cfg) {
+        return Err("请先开启交叉重排并填写 Rerank 模型与接口地址".to_string());
+    }
+    let started = Instant::now();
+    let docs = vec![
+        String::from("LAME is a lightweight AI-assisted Markdown editor with a local knowledge base."),
+        String::from("Today's weather forecast is mostly sunny with light winds."),
+    ];
+    let url = rerank_endpoint(&cfg);
+    // 连通性测试始终直连远端（不读缓存、不静默重试），如实反映可用性与延迟
+    let ranked = rerank_documents_uncached_prepared(
+        &cfg,
+        &url,
+        "LAME Markdown editor",
+        &docs,
+        2,
+        None,
+        1,
+        RETRY_BASE_DELAY,
+    )
+    .await?;
+    let (top_index, top_score) = ranked.first().copied().unwrap_or((0, 0.0));
+    Ok(serde_json::json!({
+        "model": cfg.rerank_model,
+        "top_index": top_index,
+        "top_score": top_score,
         "latency_ms": started.elapsed().as_millis() as u64,
     }))
 }
@@ -260,18 +1115,65 @@ fn save_config(app: &tauri::AppHandle, cfg: &AiConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// 给前端看的配置视图：不含 key 明文，只给「有没有」和末四位。
-#[tauri::command]
-pub fn ai_config_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let cfg = load_config(&app)?;
-    let hint = if cfg.api_key.len() >= 4 {
-        format!("••••{}", &cfg.api_key[cfg.api_key.len() - 4..])
-    } else if cfg.api_key.is_empty() {
+fn mask_key_hint(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() >= 4 {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••{}", tail)
+    } else if chars.is_empty() {
         String::new()
     } else {
         "••••".to_string()
-    };
-    Ok(serde_json::json!({
+    }
+}
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn next_profile_id(kind: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("prof-{}-{}-{}", kind, now_ms_u64(), seq)
+}
+
+fn normalize_profile_kind(kind: &str) -> Result<&'static str, String> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "llm" => Ok("llm"),
+        "embedding" => Ok("embedding"),
+        "reranker" | "rerank" => Ok("reranker"),
+        other => Err(format!("不支持的模型配置类别：{}", other)),
+    }
+}
+
+fn serialize_profile_view(p: &ModelProfile) -> serde_json::Value {
+    serde_json::json!({
+        "id": p.id,
+        "name": p.name,
+        "base_url": p.base_url,
+        "model": p.model,
+        "has_key": !p.api_key.is_empty(),
+        "key_hint": mask_key_hint(&p.api_key),
+        "updated_at": p.updated_at,
+    })
+}
+
+fn config_view_json(cfg: &AiConfig, config_dir: String) -> serde_json::Value {
+    let llm_list: Vec<serde_json::Value> = cfg.llm_profiles.iter().map(serialize_profile_view).collect();
+    let emb_list: Vec<serde_json::Value> = cfg
+        .embedding_profiles
+        .iter()
+        .map(serialize_profile_view)
+        .collect();
+    let rr_list: Vec<serde_json::Value> = cfg
+        .rerank_profiles
+        .iter()
+        .map(serialize_profile_view)
+        .collect();
+    serde_json::json!({
         "provider": cfg.provider,
         "base_url": cfg.base_url,
         "model": cfg.model,
@@ -280,20 +1182,367 @@ pub fn ai_config_get(app: tauri::AppHandle) -> Result<serde_json::Value, String>
         "extra_body": cfg.extra_body,
         "skip_temperature": cfg.skip_temperature,
         "has_key": !cfg.api_key.is_empty(),
-        "key_hint": hint,
+        "key_hint": mask_key_hint(&cfg.api_key),
         "search_api_url": cfg.search_api_url,
         "has_search_key": !cfg.search_api_key.is_empty(),
-        "search_key_hint": if cfg.search_api_key.len() >= 4 {
-            format!("••••{}", &cfg.search_api_key[cfg.search_api_key.len() - 4..])
-        } else { String::new() },
+        "search_key_hint": mask_key_hint(&cfg.search_api_key),
         "embedding_enabled": cfg.embedding_enabled,
         "embedding_base_url": cfg.embedding_base_url,
         "embedding_model": cfg.embedding_model,
         "has_embedding_key": !cfg.embedding_api_key.is_empty(),
-        "embedding_key_hint": if cfg.embedding_api_key.len() >= 4 {
-            format!("••••{}", &cfg.embedding_api_key[cfg.embedding_api_key.len() - 4..])
-        } else { String::new() },
-        "config_dir": config_path(&app)?.to_string_lossy().to_string(),
+        "embedding_key_hint": mask_key_hint(&cfg.embedding_api_key),
+        "rerank_enabled": cfg.rerank_enabled,
+        "rerank_base_url": cfg.rerank_base_url,
+        "rerank_model": cfg.rerank_model,
+        "has_rerank_key": !cfg.rerank_api_key.is_empty(),
+        "rerank_key_hint": mask_key_hint(&cfg.rerank_api_key),
+        "profiles": {
+            "llm": llm_list,
+            "embedding": emb_list,
+            "reranker": rr_list,
+        },
+        "active_profiles": {
+            "llm": cfg.active_llm_profile_id,
+            "embedding": cfg.active_embedding_profile_id,
+            "reranker": cfg.active_rerank_profile_id,
+        },
+        "config_dir": config_dir,
+    })
+}
+
+fn sync_active_profile_ids(cfg: &mut AiConfig) {
+    if !cfg.active_llm_profile_id.is_empty() {
+        let still_matches = cfg.llm_profiles.iter().any(|p| {
+            p.id == cfg.active_llm_profile_id && p.base_url == cfg.base_url && p.model == cfg.model
+        });
+        if !still_matches {
+            cfg.active_llm_profile_id.clear();
+        }
+    }
+    if !cfg.active_embedding_profile_id.is_empty() {
+        let still_matches = cfg.embedding_profiles.iter().any(|p| {
+            p.id == cfg.active_embedding_profile_id
+                && p.base_url == cfg.embedding_base_url
+                && p.model == cfg.embedding_model
+        });
+        if !still_matches {
+            cfg.active_embedding_profile_id.clear();
+        }
+    }
+    if !cfg.active_rerank_profile_id.is_empty() {
+        let still_matches = cfg.rerank_profiles.iter().any(|p| {
+            p.id == cfg.active_rerank_profile_id
+                && p.base_url == cfg.rerank_base_url
+                && p.model == cfg.rerank_model
+        });
+        if !still_matches {
+            cfg.active_rerank_profile_id.clear();
+        }
+    }
+}
+
+fn save_profile_in_config(
+    cfg: &mut AiConfig,
+    kind: &str,
+    name: &str,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    profile_id: Option<&str>,
+) -> Result<ModelProfile, String> {
+    let kind = normalize_profile_kind(kind)?;
+    let name_clean = name.trim();
+    if name_clean.is_empty() {
+        return Err("请填写配置备注名称".to_string());
+    }
+    let model_clean = model.trim();
+    if model_clean.is_empty() {
+        return Err("请先填写模型名称再保存配置".to_string());
+    }
+
+    let raw_url = base_url.trim().trim_end_matches('/');
+    let resolved_url = if !raw_url.is_empty() {
+        raw_url.to_string()
+    } else if kind != "llm" {
+        // embedding / reranker 留空地址时绑定当前生效的主 AI 地址，避免日后切换主 LLM 后失效
+        cfg.base_url.trim().trim_end_matches('/').to_string()
+    } else {
+        String::new()
+    };
+    if resolved_url.is_empty() {
+        return Err("请先填写接口地址再保存配置".to_string());
+    }
+
+    let explicit_key = api_key.map(|k| k.trim()).filter(|k| !k.is_empty());
+    let active_effective_url = match kind {
+        "llm" => cfg.base_url.trim().trim_end_matches('/'),
+        "embedding" => {
+            if !cfg.embedding_base_url.trim().is_empty() {
+                cfg.embedding_base_url.trim().trim_end_matches('/')
+            } else {
+                cfg.base_url.trim().trim_end_matches('/')
+            }
+        }
+        "reranker" => {
+            if !cfg.rerank_base_url.trim().is_empty() {
+                cfg.rerank_base_url.trim().trim_end_matches('/')
+            } else {
+                cfg.base_url.trim().trim_end_matches('/')
+            }
+        }
+        _ => "",
+    };
+    let same_active_url = !active_effective_url.is_empty()
+        && active_effective_url.eq_ignore_ascii_case(&resolved_url);
+    let fallback_active_key = if same_active_url {
+        match kind {
+            "llm" => cfg.api_key.clone(),
+            "embedding" => {
+                if !cfg.embedding_api_key.trim().is_empty() {
+                    cfg.embedding_api_key.clone()
+                } else {
+                    cfg.api_key.clone()
+                }
+            }
+            "reranker" => {
+                if !cfg.rerank_api_key.trim().is_empty() {
+                    cfg.rerank_api_key.clone()
+                } else {
+                    cfg.api_key.clone()
+                }
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
+    let list = match kind {
+        "llm" => &mut cfg.llm_profiles,
+        "embedding" => &mut cfg.embedding_profiles,
+        "reranker" => &mut cfg.rerank_profiles,
+        _ => unreachable!(),
+    };
+
+    let target_pos = profile_id
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|pid| list.iter().position(|p| p.id == pid))
+        .or_else(|| {
+            let lower = name_clean.to_lowercase();
+            list.iter().position(|p| p.name.trim().to_lowercase() == lower)
+        });
+
+    let existing_key = target_pos
+        .and_then(|i| list.get(i))
+        .filter(|p| p.base_url.trim().trim_end_matches('/').eq_ignore_ascii_case(&resolved_url))
+        .map(|p| p.api_key.clone())
+        .unwrap_or_default();
+
+    let resolved_key = if let Some(k) = explicit_key {
+        k.to_string()
+    } else if !existing_key.is_empty() {
+        existing_key
+    } else {
+        fallback_active_key
+    };
+
+    let now = now_ms_u64();
+    let saved = if let Some(pos) = target_pos {
+        let entry = &mut list[pos];
+        entry.name = name_clean.to_string();
+        entry.base_url = resolved_url.clone();
+        entry.model = model_clean.to_string();
+        entry.api_key = resolved_key.clone();
+        entry.updated_at = now;
+        entry.clone()
+    } else {
+        let entry = ModelProfile {
+            id: next_profile_id(kind),
+            name: name_clean.to_string(),
+            base_url: resolved_url.clone(),
+            model: model_clean.to_string(),
+            api_key: resolved_key.clone(),
+            updated_at: now,
+        };
+        list.push(entry.clone());
+        entry
+    };
+
+    match kind {
+        "llm" => {
+            cfg.base_url = saved.base_url.clone();
+            cfg.model = saved.model.clone();
+            cfg.api_key = saved.api_key.clone();
+            cfg.active_llm_profile_id = saved.id.clone();
+        }
+        "embedding" => {
+            cfg.embedding_enabled = true;
+            cfg.embedding_base_url = saved.base_url.clone();
+            cfg.embedding_model = saved.model.clone();
+            cfg.embedding_api_key = saved.api_key.clone();
+            cfg.active_embedding_profile_id = saved.id.clone();
+        }
+        "reranker" => {
+            cfg.rerank_enabled = true;
+            cfg.rerank_base_url = saved.base_url.clone();
+            cfg.rerank_model = saved.model.clone();
+            cfg.rerank_api_key = saved.api_key.clone();
+            cfg.active_rerank_profile_id = saved.id.clone();
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(saved)
+}
+
+fn apply_profile_in_config(cfg: &mut AiConfig, kind: &str, id: &str) -> Result<ModelProfile, String> {
+    let kind = normalize_profile_kind(kind)?;
+    let target_id = id.trim();
+    if target_id.is_empty() {
+        return Err("请选择要应用的模型配置".to_string());
+    }
+    let found = match kind {
+        "llm" => cfg.llm_profiles.iter().find(|p| p.id == target_id).cloned(),
+        "embedding" => cfg.embedding_profiles.iter().find(|p| p.id == target_id).cloned(),
+        "reranker" => cfg.rerank_profiles.iter().find(|p| p.id == target_id).cloned(),
+        _ => unreachable!(),
+    }
+    .ok_or_else(|| "未找到对应的已保存模型配置".to_string())?;
+
+    match kind {
+        "llm" => {
+            cfg.base_url = found.base_url.clone();
+            cfg.model = found.model.clone();
+            cfg.api_key = found.api_key.clone();
+            cfg.active_llm_profile_id = found.id.clone();
+        }
+        "embedding" => {
+            cfg.embedding_enabled = true;
+            cfg.embedding_base_url = found.base_url.clone();
+            cfg.embedding_model = found.model.clone();
+            cfg.embedding_api_key = found.api_key.clone();
+            cfg.active_embedding_profile_id = found.id.clone();
+        }
+        "reranker" => {
+            cfg.rerank_enabled = true;
+            cfg.rerank_base_url = found.base_url.clone();
+            cfg.rerank_model = found.model.clone();
+            cfg.rerank_api_key = found.api_key.clone();
+            cfg.active_rerank_profile_id = found.id.clone();
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(found)
+}
+
+fn delete_profile_in_config(cfg: &mut AiConfig, kind: &str, id: &str) -> Result<(), String> {
+    let kind = normalize_profile_kind(kind)?;
+    let target_id = id.trim();
+    if target_id.is_empty() {
+        return Err("未指定要删除的配置".to_string());
+    }
+    let removed = match kind {
+        "llm" => {
+            let before = cfg.llm_profiles.len();
+            cfg.llm_profiles.retain(|p| p.id != target_id);
+            if cfg.active_llm_profile_id == target_id {
+                cfg.active_llm_profile_id.clear();
+            }
+            cfg.llm_profiles.len() < before
+        }
+        "embedding" => {
+            let before = cfg.embedding_profiles.len();
+            cfg.embedding_profiles.retain(|p| p.id != target_id);
+            if cfg.active_embedding_profile_id == target_id {
+                cfg.active_embedding_profile_id.clear();
+            }
+            cfg.embedding_profiles.len() < before
+        }
+        "reranker" => {
+            let before = cfg.rerank_profiles.len();
+            cfg.rerank_profiles.retain(|p| p.id != target_id);
+            if cfg.active_rerank_profile_id == target_id {
+                cfg.active_rerank_profile_id.clear();
+            }
+            cfg.rerank_profiles.len() < before
+        }
+        _ => unreachable!(),
+    };
+    if !removed {
+        return Err("未找到要删除的模型配置".to_string());
+    }
+    Ok(())
+}
+
+/// 给前端看的配置视图：不含 key 明文，只给「有没有」和末四位。
+#[tauri::command]
+pub fn ai_config_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let cfg = load_config(&app)?;
+    let dir = config_path(&app)?.to_string_lossy().to_string();
+    Ok(config_view_json(&cfg, dir))
+}
+
+#[tauri::command]
+pub fn ai_profile_save(
+    app: tauri::AppHandle,
+    kind: String,
+    name: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    profile_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = load_config(&app)?;
+    let saved = save_profile_in_config(
+        &mut cfg,
+        &kind,
+        &name,
+        &base_url,
+        &model,
+        api_key.as_deref(),
+        profile_id.as_deref(),
+    )?;
+    save_config(&app, &cfg)?;
+    clear_ai_caches();
+    let dir = config_path(&app)?.to_string_lossy().to_string();
+    Ok(serde_json::json!({
+        "profile": serialize_profile_view(&saved),
+        "config": config_view_json(&cfg, dir),
+    }))
+}
+
+#[tauri::command]
+pub fn ai_profile_apply(
+    app: tauri::AppHandle,
+    kind: String,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = load_config(&app)?;
+    let applied = apply_profile_in_config(&mut cfg, &kind, &id)?;
+    save_config(&app, &cfg)?;
+    clear_ai_caches();
+    let dir = config_path(&app)?.to_string_lossy().to_string();
+    Ok(serde_json::json!({
+        "profile": serialize_profile_view(&applied),
+        "config": config_view_json(&cfg, dir),
+    }))
+}
+
+#[tauri::command]
+pub fn ai_profile_delete(
+    app: tauri::AppHandle,
+    kind: String,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = load_config(&app)?;
+    delete_profile_in_config(&mut cfg, &kind, &id)?;
+    save_config(&app, &cfg)?;
+    clear_ai_caches();
+    let dir = config_path(&app)?.to_string_lossy().to_string();
+    Ok(serde_json::json!({
+        "config": config_view_json(&cfg, dir),
     }))
 }
 
@@ -315,6 +1564,10 @@ pub fn ai_config_set(
     embedding_base_url: Option<String>,
     embedding_model: Option<String>,
     embedding_api_key: Option<String>,
+    rerank_enabled: Option<bool>,
+    rerank_base_url: Option<String>,
+    rerank_model: Option<String>,
+    rerank_api_key: Option<String>,
 ) -> Result<(), String> {
     let mut cfg = load_config(&app)?;
     cfg.provider = provider;
@@ -376,14 +1629,34 @@ pub fn ai_config_set(
             cfg.embedding_api_key = k;
         }
     }
-    save_config(&app, &cfg)
+    if let Some(enabled) = rerank_enabled {
+        cfg.rerank_enabled = enabled;
+    }
+    if let Some(u) = rerank_base_url {
+        cfg.rerank_base_url = u.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(m) = rerank_model {
+        cfg.rerank_model = m.trim().to_string();
+    }
+    if let Some(k) = rerank_api_key {
+        let k = k.trim().to_string();
+        if !k.is_empty() {
+            cfg.rerank_api_key = k;
+        }
+    }
+    sync_active_profile_ids(&mut cfg);
+    save_config(&app, &cfg)?;
+    clear_ai_caches();
+    Ok(())
 }
 
 #[tauri::command]
 pub fn ai_config_clear_key(app: tauri::AppHandle) -> Result<(), String> {
     let mut cfg = load_config(&app)?;
     cfg.api_key.clear();
-    save_config(&app, &cfg)
+    save_config(&app, &cfg)?;
+    clear_ai_caches();
+    Ok(())
 }
 
 /// content 支持两种形态：纯文本字符串，或 OpenAI 多模态数组
@@ -420,12 +1693,8 @@ fn endpoint(cfg: &AiConfig, path: &str) -> String {
     format!("{}/{}", cfg.base_url.trim_end_matches('/'), path)
 }
 
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(150))
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{}", e))
+fn client() -> Result<&'static reqwest::Client, String> {
+    shared_http_client()
 }
 
 fn merge_extras(mut body: serde_json::Value, cfg: &AiConfig) -> Result<serde_json::Value, String> {
@@ -520,23 +1789,20 @@ fn collect_citations(j: &serde_json::Value) -> Vec<serde_json::Value> {
 }
 
 /// 联网检索结果：标题、链接、摘要。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SearchHit {
     title: String,
     url: String,
     content: String,
 }
 
-/// 搜索结果短时缓存（进程内，5 分钟）：同一问题重复提问不重复扣 API 额度。
-type SearchCache = Mutex<HashMap<String, (Instant, Vec<SearchHit>)>>;
-static SEARCH_CACHE: std::sync::OnceLock<SearchCache> = std::sync::OnceLock::new();
-fn search_cache() -> &'static SearchCache {
-    SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// 调用搜索 API（默认 Tavily）检索。返回 (来源列表, 注入模型的资料文本)。
 /// 失败时返回 Err，调用方降级为「不联网」继续对话，不阻断用户。
-async fn web_search_call(cfg: &AiConfig, query: &str) -> Result<(Vec<SearchHit>, String), String> {
+async fn web_search_call(
+    cfg: &AiConfig,
+    query: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<SearchHit>, String), String> {
     let key = cfg.search_api_key.trim();
     if key.is_empty() {
         return Err("未配置搜索 API Key：请到 设置 → AI → 联网搜索填入 Tavily API Key".to_string());
@@ -545,14 +1811,23 @@ async fn web_search_call(cfg: &AiConfig, query: &str) -> Result<(Vec<SearchHit>,
     if q.is_empty() {
         return Err("没有可检索的问题".to_string());
     }
-    // 命中 5 分钟内的缓存直接用
-    if let Ok(mut cache) = search_cache().lock() {
-        if let Some((at, hits)) = cache.get(q) {
-            if at.elapsed() < Duration::from_secs(300) && !hits.is_empty() {
-                return Ok((hits.clone(), format_search_material(hits)));
-            }
+    if is_cancelled(cancel) {
+        return Err("CANCELLED".to_string());
+    }
+    let search_url = cfg.search_api_url.trim();
+    let cache_key = SearchCacheKey {
+        endpoint: search_url.to_string(),
+        query: q.to_string(),
+    };
+    // 命中 5 分钟内的有界 LRU 缓存直接返回（不含任何 API Key）
+    if let Some(hits) = search_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        if !hits.is_empty() {
+            return Ok((hits.clone(), format_search_material(&hits)));
         }
-        cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
     }
     let body = serde_json::json!({
         "query": q,
@@ -560,15 +1835,19 @@ async fn web_search_call(cfg: &AiConfig, query: &str) -> Result<(Vec<SearchHit>,
         "max_results": 5,
         "topic": "general",
     });
-    let resp = client()?
-        .post(&cfg.search_api_url)
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("搜索请求失败：{}", friendly_error(&e)))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let cli = shared_http_client()?;
+    let (status, text) = post_json_with_retry(
+        cli,
+        search_url,
+        key,
+        &body,
+        SEARCH_REQUEST_TIMEOUT,
+        2,
+        RETRY_BASE_DELAY,
+        cancel,
+        "搜索请求失败",
+    )
+    .await?;
     if !status.is_success() {
         let hint = match status.as_u16() {
             401 | 403 => "（搜索 API Key 无效或无权限）",
@@ -595,9 +1874,10 @@ async fn web_search_call(cfg: &AiConfig, query: &str) -> Result<(Vec<SearchHit>,
         return Err("搜索没有返回可用结果".to_string());
     }
     let material = format_search_material(&hits);
-    if let Ok(mut cache) = search_cache().lock() {
-        cache.insert(q.to_string(), (Instant::now(), hits.clone()));
-    }
+    search_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, hits.clone());
     Ok((hits, material))
 }
 
@@ -769,12 +2049,95 @@ fn refine_search_query(text: &str) -> String {
     q.trim().to_string()
 }
 
-/// 在字节缓冲里查找子串位置（UTF-8 安全：只在字节层比较 ASCII 分隔符）。
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+/// 在字节缓冲里查找最早出现的 SSE 事件分隔符（支持 `\n\n` 与 `\r\n\r\n`）。
+/// UTF-8 安全：`\r` (0x0D) / `\n` (0x0A) 绝不会出现在多字节 UTF-8 字符内部。
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if buf[i] == b'\r'
+            && i + 3 < buf.len()
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    None
+}
+
+/// SSE 增量微批缓冲器：
+/// - 首 token 零延迟立即发出，保证 TTFT（首字时间）完全不受影响；
+/// - 后续极碎增量按约 24ms 或累积 >=24 字符合并发送，避免高速模型 500 次/秒轰炸 IPC；
+/// - 复用单一 `String` 缓冲区，清零时不释放容量，避免频繁堆分配。
+struct SseDeltaBatcher {
+    pending: String,
+    pending_chars: usize,
+    first_token_sent: bool,
+    last_flush_at: Option<Instant>,
+    flush_interval: Duration,
+    flush_chars: usize,
+}
+
+impl SseDeltaBatcher {
+    fn new(flush_interval: Duration, flush_chars: usize) -> Self {
+        Self {
+            pending: String::with_capacity(flush_chars.max(1) * 4),
+            pending_chars: 0,
+            first_token_sent: false,
+            last_flush_at: None,
+            flush_interval,
+            flush_chars: flush_chars.max(1),
+        }
+    }
+
+    fn push_with<F: FnMut(&str)>(&mut self, delta: &str, now: Instant, mut emit: F) {
+        if delta.is_empty() {
+            return;
+        }
+        if !self.first_token_sent {
+            self.first_token_sent = true;
+            self.last_flush_at = Some(now);
+            emit(delta);
+            return;
+        }
+        self.pending.push_str(delta);
+        self.pending_chars += delta.chars().count();
+        let elapsed_due = self
+            .last_flush_at
+            .map(|t| now.saturating_duration_since(t) >= self.flush_interval)
+            .unwrap_or(true);
+        if self.pending_chars >= self.flush_chars || elapsed_due {
+            self.flush_with(now, emit);
+        }
+    }
+
+    fn flush_if_due_with<F: FnMut(&str)>(&mut self, now: Instant, emit: F) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let elapsed_due = self
+            .last_flush_at
+            .map(|t| now.saturating_duration_since(t) >= self.flush_interval)
+            .unwrap_or(true);
+        if elapsed_due {
+            self.flush_with(now, emit);
+        }
+    }
+
+    fn flush_with<F: FnMut(&str)>(&mut self, now: Instant, mut emit: F) {
+        if self.pending.is_empty() {
+            return;
+        }
+        emit(&self.pending);
+        self.pending.clear();
+        self.pending_chars = 0;
+        self.last_flush_at = Some(now);
+    }
 }
 
 /// 流式请求的取消标记。每个 request_id 一个 AtomicBool，前端点「停止」时置 true。
@@ -786,13 +2149,17 @@ fn stream_cancel_flag(state: &tauri::State<'_, StreamCancels>, request_id: &str)
     state
         .0
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(request_id.to_string(), flag.clone());
     flag
 }
 
 fn stream_cleanup(state: &tauri::State<'_, StreamCancels>, request_id: &str) {
-    state.0.lock().unwrap().remove(request_id);
+    state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(request_id);
 }
 
 fn emit_stream(app: &tauri::AppHandle, request_id: &str, kind: &str, payload: serde_json::Value) {
@@ -865,7 +2232,7 @@ pub async fn ai_chat_stream(
         }
         emit_stream(&app, &request_id, "searching", serde_json::json!({}));
         let query = refine_search_query_with_history(&messages);
-        match web_search_call(&cfg, &query).await {
+        match web_search_call(&cfg, &query, Some(&cancel)).await {
             Ok((hits, material)) => {
                 if cancel.load(Ordering::SeqCst) {
                     stream_cleanup(&state, &request_id);
@@ -889,7 +2256,7 @@ pub async fn ai_chat_stream(
                 }));
             }
             Err(e) => {
-                if cancel.load(Ordering::SeqCst) {
+                if e == "CANCELLED" || cancel.load(Ordering::SeqCst) {
                     stream_cleanup(&state, &request_id);
                     emit_stream(&app, &request_id, "cancelled", serde_json::json!({ "content": "" }));
                     return Ok(serde_json::json!({
@@ -906,10 +2273,24 @@ pub async fn ai_chat_stream(
             }
         }
     }
+    if cancel.load(Ordering::SeqCst) {
+        stream_cleanup(&state, &request_id);
+        emit_stream(&app, &request_id, "cancelled", serde_json::json!({ "content": "" }));
+        return Ok(serde_json::json!({
+            "content": "",
+            "model": cfg.model,
+            "usage": serde_json::Value::Null,
+            "finish_reason": "cancelled",
+            "latency_ms": 0,
+            "cancelled": true,
+            "citations": web_citations,
+        }));
+    }
     let body = build_stream_body(&cfg, messages, max_tokens, temperature)?;
 
     let mut req = client()?
         .post(endpoint(&cfg, "chat/completions"))
+        .timeout(CHAT_REQUEST_TIMEOUT)
         .json(&body);
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
@@ -943,12 +2324,14 @@ pub async fn ai_chat_stream(
 
     // 字节缓冲：UTF-8 汉字占 3 字节，TCP 分包可能把一个字切到两个 chunk。
     // 若对每个 chunk 单独 from_utf8_lossy，残缺字节会变成 U+FFFD（菱形问号乱码）。
-    // 因此按字节累积，只在完整的 "\n\n" 事件边界上严格解码。
-    let mut buf: Vec<u8> = Vec::new();
+    // 因此按字节累积，只在完整的事件边界上使用零拷贝切片解码，并在整个包处理完后一次性回收已消费前缀。
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut content = String::new();
     let mut model = cfg.model.clone();
     let mut usage = serde_json::Value::Null;
     let mut finish_reason = String::new();
+    let mut thinking_emitted = false;
+    let mut batcher = SseDeltaBatcher::new(SSE_BATCH_FLUSH_INTERVAL, SSE_BATCH_FLUSH_CHARS);
     // 联网检索的来源优先展示；模型若也返回 url_citation，按 URL 去重后置追加。
     let mut citations: Vec<serde_json::Value> = web_citations;
     let mut push_citations = |j: &serde_json::Value| {
@@ -963,6 +2346,9 @@ pub async fn ai_chat_stream(
     let mut stream = resp.bytes_stream();
     while let Some(item) = stream.next().await {
         if cancel.load(Ordering::SeqCst) {
+            batcher.flush_with(Instant::now(), |delta| {
+                emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": delta }));
+            });
             stream_cleanup(&state, &request_id);
             emit_stream(&app, &request_id, "cancelled", serde_json::json!({ "content": content }));
             return Ok(serde_json::json!({
@@ -978,6 +2364,9 @@ pub async fn ai_chat_stream(
         let chunk = match item {
             Ok(c) => c,
             Err(e) => {
+                batcher.flush_with(Instant::now(), |delta| {
+                    emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": delta }));
+                });
                 stream_cleanup(&state, &request_id);
                 let msg = format!("流式读取失败：{}", e);
                 emit_stream(&app, &request_id, "error", serde_json::json!({ "message": msg }));
@@ -985,17 +2374,21 @@ pub async fn ai_chat_stream(
             }
         };
         buf.extend_from_slice(&chunk);
-        // 只处理到最后一个完整的事件边界；边界后的字节（可能含半个汉字）留在缓冲里等下一个 chunk。
-        while let Some(pos) = find_bytes(&buf, b"\n\n") {
-            let event_bytes = buf[..pos].to_vec();
-            buf.drain(..pos + 2);
-            // 事件边界处应是完整 UTF-8；万一服务端发了非法序列，用 lossy 只影响这一条事件，
-            // 绝不会污染的后续内容（不再像之前那样逐 chunk 把半个字替换成 U+FFFD）。
-            let event = String::from_utf8_lossy(&event_bytes).into_owned();
+        // 零拷贝扫描完整事件边界；边界后的残缺字节留在缓冲里等下一个 chunk。
+        let mut cursor = 0usize;
+        let now = Instant::now();
+        while let Some((rel_pos, sep_len)) = find_sse_event_boundary(&buf[cursor..]) {
+            let event_slice = &buf[cursor..cursor + rel_pos];
+            cursor += rel_pos + sep_len;
+            // 合法 UTF-8 时 Cow::Borrowed 零堆分配；万一服务端发了非法字节序列，仅影响这一条事件。
+            let event = String::from_utf8_lossy(event_slice);
             for line in event.lines() {
                 let Some(data) = line.strip_prefix("data:") else { continue };
                 let data = data.trim_start();
                 if data == "[DONE]" {
+                    batcher.flush_with(now, |delta| {
+                        emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": delta }));
+                    });
                     continue;
                 }
                 let Ok(j) = serde_json::from_str::<serde_json::Value>(data) else { continue };
@@ -1016,42 +2409,75 @@ pub async fn ai_chat_stream(
                 if let Some(delta) = j["choices"][0]["delta"]["content"].as_str() {
                     if !delta.is_empty() {
                         content.push_str(delta);
-                        emit_stream(
-                            &app,
-                            &request_id,
-                            "chunk",
-                            serde_json::json!({ "delta": delta }),
-                        );
+                        batcher.push_with(delta, now, |batched| {
+                            emit_stream(
+                                &app,
+                                &request_id,
+                                "chunk",
+                                serde_json::json!({ "delta": batched }),
+                            );
+                        });
                     }
                 } else if let Some(reasoning) = j["choices"][0]["delta"]["reasoning_content"].as_str() {
-                    // 推理型模型会先输出 reasoning_content；不展示原文，只让用户知道模型在思考
-                    if !reasoning.is_empty() {
+                    // 推理型模型会先输出 reasoning_content；只发送一次 thinking 状态事件，避免高频轰炸 IPC
+                    if !reasoning.is_empty() && !thinking_emitted && content.is_empty() {
+                        thinking_emitted = true;
                         emit_stream(&app, &request_id, "thinking", serde_json::json!({}));
                     }
                 }
             }
         }
+        if cursor > 0 {
+            if cursor >= buf.len() {
+                buf.clear();
+            } else {
+                buf.drain(..cursor);
+            }
+        }
+        batcher.flush_if_due_with(Instant::now(), |batched| {
+            emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": batched }));
+        });
     }
 
     // 流结束后处理残留事件（某些服务端最后一个 data 事件不带结尾空行）
     if !buf.is_empty() {
-        let event = String::from_utf8_lossy(&buf).into_owned();
+        let now = Instant::now();
+        let event = String::from_utf8_lossy(&buf);
         for line in event.lines() {
             if let Some(data) = line.strip_prefix("data:") {
                 let data = data.trim_start();
                 if data == "[DONE]" { continue; }
                 if let Ok(j) = serde_json::from_str::<serde_json::Value>(data) {
                     push_citations(&j);
+                    if let Some(m) = j["model"].as_str() {
+                        if !m.is_empty() {
+                            model = m.to_string();
+                        }
+                    }
+                    if !j["usage"].is_null() {
+                        usage = j["usage"].clone();
+                    }
+                    if let Some(f) = j["choices"][0]["finish_reason"].as_str() {
+                        if !f.is_empty() {
+                            finish_reason = f.to_string();
+                        }
+                    }
                     if let Some(delta) = j["choices"][0]["delta"]["content"].as_str() {
                         if !delta.is_empty() {
                             content.push_str(delta);
-                            emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": delta }));
+                            batcher.push_with(delta, now, |batched| {
+                                emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": batched }));
+                            });
                         }
                     }
                 }
             }
         }
     }
+
+    batcher.flush_with(Instant::now(), |batched| {
+        emit_stream(&app, &request_id, "chunk", serde_json::json!({ "delta": batched }));
+    });
 
     stream_cleanup(&state, &request_id);
     let latency_ms = started.elapsed().as_millis();
@@ -1082,7 +2508,12 @@ pub async fn ai_chat_stream(
 /// 停止一个进行中的流式请求。
 #[tauri::command]
 pub fn ai_chat_stream_cancel(state: tauri::State<'_, StreamCancels>, request_id: String) -> Result<(), String> {
-    if let Some(flag) = state.0.lock().unwrap().get(&request_id) {
+    if let Some(flag) = state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&request_id)
+    {
         flag.store(true, Ordering::SeqCst);
     }
     Ok(())
@@ -1111,7 +2542,10 @@ pub async fn ai_chat(
 
     let body = build_body(&cfg, messages, max_tokens, temperature)?;
 
-    let mut req = client()?.post(endpoint(&cfg, "chat/completions")).json(&body);
+    let mut req = client()?
+        .post(endpoint(&cfg, "chat/completions"))
+        .timeout(CHAT_REQUEST_TIMEOUT)
+        .json(&body);
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
     }
@@ -1216,7 +2650,9 @@ pub async fn ai_models(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     if cfg.base_url.trim().is_empty() {
         return Err("先填 Base URL".to_string());
     }
-    let mut req = client()?.get(endpoint(&cfg, "models"));
+    let mut req = client()?
+        .get(endpoint(&cfg, "models"))
+        .timeout(MODELS_REQUEST_TIMEOUT);
     if !cfg.api_key.is_empty() {
         req = req.bearer_auth(&cfg.api_key);
     }
@@ -1380,6 +2816,974 @@ mod tests {
 
         cfg.embedding_base_url = "https://api.openai.com/v1/embeddings".into();
         assert_eq!(embedding_endpoint(&cfg), "https://api.openai.com/v1/embeddings");
+    }
+
+    #[test]
+    fn rerank_config_defaults_and_endpoint_resolution() {
+        let mut cfg = AiConfig::default();
+        assert!(!cfg.rerank_enabled);
+        assert!(!rerank_configured(&cfg));
+
+        cfg.rerank_enabled = true;
+        cfg.rerank_model = "BAAI/bge-reranker-v2-m3".into();
+        cfg.base_url = "https://api.siliconflow.cn/v1/".into();
+        assert!(rerank_configured(&cfg));
+        assert_eq!(rerank_endpoint(&cfg), "https://api.siliconflow.cn/v1/rerank");
+
+        cfg.rerank_base_url = "https://api.cohere.com/v2/rerank".into();
+        assert_eq!(rerank_endpoint(&cfg), "https://api.cohere.com/v2/rerank");
+    }
+
+    #[test]
+    fn parse_rerank_response_supports_cohere_dashscope_and_tei_formats() {
+        // Cohere / SiliconFlow / Jina / vLLM
+        let cohere = serde_json::json!({
+            "results": [
+                { "index": 1, "relevance_score": 0.15 },
+                { "index": 0, "relevance_score": 0.94 },
+                { "index": 99, "relevance_score": 0.99 }
+            ]
+        });
+        let r1 = parse_rerank_response(&cohere, 2).unwrap();
+        assert_eq!(r1, vec![(0, 0.94), (1, 0.15)]);
+
+        // DashScope output.results
+        let dash = serde_json::json!({
+            "output": {
+                "results": [
+                    { "index": 1, "relevance_score": 0.88 },
+                    { "index": 0, "relevance_score": 0.31 }
+                ]
+            }
+        });
+        let r2 = parse_rerank_response(&dash, 2).unwrap();
+        assert_eq!(r2, vec![(1, 0.88), (0, 0.31)]);
+
+        // HuggingFace TEI top-level array with `score`
+        let tei = serde_json::json!([
+            { "index": 0, "score": 0.42 },
+            { "index": 1, "score": 0.79 }
+        ]);
+        let r3 = parse_rerank_response(&tei, 2).unwrap();
+        assert_eq!(r3, vec![(1, 0.79), (0, 0.42)]);
+    }
+
+    #[test]
+    fn model_profiles_store_apply_delete_independently_across_three_kinds() {
+        let mut cfg = AiConfig::default();
+
+        // 1. 分别保存 llm / embedding / reranker 三类独立配置（各自绑定 URL、模型、Key、备注）
+        let p_llm1 = save_profile_in_config(
+            &mut cfg,
+            "llm",
+            "DeepSeek 主力",
+            "https://api.deepseek.com/",
+            "deepseek-chat",
+            Some("sk-ds-1111"),
+            None,
+        )
+        .unwrap();
+        let p_llm2 = save_profile_in_config(
+            &mut cfg,
+            "llm",
+            "OpenAI GPT",
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            Some("sk-oa-2222"),
+            None,
+        )
+        .unwrap();
+        let p_emb1 = save_profile_in_config(
+            &mut cfg,
+            "embedding",
+            "硅基 BGE-M3",
+            "https://api.siliconflow.cn/v1",
+            "BAAI/bge-m3",
+            Some("sk-sf-3333"),
+            None,
+        )
+        .unwrap();
+        let p_emb2 = save_profile_in_config(
+            &mut cfg,
+            "embedding",
+            "硅基 Qwen3-4B",
+            "https://api.siliconflow.cn/v1",
+            "Qwen/Qwen3-Embedding-4B",
+            None, // 留空自动继承当前同类别已保存 key
+            None,
+        )
+        .unwrap();
+        let p_rr1 = save_profile_in_config(
+            &mut cfg,
+            "reranker",
+            "硅基 Qwen3 重排",
+            "https://api.siliconflow.cn/v1",
+            "Qwen/Qwen3-Reranker-4B",
+            Some("sk-rr-4444"),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.llm_profiles.len(), 2);
+        assert_eq!(cfg.embedding_profiles.len(), 2);
+        assert_eq!(cfg.rerank_profiles.len(), 1);
+        assert_eq!(p_emb2.api_key, "sk-sf-3333", "留空 key 应继承同类别当前 key");
+        assert!(cfg.embedding_enabled && cfg.rerank_enabled);
+
+        // 2. 切换 LLM 配置不影响 embedding 和 reranker
+        apply_profile_in_config(&mut cfg, "llm", &p_llm1.id).unwrap();
+        assert_eq!(cfg.base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.model, "deepseek-chat");
+        assert_eq!(cfg.api_key, "sk-ds-1111");
+        assert_eq!(cfg.active_llm_profile_id, p_llm1.id);
+        assert_eq!(cfg.embedding_model, "Qwen/Qwen3-Embedding-4B");
+        assert_eq!(cfg.rerank_model, "Qwen/Qwen3-Reranker-4B");
+
+        // 3. 切换 Embedding 配置回 BGE-M3
+        apply_profile_in_config(&mut cfg, "embedding", &p_emb1.id).unwrap();
+        assert_eq!(cfg.embedding_model, "BAAI/bge-m3");
+        assert_eq!(cfg.embedding_api_key, "sk-sf-3333");
+        assert_eq!(cfg.active_embedding_profile_id, p_emb1.id);
+
+        // 4. 脱敏视图绝不暴露明文 key
+        let view = config_view_json(&cfg, "/tmp/ai-config.json".into());
+        let view_str = view.to_string();
+        assert!(!view_str.contains("sk-ds-1111"));
+        assert!(!view_str.contains("sk-sf-3333"));
+        assert!(!view_str.contains("sk-rr-4444"));
+        assert_eq!(view["profiles"]["llm"].as_array().unwrap().len(), 2);
+        assert_eq!(view["profiles"]["embedding"].as_array().unwrap().len(), 2);
+        assert_eq!(view["profiles"]["reranker"].as_array().unwrap().len(), 1);
+        assert_eq!(view["profiles"]["reranker"][0]["key_hint"], "••••4444");
+
+        // 5. 同备注名保存执行原地更新而非重复插入，且保留原 key
+        let updated = save_profile_in_config(
+            &mut cfg,
+            "reranker",
+            "硅基 Qwen3 重排",
+            "https://api.siliconflow.cn/v1",
+            "Qwen/Qwen3-Reranker-8B",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.rerank_profiles.len(), 1);
+        assert_eq!(updated.id, p_rr1.id);
+        assert_eq!(updated.api_key, "sk-rr-4444");
+        assert_eq!(cfg.rerank_model, "Qwen/Qwen3-Reranker-8B");
+
+        // 6. 切换不同接口地址且留空 key 时，绝不跨服务商泄漏上一个地址的 API Key
+        let p_local = save_profile_in_config(
+            &mut cfg,
+            "llm",
+            "本地 Ollama",
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5:14b",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(p_local.api_key.is_empty(), "不同接口地址留空 key 时不得继承其他服务商的密钥");
+
+        // 7. 删除指定类别配置并清理对应 active id
+        delete_profile_in_config(&mut cfg, "llm", &p_llm1.id).unwrap();
+        assert_eq!(cfg.llm_profiles.len(), 2);
+        assert!(cfg.llm_profiles.iter().any(|p| p.id == p_llm2.id));
+        assert!(cfg.llm_profiles.iter().any(|p| p.id == p_local.id));
+        assert_eq!(cfg.active_llm_profile_id, p_local.id);
+        delete_profile_in_config(&mut cfg, "llm", &p_local.id).unwrap();
+        assert!(cfg.active_llm_profile_id.is_empty());
+        assert_eq!(cfg.embedding_profiles.len(), 2);
+        assert_eq!(cfg.rerank_profiles.len(), 1);
+    }
+
+    // ---- Phase 2: 性能、并发、重试、缓存与流式微批测试 ----
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+
+    /// 避免并发测试间 `clear_ai_caches()` 相互干扰。
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    enum MockReply {
+        Json {
+            status: u16,
+            reason: &'static str,
+            headers: Vec<(&'static str, String)>,
+            body: String,
+        },
+        CloseAbruptly,
+    }
+
+    struct LocalMockServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        accepted_conns: Arc<AtomicUsize>,
+        handled_reqs: Arc<AtomicUsize>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalMockServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize, &str) -> MockReply + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepted_conns = Arc::new(AtomicUsize::new(0));
+            let handled_reqs = Arc::new(AtomicUsize::new(0));
+            let req_seq = Arc::new(AtomicUsize::new(0));
+            let handler = Arc::new(handler);
+
+            let stop_c = Arc::clone(&stop);
+            let conns_c = Arc::clone(&accepted_conns);
+            let reqs_c = Arc::clone(&handled_reqs);
+            let join = std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else { continue };
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    conns_c.fetch_add(1, Ordering::SeqCst);
+                    let h = Arc::clone(&handler);
+                    let seq = Arc::clone(&req_seq);
+                    let reqs = Arc::clone(&reqs_c);
+                    let stop_t = Arc::clone(&stop_c);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        loop {
+                            if stop_t.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let Some(body) = read_http_request_body(&mut stream) else {
+                                break;
+                            };
+                            let idx = seq.fetch_add(1, Ordering::SeqCst);
+                            reqs.fetch_add(1, Ordering::SeqCst);
+                            match h(idx, &body) {
+                                MockReply::CloseAbruptly => {
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                MockReply::Json {
+                                    status,
+                                    reason,
+                                    headers,
+                                    body: resp_body,
+                                } => {
+                                    let mut resp = format!(
+                                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+                                        status,
+                                        reason,
+                                        resp_body.len()
+                                    );
+                                    for (k, v) in headers {
+                                        resp.push_str(&format!("{}: {}\r\n", k, v));
+                                    }
+                                    resp.push_str("\r\n");
+                                    resp.push_str(&resp_body);
+                                    if stream.write_all(resp.as_bytes()).is_err()
+                                        || stream.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                accepted_conns,
+                handled_reqs,
+                join: Some(join),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+    }
+
+    impl Drop for LocalMockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn read_http_request_body(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let header_end;
+        loop {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_len)]).into_owned())
+    }
+
+    fn mock_embedding_cfg(base_url: String) -> AiConfig {
+        let mut cfg = AiConfig::default();
+        cfg.embedding_enabled = true;
+        cfg.embedding_base_url = base_url;
+        cfg.embedding_model = "mock-embed-v1".into();
+        cfg.embedding_api_key = "sk-secret-never-cache".into();
+        cfg
+    }
+
+    fn mock_rerank_cfg(base_url: String) -> AiConfig {
+        let mut cfg = AiConfig::default();
+        cfg.rerank_enabled = true;
+        cfg.rerank_base_url = base_url;
+        cfg.rerank_model = "mock-rerank-v1".into();
+        cfg.rerank_api_key = "sk-secret-rerank-never-cache".into();
+        cfg
+    }
+
+    #[test]
+    fn shared_http_client_reuses_singleton_and_keep_alive_connections() {
+        let c1 = shared_http_client().unwrap();
+        let c2 = shared_http_client().unwrap();
+        assert!(std::ptr::eq(c1, c2), "shared_http_client must return the exact same OnceLock instance");
+
+        // 对比基准：每次新建 Client（旧行为）vs 共享连接池 Client
+        let t_new = Instant::now();
+        for _ in 0..8 {
+            let _ = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap();
+        }
+        let new_client_us = t_new.elapsed().as_micros();
+
+        let t_pool = Instant::now();
+        for _ in 0..8 {
+            let _ = shared_http_client().unwrap();
+        }
+        let pooled_client_us = t_pool.elapsed().as_micros();
+        eprintln!(
+            "AI_CLIENT_INIT_8X new_us={} pooled_us={}",
+            new_client_us, pooled_client_us
+        );
+
+        let server = LocalMockServer::start(|_seq, body| {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let count = v["input"].as_array().map(|a| a.len()).unwrap_or(1);
+            let data: Vec<serde_json::Value> = (0..count)
+                .map(|i| serde_json::json!({ "index": i, "embedding": [1.0, i as f32] }))
+                .collect();
+            MockReply::Json {
+                status: 200,
+                reason: "OK",
+                headers: vec![],
+                body: serde_json::json!({ "data": data }).to_string(),
+            }
+        });
+
+        let cfg = mock_embedding_cfg(server.base_url());
+        tauri::async_runtime::block_on(async {
+            for i in 0..8 {
+                let vecs = embed_batches_concurrent(
+                    &cfg,
+                    &[format!("keepalive-probe-{}", i)],
+                    None,
+                    1,
+                    Duration::from_millis(5),
+                    |_, _| {},
+                )
+                .await
+                .unwrap();
+                assert_eq!(vecs.len(), 1);
+            }
+        });
+
+        let reqs = server.handled_reqs.load(Ordering::SeqCst);
+        let conns = server.accepted_conns.load(Ordering::SeqCst);
+        eprintln!("AI_KEEPALIVE_REUSE requests={} tcp_connections={}", reqs, conns);
+        assert_eq!(reqs, 8);
+        assert!(
+            conns <= 2,
+            "expected pooled keep-alive reuse across 8 requests, got {} TCP connections",
+            conns
+        );
+    }
+
+    #[test]
+    fn concurrent_batch_embedding_preserves_order_bounds_concurrency_and_reports_progress() {
+        let cur_in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let cur_c = Arc::clone(&cur_in_flight);
+        let peak_c = Arc::clone(&peak_in_flight);
+
+        let server = LocalMockServer::start(move |_seq, body| {
+            let now_active = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_c.fetch_max(now_active, Ordering::SeqCst);
+
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let inputs = v["input"].as_array().cloned().unwrap_or_default();
+            let first_id: usize = inputs
+                .first()
+                .and_then(|s| s.as_str())
+                .and_then(|s| s.strip_prefix("item-"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            // 刻意让较早的批次更慢，制造乱序完成，验证最终结果依然严格保持输入顺序
+            let delay_ms = match first_id / EMBED_BATCH_SIZE {
+                0 => 70,
+                1 => 50,
+                2 => 30,
+                _ => 20,
+            };
+            std::thread::sleep(Duration::from_millis(delay_ms));
+
+            // 刻意把批内 index 倒序返回，同时验证批内按 index 排序
+            let mut data: Vec<serde_json::Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let id: f32 = s
+                        .as_str()
+                        .and_then(|t| t.strip_prefix("item-"))
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(-1.0);
+                    serde_json::json!({ "index": i, "embedding": [id, id * 2.0] })
+                })
+                .collect();
+            data.reverse();
+
+            cur_c.fetch_sub(1, Ordering::SeqCst);
+            MockReply::Json {
+                status: 200,
+                reason: "OK",
+                headers: vec![],
+                body: serde_json::json!({ "data": data }).to_string(),
+            }
+        });
+
+        let cfg = mock_embedding_cfg(server.base_url());
+        let texts: Vec<String> = (0..128).map(|i| format!("item-{}", i)).collect(); // 8 batches of 16
+        let mut progress_log: Vec<(usize, usize)> = Vec::new();
+        let started = Instant::now();
+        let vecs = tauri::async_runtime::block_on(async {
+            embed_texts_with_progress(&cfg, &texts, None, |done, total| {
+                progress_log.push((done, total));
+            })
+            .await
+            .unwrap()
+        });
+        let elapsed_ms = started.elapsed().as_millis();
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        // 对比同批次顺序执行的下界时间：70 + 50 + 30 + 5*20 = 250ms
+        let seq_lower_bound_ms = 70u128 + 50 + 30 + 5 * 20;
+        eprintln!(
+            "AI_EMBED_CONCURRENT_8BATCHES seq_lower_bound_ms={} concurrent_ms={} speedup={:.2}x peak_in_flight={} progress_steps={}",
+            seq_lower_bound_ms,
+            elapsed_ms,
+            seq_lower_bound_ms as f64 / (elapsed_ms.max(1) as f64),
+            peak,
+            progress_log.len()
+        );
+
+        assert_eq!(vecs.len(), 128);
+        for (i, v) in vecs.iter().enumerate() {
+            assert_eq!(v, &vec![i as f32, (i * 2) as f32], "mismatch at index {}", i);
+        }
+        assert!(peak >= 2, "expected concurrent batches in flight, got peak={}", peak);
+        assert!(
+            peak <= EMBED_MAX_CONCURRENCY,
+            "concurrency must stay bounded at {}, got {}",
+            EMBED_MAX_CONCURRENCY,
+            peak
+        );
+        assert_eq!(progress_log.len(), 8);
+        assert_eq!(progress_log.last().copied(), Some((128, 128)));
+        assert!(
+            progress_log.windows(2).all(|w| w[0].0 < w[1].0),
+            "progress counts must strictly increase"
+        );
+    }
+
+    #[test]
+    fn concurrent_batch_embedding_honors_cancellation_before_and_midway() {
+        let server = LocalMockServer::start(|_seq, body| {
+            std::thread::sleep(Duration::from_millis(25));
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let count = v["input"].as_array().map(|a| a.len()).unwrap_or(1);
+            let data: Vec<serde_json::Value> = (0..count)
+                .map(|i| serde_json::json!({ "index": i, "embedding": [0.5, 0.5] }))
+                .collect();
+            MockReply::Json {
+                status: 200,
+                reason: "OK",
+                headers: vec![],
+                body: serde_json::json!({ "data": data }).to_string(),
+            }
+        });
+        let cfg = mock_embedding_cfg(server.base_url());
+        let texts: Vec<String> = (0..128).map(|i| format!("cancel-item-{}", i)).collect();
+
+        // 1. 发起前已取消：0 网络请求
+        let pre_cancel = AtomicBool::new(true);
+        let err = tauri::async_runtime::block_on(async {
+            embed_texts_with_progress(&cfg, &texts, Some(&pre_cancel), |_, _| {}).await
+        })
+        .unwrap_err();
+        assert_eq!(err, "CANCELLED");
+        assert_eq!(server.handled_reqs.load(Ordering::SeqCst), 0);
+
+        // 2. 首个批次回调触发取消：立即中止，后续排队批次不再发出
+        let mid_cancel = AtomicBool::new(false);
+        let err2 = tauri::async_runtime::block_on(async {
+            embed_texts_with_progress(&cfg, &texts, Some(&mid_cancel), |done, _| {
+                if done >= EMBED_BATCH_SIZE {
+                    mid_cancel.store(true, Ordering::Relaxed);
+                }
+            })
+            .await
+        })
+        .unwrap_err();
+        assert_eq!(err2, "CANCELLED");
+        let served = server.handled_reqs.load(Ordering::SeqCst);
+        assert!(
+            served < 8,
+            "expected cancellation to stop remaining queued batches, served={}",
+            served
+        );
+    }
+
+    #[test]
+    fn transient_retry_recovers_from_429_503_and_stale_socket_without_retrying_401() {
+        // 纯函数验证：可重试状态码与指数退避 + Retry-After 封顶
+        assert!(is_retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!is_retryable_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_status(reqwest::StatusCode::NOT_FOUND));
+
+        assert_eq!(
+            compute_retry_delay(0, None, Duration::from_millis(100)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            compute_retry_delay(1, None, Duration::from_millis(100)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            compute_retry_delay(0, Some(Duration::from_secs(120)), Duration::from_millis(100)),
+            RETRY_MAX_DELAY
+        );
+
+        // 1. 429 -> 503 -> 200 自动恢复
+        let server_flaky = LocalMockServer::start(|seq, _body| match seq {
+            0 => MockReply::Json {
+                status: 429,
+                reason: "Too Many Requests",
+                headers: vec![("Retry-After", "0".to_string())],
+                body: r#"{"error":"rate_limited"}"#.into(),
+            },
+            1 => MockReply::Json {
+                status: 503,
+                reason: "Service Unavailable",
+                headers: vec![],
+                body: r#"{"error":"upstream_busy"}"#.into(),
+            },
+            _ => MockReply::Json {
+                status: 200,
+                reason: "OK",
+                headers: vec![],
+                body: r#"{"data":[{"index":0,"embedding":[0.25,0.75]}]}"#.into(),
+            },
+        });
+        let cfg_flaky = mock_embedding_cfg(server_flaky.base_url());
+        let vecs = tauri::async_runtime::block_on(async {
+            embed_batches_concurrent(
+                &cfg_flaky,
+                &[String::from("retry-me")],
+                None,
+                3,
+                Duration::from_millis(10),
+                |_, _| {},
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(vecs, vec![vec![0.25, 0.75]]);
+        assert_eq!(server_flaky.handled_reqs.load(Ordering::SeqCst), 3);
+
+        // 2. 瞬态连接中断（模拟 stale keep-alive 断开）-> 重试成功
+        let server_drop = LocalMockServer::start(|seq, _body| {
+            if seq == 0 {
+                MockReply::CloseAbruptly
+            } else {
+                MockReply::Json {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![],
+                    body: r#"{"data":[{"index":0,"embedding":[0.9,0.1]}]}"#.into(),
+                }
+            }
+        });
+        let cfg_drop = mock_embedding_cfg(server_drop.base_url());
+        let vecs_drop = tauri::async_runtime::block_on(async {
+            embed_batches_concurrent(
+                &cfg_drop,
+                &[String::from("stale-socket")],
+                None,
+                3,
+                Duration::from_millis(10),
+                |_, _| {},
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(vecs_drop, vec![vec![0.9, 0.1]]);
+        assert_eq!(server_drop.handled_reqs.load(Ordering::SeqCst), 2);
+
+        // 3. 401 属于配置错误，绝不重试
+        let server_401 = LocalMockServer::start(|_seq, _body| MockReply::Json {
+            status: 401,
+            reason: "Unauthorized",
+            headers: vec![],
+            body: r#"{"error":"invalid_api_key"}"#.into(),
+        });
+        let cfg_401 = mock_embedding_cfg(server_401.base_url());
+        let err_401 = tauri::async_runtime::block_on(async {
+            embed_batches_concurrent(
+                &cfg_401,
+                &[String::from("bad-key")],
+                None,
+                3,
+                Duration::from_millis(10),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err()
+        });
+        assert!(err_401.contains("401"));
+        assert_eq!(server_401.handled_reqs.load(Ordering::SeqCst), 1);
+
+        // 4. 退避等待期间取消：立即中止而不是傻等完整退避时间
+        let server_503 = LocalMockServer::start(|_seq, _body| MockReply::Json {
+            status: 503,
+            reason: "Service Unavailable",
+            headers: vec![],
+            body: "busy".into(),
+        });
+        let cfg_503 = mock_embedding_cfg(server_503.base_url());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flip = Arc::clone(&cancel_flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_flip.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err_cancel = tauri::async_runtime::block_on(async {
+            embed_batches_concurrent(
+                &cfg_503,
+                &[String::from("cancel-during-backoff")],
+                Some(&cancel_flag),
+                3,
+                Duration::from_secs(2),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err()
+        });
+        let _ = flipper.join();
+        assert_eq!(err_cancel, "CANCELLED");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "retry backoff should abort quickly on cancel, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn ttl_lru_cache_eviction_expiration_and_endpoint_model_isolation() {
+        // 1. 纯 LRU 与 TTL 逻辑（确定性 Instant，无需 sleep）
+        let t0 = Instant::now();
+        let mut lru: TtlLruCache<&'static str, usize> =
+            TtlLruCache::new(2, Duration::from_secs(60));
+        lru.insert_at("a", 1, t0);
+        lru.insert_at("b", 2, t0 + Duration::from_secs(1));
+        assert_eq!(lru.get_at(&"a", t0 + Duration::from_secs(2)), Some(1)); // 刷新 "a" 的最近访问时间
+        lru.insert_at("c", 3, t0 + Duration::from_secs(3)); // 应淘汰最久未用的 "b"
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.get_at(&"b", t0 + Duration::from_secs(4)), None);
+        assert_eq!(lru.get_at(&"a", t0 + Duration::from_secs(4)), Some(1));
+        assert_eq!(lru.get_at(&"c", t0 + Duration::from_secs(4)), Some(3));
+        // 超过 TTL 自动过期
+        assert_eq!(lru.get_at(&"a", t0 + Duration::from_secs(60)), None);
+
+        // 2. 端到端查询向量缓存与 Rerank 缓存命中 / 隔离 / 失效
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_ai_caches();
+
+        let emb_server = LocalMockServer::start(|seq, _body| MockReply::Json {
+            status: 200,
+            reason: "OK",
+            headers: vec![],
+            body: serde_json::json!({
+                "data": [{ "index": 0, "embedding": [seq as f32 + 1.0, 0.5] }]
+            })
+            .to_string(),
+        });
+        let mut emb_cfg = mock_embedding_cfg(emb_server.base_url());
+        let key_debug = format!(
+            "{:?}",
+            QueryEmbedCacheKey {
+                endpoint: embedding_endpoint(&emb_cfg),
+                model: emb_cfg.embedding_model.clone(),
+                query: "rust lru".into(),
+            }
+        );
+        assert!(!key_debug.contains("sk-secret-never-cache"), "cache key must never contain API keys");
+
+        tauri::async_runtime::block_on(async {
+            let t_cold = Instant::now();
+            let (v1, hit1) = embed_query_cached(&emb_cfg, "  rust lru  ", None).await.unwrap();
+            let cold_us = t_cold.elapsed().as_micros();
+            assert!(!hit1);
+            let t_warm = Instant::now();
+            let (v2, hit2) = embed_query_cached(&emb_cfg, "rust lru", None).await.unwrap();
+            let warm_us = t_warm.elapsed().as_micros();
+            assert!(hit2);
+            assert_eq!(v1, v2);
+            assert_eq!(emb_server.handled_reqs.load(Ordering::SeqCst), 1);
+            eprintln!("AI_QUERY_EMBED_CACHE cold_us={} warm_us={}", cold_us, warm_us);
+
+            // 切换模型名 -> 独立缓存键，不误命中旧模型向量
+            emb_cfg.embedding_model = "mock-embed-v2".into();
+            let (v3, hit3) = embed_query_cached(&emb_cfg, "rust lru", None).await.unwrap();
+            assert!(!hit3);
+            assert_ne!(v1, v3);
+            assert_eq!(emb_server.handled_reqs.load(Ordering::SeqCst), 2);
+
+            // 显式清空缓存（配置变更路径调用）-> 失效重算
+            clear_ai_caches();
+            let (_v4, hit4) = embed_query_cached(&emb_cfg, "rust lru", None).await.unwrap();
+            assert!(!hit4);
+            assert_eq!(emb_server.handled_reqs.load(Ordering::SeqCst), 3);
+        });
+
+        // Rerank 缓存测试 + 文档边界无哈希碰撞
+        assert_ne!(
+            md5_hash_strings(&["ab".into(), "c".into()]),
+            md5_hash_strings(&["a".into(), "bc".into()])
+        );
+        let rr_server = LocalMockServer::start(|_seq, _body| MockReply::Json {
+            status: 200,
+            reason: "OK",
+            headers: vec![],
+            body: serde_json::json!({
+                "results": [
+                    { "index": 1, "relevance_score": 0.91 },
+                    { "index": 0, "relevance_score": 0.22 }
+                ]
+            })
+            .to_string(),
+        });
+        let rr_cfg = mock_rerank_cfg(rr_server.base_url());
+        let docs = vec!["doc alpha".to_string(), "doc beta".to_string()];
+        tauri::async_runtime::block_on(async {
+            let (r1, h1) = rerank_documents_cached(&rr_cfg, "beta", &docs, Some(2), None)
+                .await
+                .unwrap();
+            assert!(!h1);
+            assert_eq!(r1, vec![(1, 0.91), (0, 0.22)]);
+
+            let (r2, h2) = rerank_documents_cached(&rr_cfg, "beta", &docs, Some(2), None)
+                .await
+                .unwrap();
+            assert!(h2);
+            assert_eq!(r1, r2);
+            assert_eq!(rr_server.handled_reqs.load(Ordering::SeqCst), 1);
+
+            // 不同 top_n 不得误复用
+            let (_r3, h3) = rerank_documents_cached(&rr_cfg, "beta", &docs, Some(1), None)
+                .await
+                .unwrap();
+            assert!(!h3);
+            assert_eq!(rr_server.handled_reqs.load(Ordering::SeqCst), 2);
+
+            // 配置失效清空
+            clear_ai_caches();
+            let (_r4, h4) = rerank_documents_cached(&rr_cfg, "beta", &docs, Some(2), None)
+                .await
+                .unwrap();
+            assert!(!h4);
+            assert_eq!(rr_server.handled_reqs.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    #[test]
+    fn sse_delta_batcher_preserves_instant_ttft_reduces_ipc_and_parses_boundaries() {
+        let t0 = Instant::now();
+        let mut batcher = SseDeltaBatcher::new(Duration::from_millis(24), 24);
+        let mut emitted: Vec<String> = Vec::new();
+
+        // 1. 首 token 零延迟立刻发出（TTFT 无额外等待）
+        batcher.push_with("你", t0, |d| emitted.push(d.to_string()));
+        assert_eq!(emitted, vec!["你"]);
+
+        // 2. 紧随其后的碎 token 先缓冲
+        for i in 1..=5 {
+            batcher.push_with("好", t0 + Duration::from_millis(i * 2), |d| {
+                emitted.push(d.to_string())
+            });
+        }
+        assert_eq!(emitted.len(), 1, "sub-24ms/sub-24char deltas should stay buffered");
+
+        // 3. 到达 24ms 窗口触发一次合并发送
+        batcher.push_with("！", t0 + Duration::from_millis(24), |d| {
+            emitted.push(d.to_string())
+        });
+        assert_eq!(emitted, vec!["你", "好好好好好！"]);
+
+        // 4. 模拟高速模型 500 token/s（每 1ms 1 字符）：IPC 次数下降 >20x，正文 100% 一致
+        let mut fast_batcher = SseDeltaBatcher::new(SSE_BATCH_FLUSH_INTERVAL, SSE_BATCH_FLUSH_CHARS);
+        let mut fast_emits: Vec<String> = Vec::new();
+        let mut expected = String::new();
+        for i in 0..500u64 {
+            let ch = if i % 2 == 0 { "字" } else { "a" };
+            expected.push_str(ch);
+            fast_batcher.push_with(ch, t0 + Duration::from_millis(i), |d| {
+                fast_emits.push(d.to_string())
+            });
+        }
+        fast_batcher.flush_with(t0 + Duration::from_millis(500), |d| {
+            fast_emits.push(d.to_string())
+        });
+        let joined: String = fast_emits.concat();
+        eprintln!(
+            "AI_SSE_BATCH_500TOKENS raw_events=500 batched_ipc_events={}",
+            fast_emits.len()
+        );
+        assert_eq!(joined, expected);
+        assert_eq!(fast_emits[0], "字", "first token must flush immediately");
+        assert!(
+            fast_emits.len() <= 30,
+            "expected >=15x IPC reduction on 500 1-char tokens, got {} emits",
+            fast_emits.len()
+        );
+
+        // 5. SSE 边界查找同时兼容 \n\n 与 \r\n\r\n，且多字节中文跨包不乱码
+        assert_eq!(find_sse_event_boundary(b"data: a\n\ndata: b\r\n\r\n"), Some((7, 2)));
+        assert_eq!(find_sse_event_boundary(b"data: a\r\n\r\ndata: b\n\n"), Some((7, 4)));
+        let raw_cn = "data: 中文测试\r\n\r\n".as_bytes();
+        // 拆到汉字中间：前半不完整时返回 None，拼完后正确切分且零 U+FFFD
+        let split_at = 8;
+        let mut buf = raw_cn[..split_at].to_vec();
+        assert_eq!(find_sse_event_boundary(&buf), None);
+        buf.extend_from_slice(&raw_cn[split_at..]);
+        let (pos, sep) = find_sse_event_boundary(&buf).unwrap();
+        let decoded = String::from_utf8_lossy(&buf[..pos]);
+        assert_eq!(decoded, "data: 中文测试");
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert_eq!(pos + sep, buf.len());
+    }
+
+    #[test]
+    fn web_search_call_uses_pooled_client_bounded_cache_and_honors_cancellation() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_ai_caches();
+
+        let server = LocalMockServer::start(|_seq, _body| MockReply::Json {
+            status: 200,
+            reason: "OK",
+            headers: vec![],
+            body: serde_json::json!({
+                "results": [
+                    {
+                        "title": "LAME Docs",
+                        "url": "https://example.com/lame",
+                        "content": "Lightweight AI-assisted Markdown editor"
+                    }
+                ]
+            })
+            .to_string(),
+        });
+
+        let mut cfg = AiConfig::default();
+        cfg.search_api_key = "tvly-secret-never-cache".into();
+        cfg.search_api_url = format!("{}/search", server.base_url());
+
+        let search_key_dbg = format!(
+            "{:?}",
+            SearchCacheKey {
+                endpoint: cfg.search_api_url.clone(),
+                query: "lame editor".into(),
+            }
+        );
+        assert!(!search_key_dbg.contains("tvly-secret-never-cache"));
+
+        tauri::async_runtime::block_on(async {
+            // 取消检查优先于网络请求
+            let pre_cancel = AtomicBool::new(true);
+            let err = web_search_call(&cfg, "lame editor", Some(&pre_cancel))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "CANCELLED");
+            assert_eq!(server.handled_reqs.load(Ordering::SeqCst), 0);
+
+            // 首次调用命中网络，二次调用直接走有界 LRU 缓存
+            let (hits1, mat1) = web_search_call(&cfg, "lame editor", None).await.unwrap();
+            assert_eq!(hits1.len(), 1);
+            assert!(mat1.contains("LAME Docs"));
+            assert_eq!(server.handled_reqs.load(Ordering::SeqCst), 1);
+
+            let (hits2, _) = web_search_call(&cfg, "lame editor", None).await.unwrap();
+            assert_eq!(hits2.len(), 1);
+            assert_eq!(server.handled_reqs.load(Ordering::SeqCst), 1);
+
+            // 配置失效清理后重新查询
+            clear_ai_caches();
+            let (hits3, _) = web_search_call(&cfg, "lame editor", None).await.unwrap();
+            assert_eq!(hits3.len(), 1);
+            assert_eq!(server.handled_reqs.load(Ordering::SeqCst), 2);
+        });
     }
 
 }

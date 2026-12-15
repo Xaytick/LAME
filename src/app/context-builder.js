@@ -8,41 +8,453 @@ import {
   trimTextToTokens,
 } from './token-budget.js';
 
-function formatDocContext(currentDoc, selection, docBudget, viewModeName) {
-  if (!currentDoc) return { text: '', clipped: false };
-  const docLines = String(currentDoc.doc || '').split('\n');
-  const onlySel = Boolean(selection && selection.onlySelection && selection.fromLine && selection.toLine);
-  const fromLine = onlySel ? selection.fromLine : 1;
-  const toLine = onlySel ? selection.toLine : docLines.length;
-  const rangeLines = docLines.slice(fromLine - 1, toLine);
+const DOC_QUERY_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'what', 'how', 'why', 'when', 'where',
+  'please', 'help', 'about', 'can', 'you', 'could', 'would', 'should', 'into', 'your', 'our',
+  'are', 'was', 'were', 'been', 'have', 'has', 'had', 'not', 'but', 'all', 'any', 'some',
+  '请', '帮我', '麻烦', '请问', '一下', '怎么', '如何', '什么', '为什么', '这个', '那个', '这些', '那些',
+  '当前', '文档', '内容', '文章', '修改', '编辑', '解释', '总结', '概括', '说明', '一下', '可以', '是否',
+  '有没有', '需要', '进行', '部分', '地方', '问题', '这里', '那里',
+]);
 
-  const kept = [];
-  let usedTokens = 0;
-  for (let i = 0; i < rangeLines.length; i++) {
-    const lineWithNo = `${fromLine + i}|${rangeLines[i]}\n`;
-    const lineTokens = estimateTokens(lineWithNo);
-    if (usedTokens + lineTokens > docBudget && kept.length) break;
-    kept.push(lineWithNo);
-    usedTokens += lineTokens;
+function clampInt(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
+
+/** 提取文档内所有不在代码围栏中的 Markdown 标题与按标题划分的章节区间（1 基行号）。 */
+export function parseMarkdownSections(docLines) {
+  const lines = Array.isArray(docLines) ? docLines : [];
+  const total = lines.length;
+  const headings = [];
+  let inFence = false;
+  let fenceChar = '';
+  for (let i = 0; i < total; i++) {
+    const line = String(lines[i] || '');
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      continue;
+    }
+    if (inFence) continue;
+    const h = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (h) {
+      headings.push({
+        line: i + 1,
+        level: h[1].length,
+        title: h[2].trim(),
+      });
+    }
   }
 
-  const clipped = kept.length < rangeLines.length;
-  const visibleTo = fromLine + kept.length - 1;
-  const numbered = kept.join('').replace(/\n$/, '');
+  const sections = [];
+  if (headings.length) {
+    if (headings[0].line > 1) {
+      sections.push({ start: 1, end: headings[0].line - 1, heading: '', headingLine: 0 });
+    }
+    for (let i = 0; i < headings.length; i++) {
+      const start = headings[i].line;
+      const end = i + 1 < headings.length ? headings[i + 1].line - 1 : total;
+      sections.push({ start, end, heading: headings[i].title, headingLine: start });
+    }
+  } else {
+    const blockSize = 30;
+    for (let start = 1; start <= total; start += blockSize) {
+      sections.push({ start, end: Math.min(total, start + blockSize - 1), heading: '', headingLine: 0 });
+    }
+  }
+  return { headings, sections };
+}
+
+/** 从用户提问中提取用于定位长文档相关章节的关键词。 */
+function extractDocQueryTerms(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const terms = [];
+  const seen = new Set();
+  const push = (t) => {
+    const s = String(t || '').trim();
+    if (!s || s.length < 2 || DOC_QUERY_STOPWORDS.has(s) || seen.has(s)) return;
+    seen.add(s);
+    terms.push(s);
+  };
+
+  // ASCII 标识符、代码名、路径片段、版本号
+  const asciiMatches = q.match(/[a-z0-9_./-]{2,}/g) || [];
+  for (const tok of asciiMatches) {
+    push(tok);
+    if (tok.includes('/') || tok.includes('.') || tok.includes('-')) {
+      for (const sub of tok.split(/[/.\\-]+/)) {
+        if (sub.length >= 2) push(sub);
+      }
+    }
+  }
+
+  // 中文连续词段：短词直接收录，较长词段补 2–3 字切片便于命中标题与术语
+  const cjkRuns = q.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    if (run.length <= 6) {
+      push(run);
+    } else {
+      push(run.slice(0, 6));
+    }
+    if (run.length >= 3) {
+      for (let i = 0; i <= run.length - 2 && terms.length < 28; i++) {
+        push(run.slice(i, i + 2));
+      }
+    }
+  }
+  return terms.slice(0, 24);
+}
+
+/** 围绕指定锚点范围向两侧扩展行窗口，直到耗尽 token 预算（不超出 [minLine, maxLine]）。 */
+function expandLineWindow(lineTokens, minLine, maxLine, anchorStart, anchorEnd, budgetTokens) {
+  let start = clampInt(anchorStart, minLine, maxLine);
+  let end = clampInt(anchorEnd, start, maxLine);
+  let used = 0;
+  for (let ln = start; ln <= end; ln++) {
+    const cost = lineTokens[ln - 1] || 1;
+    if (used + cost > budgetTokens && ln > start) {
+      end = ln - 1;
+      break;
+    }
+    used += cost;
+  }
+  let expandUp = true;
+  while (used < budgetTokens && (start > minLine || end < maxLine)) {
+    let progressed = false;
+    if (expandUp && start > minLine) {
+      const cost = lineTokens[start - 2] || 1;
+      if (used + cost <= budgetTokens) {
+        start--;
+        used += cost;
+        progressed = true;
+      }
+    } else if (!expandUp && end < maxLine) {
+      const cost = lineTokens[end] || 1;
+      if (used + cost <= budgetTokens) {
+        end++;
+        used += cost;
+        progressed = true;
+      }
+    }
+    // 单侧碰壁或超预算时尝试另一侧
+    if (!progressed) {
+      if (expandUp && end < maxLine) {
+        const cost = lineTokens[end] || 1;
+        if (used + cost <= budgetTokens) {
+          end++;
+          used += cost;
+          progressed = true;
+        }
+      } else if (!expandUp && start > minLine) {
+        const cost = lineTokens[start - 2] || 1;
+        if (used + cost <= budgetTokens) {
+          start--;
+          used += cost;
+          progressed = true;
+        }
+      }
+    }
+    if (!progressed) break;
+    expandUp = !expandUp;
+  }
+  return { start, end, used };
+}
+
+function mergeLineRanges(ranges, lineTokens, maxBridgeGap = 2) {
+  if (!ranges.length) return [];
+  const sorted = ranges
+    .map(([s, e]) => [s, e])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [sorted[0]];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = sorted[i];
+    if (cur[0] <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], cur[1]);
+    } else if (cur[0] - prev[1] - 1 <= maxBridgeGap) {
+      let gapCost = 0;
+      for (let ln = prev[1] + 1; ln < cur[0]; ln++) gapCost += lineTokens[ln - 1] || 1;
+      if (gapCost <= 40) {
+        prev[1] = Math.max(prev[1], cur[1]);
+      } else {
+        merged.push(cur);
+      }
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+function rangeCoveredBy(start, end, ranges) {
+  return ranges.some(([s, e]) => start >= s && end <= e);
+}
+
+function subtractRanges(start, end, covered) {
+  let segs = [[start, end]];
+  for (const [cs, ce] of covered) {
+    const next = [];
+    for (const [s, e] of segs) {
+      if (ce < s || cs > e) {
+        next.push([s, e]);
+      } else {
+        if (s < cs) next.push([s, cs - 1]);
+        if (ce < e) next.push([ce + 1, e]);
+      }
+    }
+    segs = next;
+  }
+  return segs;
+}
+
+function formatRangeSummary(ranges) {
+  return ranges.map(([s, e]) => (s === e ? `第 ${s} 行` : `第 ${s}–${e} 行`)).join('、');
+}
+
+function formatDocContext(currentDoc, selection, docBudget, viewModeName, query = '') {
+  if (!currentDoc) return { text: '', clipped: false, ranges: [], hasOutline: false, matchedSections: 0 };
+  const docLines = String(currentDoc.doc || '').split('\n');
+  const totalLines = docLines.length;
+  const onlySel = Boolean(selection && selection.onlySelection && selection.fromLine && selection.toLine);
+  const fromLine = onlySel ? clampInt(selection.fromLine, 1, totalLines) : 1;
+  const toLine = onlySel ? clampInt(selection.toLine, fromLine, totalLines) : totalLines;
+
+  const lineTokens = new Array(totalLines);
+  let rangeTotalTokens = 0;
+  for (let ln = fromLine; ln <= toLine; ln++) {
+    const t = estimateTokens(`${ln}|${docLines[ln - 1]}\n`);
+    lineTokens[ln - 1] = t;
+    rangeTotalTokens += t;
+  }
+
   const saved = Boolean(currentDoc.path);
   const scopeName = onlySel ? '仅选区' : '当前文档';
+  const docHeader = `${scopeName}：${currentDoc.path || currentDoc.name || '未命名'}，共 ${totalLines} 行${saved ? '' : '（尚未保存到磁盘：无法插入本地图片，需先保存）'}。`;
+  const editScopeLine = onlySel ? `可修改范围：第 ${fromLine}–${toLine} 行（其余只读）。` : '可修改范围：全文。';
+
+  // 快路径：选区或整篇文档未超预算，完整发送（与旧格式逐字节一致）
+  if (rangeTotalTokens <= docBudget) {
+    const numbered = docLines
+      .slice(fromLine - 1, toLine)
+      .map((l, i) => `${fromLine + i}|${l}`)
+      .join('\n');
+    const parts = [docHeader, editScopeLine];
+    if (viewModeName) parts.push(`用户当前视图：${viewModeName}。`);
+    parts.push(`带行号的原文：\n${numbered}`);
+    return {
+      text: parts.join('\n\n'),
+      clipped: false,
+      ranges: [[fromLine, toLine]],
+      hasOutline: false,
+      matchedSections: 0,
+    };
+  }
+
+  // 仅选区模式但选区本身超预算：优先以光标为中心保留选区内容，否则从选区头部截断
+  if (onlySel) {
+    const rawCursor = Number.isInteger(selection?.cursorLine)
+      ? selection.cursorLine
+      : (Number.isInteger(currentDoc.cursorLine) ? currentDoc.cursorLine : null);
+    const anchor = rawCursor != null && rawCursor >= fromLine && rawCursor <= toLine ? rawCursor : fromLine;
+    const win = expandLineWindow(lineTokens, fromLine, toLine, anchor, anchor, docBudget);
+    const numbered = docLines
+      .slice(win.start - 1, win.end)
+      .map((l, i) => `${win.start + i}|${l}`)
+      .join('\n');
+    const parts = [
+      docHeader,
+      editScopeLine,
+      `注意：原文过长，下面只发送了第 ${win.start}–${win.end} 行；其余范围你看不到，不要对它们编造行号或内容。`,
+    ];
+    if (viewModeName) parts.push(`用户当前视图：${viewModeName}。`);
+    parts.push(`带行号的原文（仅第 ${win.start}–${win.end} 行）：\n${numbered}`);
+    return {
+      text: parts.join('\n\n'),
+      clipped: true,
+      ranges: [[win.start, win.end]],
+      hasOutline: false,
+      matchedSections: 0,
+    };
+  }
+
+  // 全文超预算：智能三段式摘录 = 文档大纲 + 光标/选区焦点窗口 + 提问相关章节
+  const { headings, sections } = parseMarkdownSections(docLines);
+  let outlineText = '';
+  let outlineTokens = 0;
+  if (headings.length) {
+    const outlineBudget = Math.min(520, Math.max(40, Math.floor(docBudget * 0.16)));
+    const outlineLines = [];
+    for (const h of headings) {
+      const entry = `L${h.line} ${'#'.repeat(h.level)} ${h.title}`;
+      const cost = estimateTokens(entry + '\n');
+      if (outlineTokens + cost > outlineBudget && outlineLines.length) {
+        const left = headings.length - outlineLines.length;
+        outlineLines.push(`…（其余 ${left} 个标题略）`);
+        break;
+      }
+      outlineLines.push(entry);
+      outlineTokens += cost;
+    }
+    outlineText = outlineLines.join('\n');
+  }
+
+  const contentBudget = Math.max(Math.min(120, docBudget), docBudget - outlineTokens - 20);
+  const queryTerms = extractDocQueryTerms(query);
+
+  // 确定焦点锚点（优先选区，其次光标行，最后文首）
+  let focusStart = 1;
+  let focusEnd = 1;
+  let hasExplicitFocus = false;
+  if (selection && Number.isInteger(selection.fromLine) && Number.isInteger(selection.toLine)) {
+    focusStart = clampInt(selection.fromLine, 1, totalLines);
+    focusEnd = clampInt(selection.toLine, focusStart, totalLines);
+    hasExplicitFocus = true;
+  } else if (Number.isInteger(selection?.cursorLine) || Number.isInteger(currentDoc.cursorLine)) {
+    const c = clampInt(selection?.cursorLine ?? currentDoc.cursorLine, 1, totalLines);
+    focusStart = c;
+    focusEnd = c;
+    hasExplicitFocus = true;
+  }
+
+  // 为所有章节按提问关键词打分
+  const scoredSections = [];
+  if (queryTerms.length) {
+    for (const sec of sections) {
+      const headLower = sec.heading.toLowerCase();
+      let score = 0;
+      const distinct = new Set();
+      let bestLine = sec.headingLine || sec.start;
+      let bestLineHits = -1;
+      for (const term of queryTerms) {
+        if (headLower && headLower.includes(term)) {
+          score += 5;
+          distinct.add(term);
+        }
+      }
+      for (let ln = sec.start; ln <= sec.end; ln++) {
+        const lower = String(docLines[ln - 1] || '').toLowerCase();
+        if (!lower) continue;
+        let lineHits = 0;
+        for (const term of queryTerms) {
+          if (lower.includes(term)) {
+            lineHits++;
+            distinct.add(term);
+          }
+        }
+        if (lineHits > 0) {
+          score += Math.min(3, lineHits);
+          if (lineHits > bestLineHits) {
+            bestLineHits = lineHits;
+            bestLine = ln;
+          }
+        }
+      }
+      score += distinct.size * 2;
+      if (score > 0) {
+        scoredSections.push({ ...sec, score, bestLine });
+      }
+    }
+    scoredSections.sort((a, b) => b.score - a.score || a.start - b.start);
+  }
+
+  const hasRemoteQueryMatches = scoredSections.some((sec) => sec.end < focusStart || sec.start > focusEnd);
+  const focusBudget = hasRemoteQueryMatches
+    ? Math.floor(contentBudget * (hasExplicitFocus ? 0.52 : 0.35))
+    : contentBudget;
+
+  const pickedRanges = [];
+  const focusWin = expandLineWindow(lineTokens, 1, totalLines, focusStart, focusEnd, focusBudget);
+  pickedRanges.push([focusWin.start, focusWin.end]);
+  let remainingBudget = Math.max(0, contentBudget - focusWin.used);
+
+  let matchedSections = 0;
+  if (scoredSections.length > 0 && remainingBudget > 40) {
+    const topMatches = scoredSections.slice(0, 3);
+    for (let idx = 0; idx < topMatches.length && remainingBudget > 40; idx++) {
+      const sec = topMatches[idx];
+      if (rangeCoveredBy(sec.start, sec.end, pickedRanges)) continue;
+      const uncoveredSegs = subtractRanges(sec.start, sec.end, pickedRanges);
+      if (!uncoveredSegs.length) continue;
+
+      const slotsLeft = Math.max(1, topMatches.length - idx);
+      const secBudget = Math.max(100, Math.floor(remainingBudget / slotsLeft));
+
+      // 优先选择包含最佳命中行的未覆盖区段
+      const targetSeg = uncoveredSegs.find(([s, e]) => sec.bestLine >= s && sec.bestLine <= e) || uncoveredSegs[0];
+      const anchorLine = clampInt(sec.bestLine, targetSeg[0], targetSeg[1]);
+      const win = expandLineWindow(lineTokens, targetSeg[0], targetSeg[1], anchorLine, anchorLine, secBudget);
+      pickedRanges.push([win.start, win.end]);
+      remainingBudget = Math.max(0, remainingBudget - win.used);
+      matchedSections++;
+
+      // 若该章节有独立标题行且未被窗口覆盖，顺带附上一行标题让模型明确上下文归属
+      if (sec.headingLine && sec.headingLine < win.start && !rangeCoveredBy(sec.headingLine, sec.headingLine, pickedRanges)) {
+        const hCost = lineTokens[sec.headingLine - 1] || 1;
+        if (hCost <= remainingBudget) {
+          pickedRanges.push([sec.headingLine, sec.headingLine]);
+          remainingBudget -= hCost;
+        }
+      }
+    }
+  }
+
+  // 若仍有剩余预算且文首未覆盖，补入文首标题/导语以便理解全局背景
+  if (remainingBudget > 80 && !rangeCoveredBy(1, 1, pickedRanges)) {
+    const firstStart = Math.min(...pickedRanges.map(([s]) => s));
+    if (firstStart > 1) {
+      const headWin = expandLineWindow(lineTokens, 1, firstStart - 1, 1, 1, Math.min(remainingBudget, 320));
+      pickedRanges.push([headWin.start, headWin.end]);
+      remainingBudget = Math.max(0, remainingBudget - headWin.used);
+    }
+  }
+
+  const finalRanges = mergeLineRanges(pickedRanges, lineTokens, 2);
+  const blocks = [];
+  for (let i = 0; i < finalRanges.length; i++) {
+    const [s, e] = finalRanges[i];
+    if (i === 0 && s > 1) {
+      blocks.push(`...（省略第 1–${s - 1} 行，未发送，不要对省略行编造行号或内容）...`);
+    } else if (i > 0) {
+      const prevEnd = finalRanges[i - 1][1];
+      if (s > prevEnd + 1) {
+        blocks.push(`...（省略第 ${prevEnd + 1}–${s - 1} 行，未发送，不要对省略行编造行号或内容）...`);
+      }
+    }
+    const chunk = docLines
+      .slice(s - 1, e)
+      .map((l, idx) => `${s + idx}|${l}`)
+      .join('\n');
+    blocks.push(chunk);
+  }
+  const lastEnd = finalRanges[finalRanges.length - 1][1];
+  if (lastEnd < totalLines) {
+    blocks.push(`...（省略第 ${lastEnd + 1}–${totalLines} 行，未发送，不要对省略行编造行号或内容）...`);
+  }
+
+  const rangeSummary = formatRangeSummary(finalRanges);
   const parts = [
-    `${scopeName}：${currentDoc.path || currentDoc.name || '未命名'}，共 ${docLines.length} 行${saved ? '' : '（尚未保存到磁盘：无法插入本地图片，需先保存）'}。`,
-    onlySel ? `可修改范围：第 ${fromLine}–${toLine} 行（其余只读）。` : '可修改范围：全文。',
+    docHeader,
+    editScopeLine,
+    `注意：原文过长，已按「${outlineText ? '文档大纲 + ' : ''}${hasExplicitFocus ? '光标/选区附近' : '文首'}${matchedSections > 0 ? ' + 问题相关章节' : ''}」智能摘录；已发送行范围：${rangeSummary}。未发送的省略区段你看不到，不要对它们编造行号或内容。`,
   ];
-  if (clipped) {
-    parts.push(`注意：原文过长，下面只发送了第 ${fromLine}–${visibleTo} 行；第 ${visibleTo + 1} 行之后的内容你看不到，不要对它们编造行号或内容。`);
-  }
-  if (viewModeName) {
-    parts.push(`用户当前视图：${viewModeName}。`);
-  }
-  parts.push(`带行号的原文${clipped ? `（仅第 ${fromLine}–${visibleTo} 行）` : ''}：\n${numbered}`);
-  return { text: parts.join('\n\n'), clipped };
+  if (viewModeName) parts.push(`用户当前视图：${viewModeName}。`);
+  if (outlineText) parts.push(`【文档大纲（行号）】\n${outlineText}`);
+  parts.push(`带行号的原文（已摘录 ${rangeSummary}）：\n${blocks.join('\n')}`);
+  return {
+    text: parts.join('\n\n'),
+    clipped: true,
+    ranges: finalRanges,
+    hasOutline: Boolean(outlineText),
+    matchedSections,
+  };
 }
 
 function profilePrefix(hit) {
@@ -147,47 +559,138 @@ function formatAttachmentsSection(attachments, attachBudget) {
  */
 export { formatKnowledgeSection as buildKnowledgeReference };
 
-const ANAPHORA_RE = /(它|它们|这个|那个|这些|那些|上面|前面|刚才|继续|展开|详细说说|对比一下|两者|前者|后者|\b(it|its|this|that|these|those|above|previous)\b)/i;
+const ANAPHORA_RE = /(它|它们|这个|那个|这些|那些|上面|前面|刚才|继续|展开|详细说说|再说说|具体说说|对比一下|两者|前者|后者|其中|里面|举个例子|给个示例|具体步骤|注意事项|优缺点|怎么用|怎么配置|怎么解决|还有吗|还有呢|为什么呢|\b(it|its|this|that|these|those|they|them|their|above|previous|former|latter|more details|for example|how to use|what else|why)\b)/i;
+const STRONG_PRONOUN_RE = /(它|它们|这个|那个|这些|那些|上面|前面|刚才|两者|前者|后者|\b(it|its|this|that|these|those|they|them|their|above|previous|former|latter)\b)/i;
 const LOCAL_EDIT_RE = /(改短|精简|润色|排版|整理格式|修正错别字|错别字|翻译|续写|扩写|重写|改写|总结当前|概括当前|提取大纲|生成目录|把第?\s*\d+\s*[行段节]|rewrite|polish|translate|summarize this|format this)/i;
 const WEB_INTENT_RE = /(最新|今年|近期|最近|目前|当前版本|价格|发布日期|新闻|官网|文档地址|查一下|查证|搜一下|搜索|联网|比较|对比|排名|推荐|什么是|是谁|多少|为什么|怎么解决|latest|recent|news|price|release|official|search|look up|202[4-9])/i;
 
-/**
- * 清洗检索词并在多轮指代追问时补齐上一轮主语（纯规则，零额外模型延迟）。
- */
-export function resolveRetrievalQuery(currentQuery, history = []) {
-  const cleanOne = (raw) => {
-    let q = String(raw || '').trim();
-    for (const prefix of ['请帮我', '帮我', '麻烦', '请问', '请', '结合知识库', '根据知识库', '查一下知识库', 'please ', 'help me ', 'can you ']) {
-      if (q.toLowerCase().startsWith(prefix.toLowerCase())) {
-        q = q.slice(prefix.length).trim();
+const QUERY_PREFIXES = [
+  '请帮我', '帮我', '麻烦帮我', '麻烦', '请问一下', '请问', '请',
+  '结合知识库', '根据知识库', '查一下知识库', '在知识库里', '在知识库中', '从知识库中',
+  '帮我查一下', '查一下', '我想问一下', '想了解一下', '顺便问一下', '顺便问下',
+  '能不能', '可以帮我',
+  'please ', 'help me ', 'can you ', 'could you ', 'would you ', 'tell me about ',
+];
+
+function cleanQueryPrefix(raw) {
+  let q = String(raw || '').trim();
+  for (let pass = 0; pass < 5; pass++) {
+    let changed = false;
+    const lower = q.toLowerCase();
+    for (const prefix of QUERY_PREFIXES) {
+      if (lower.startsWith(prefix.toLowerCase())) {
+        const next = q.slice(prefix.length).replace(/^[：:，,、\s]+/, '').trim();
+        if (next) {
+          q = next;
+          changed = true;
+          break;
+        }
       }
     }
-    return q.replace(/\s+/g, ' ').trim();
-  };
+    if (!changed) break;
+  }
+  return q.replace(/\s+/g, ' ').trim();
+}
 
-  const cur = cleanOne(currentQuery);
+function extractAnchorClause(rawText) {
+  let s = cleanQueryPrefix(rawText)
+    .replace(/^(那|那么|还有|另外|以及|and |so |also )\s*/i, '')
+    .trim();
+  const stripped = s
+    .replace(/(是怎么工作的|怎么工作|如何工作|是什么意思|是什么|有什么区别|有哪些|怎么做|怎么配置|怎么用|如何配置|如何实现|为什么|怎么样|吗|呢|啊|呀|吧)?[？?。！!\s]*$/i, '')
+    .trim();
+  if (stripped.length >= 2) s = stripped;
+  return s.slice(0, 64).trim();
+}
+
+function extractAssistantAnchorTerms(text) {
+  const s = String(text || '');
+  const terms = [];
+  const seen = new Set();
+  const push = (t) => {
+    const clean = String(t || '').trim();
+    if (!clean || clean.length < 2 || clean.length > 36 || seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    terms.push(clean);
+  };
+  const codeRe = /`([A-Za-z_][A-Za-z0-9_.:/-]{1,32}|[\u4e00-\u9fff]{2,14})`/g;
+  let m;
+  while ((m = codeRe.exec(s)) && terms.length < 3) push(m[1]);
+  if (terms.length < 2) {
+    const boldRe = /\*\*([^*]{2,24})\*\*/g;
+    while ((m = boldRe.exec(s)) && terms.length < 3) push(m[1]);
+  }
+  return terms;
+}
+
+/**
+ * 清洗检索词并在多轮指代/省略追问时补齐最近实质主题主语（纯规则，零额外模型延迟）。
+ */
+export function resolveRetrievalQuery(currentQuery, history = []) {
+  const cur = cleanQueryPrefix(currentQuery);
   if (!cur) return '';
 
-  const needsContext = cur.length <= 8 || ANAPHORA_RE.test(cur);
+  // 自包含的长问题（含具体名词且无明确代词）直接检索，避免多轮过度拼接引入噪声
+  const hasPronoun = STRONG_PRONOUN_RE.test(cur);
+  const needsContext = cur.length <= 8 || hasPronoun || (cur.length <= 22 && ANAPHORA_RE.test(cur));
+
   if (needsContext && Array.isArray(history) && history.length) {
-    for (let i = history.length - 1; i >= 0; i--) {
+    let fallbackAnchor = '';
+    let substantiveAnchor = '';
+    let userTurnsChecked = 0;
+
+    for (let i = history.length - 1; i >= 0 && userTurnsChecked < 5; i--) {
       const m = history[i];
       if (!m || m.role !== 'user') continue;
-      const prev = cleanOne(m.content);
+      const prev = cleanQueryPrefix(m.content);
       if (!prev || prev === cur || prev.startsWith('【')) continue;
-      const anchor = prev.slice(0, 60);
+      if (shouldSkipKnowledgeQuery(prev)) continue;
+      userTurnsChecked++;
+
+      const clause = extractAnchorClause(prev);
+      if (!clause) continue;
+      if (!fallbackAnchor) fallbackAnchor = clause;
+
+      // 跳过纯指代/极短的中间追问，向上溯源到真正的主题词（多跳追问）
+      const prevIsAnaphoric = clause.length <= 6 || STRONG_PRONOUN_RE.test(clause);
+      if (!prevIsAnaphoric) {
+        substantiveAnchor = clause;
+        break;
+      }
+    }
+
+    let anchor = substantiveAnchor || fallbackAnchor;
+    if (!anchor) {
+      // 无实质用户上文时，尝试从最近一条 assistant 回复提取反引号/加粗关键术语
+      for (let i = history.length - 1; i >= Math.max(0, history.length - 4); i--) {
+        const m = history[i];
+        if (m && m.role === 'assistant' && m.content) {
+          const terms = extractAssistantAnchorTerms(m.content);
+          if (terms.length) {
+            anchor = terms.join(' ');
+            break;
+          }
+        }
+      }
+    }
+
+    if (anchor) {
+      if (cur.toLowerCase().includes(anchor.toLowerCase())) {
+        return cur.slice(0, 160);
+      }
       return `${anchor} ${cur}`.slice(0, 160).trim();
     }
   }
   return cur.slice(0, 160);
 }
 
-const KB_SKIP_GREETING_RE = /^(你好|您好|hi|hello|hey|谢谢|感谢|thanks|thank you|好的|ok|okay|收到|明白|嗯|哦)[！!。.~～\s]*$/i;
-const KB_SKIP_EDIT_RE = /(排版整理|修正错别字|只改错别字|把第?\s*\d+\s*[行段]改短)/i;
-const KB_FORCE_RE = /(知识库|参考|资料|规范|约定|口令|背景|引用|根据|查一下)/i;
+const KB_GREETING_TOKEN = '(?:你好|您好|早上好|下午好|晚上好|早安|晚安|hi|hello|hey|yo|谢谢|多谢|感谢|辛苦了|辛苦|太棒了|不错|赞|thanks|thank you|thx|ty|好的|好|好嘞|好哒|行|ok|okay|收到|明白|明白了|懂了|了解|可以|没问题|嗯|嗯嗯|哦|喔|哈哈|呵呵|got it|sounds good|great|nice|cool|sure|np|no problem)';
+const KB_SKIP_GREETING_RE = new RegExp(`^${KB_GREETING_TOKEN}(?:[！!。.,，、~～?\\s👍👌🙏🎉😊😄]+${KB_GREETING_TOKEN}){0,2}[！!。.,，、~～?\\s👍👌🙏🎉😊😄]*$`, 'i');
+const KB_SKIP_EDIT_RE = /(排版整理|整理排版|美化排版|修正错别字|改错别字|检查错别字|只改错别字|纠正标点|统一标点|中英文加空格|盘古之白|格式化表格|整理表格格式|删掉空行|删除空行|合并空行|统计字数|一共多少字|一共多少行|把第?\s*\d+\s*[行段]改短|把第?\s*\d+\s*[行段]删掉|\b(fix typos?|format markdown|fix punctuation|count words?)\b)/i;
+const KB_FORCE_RE = /(知识库|参考|资料|规范|约定|口令|背景|引用|根据|查一下|术语|文档规范|历史记忆|项目记忆|笔记|\b(kb|knowledge|docs?|spec|glossary|reference)\b)/i;
 
 /**
- * 知识库检索意图门控：纯寒暄或纯机械排版/错别字指令跳过无效检索，避免无意义等待与噪声。
+ * 知识库检索意图门控：纯寒暄、纯确认或纯机械排版/错别字/统计指令跳过无效检索，避免无意义等待与噪声。
  */
 export function shouldSkipKnowledgeQuery(query) {
   const q = String(query || '').trim();
@@ -195,6 +698,9 @@ export function shouldSkipKnowledgeQuery(query) {
   if (KB_FORCE_RE.test(q)) return false;
   if (KB_SKIP_GREETING_RE.test(q)) return true;
   if (KB_SKIP_EDIT_RE.test(q)) return true;
+  // 纯符号/单字符噪声跳过（保留单个中文实体字以外的纯 ASCII 单字与标点）
+  const stripped = q.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (!stripped || (stripped.length === 1 && !/[\u4e00-\u9fff]/.test(stripped))) return true;
   return false;
 }
 
@@ -309,6 +815,7 @@ export function buildContext({
   history = [],
   knowledgeHits = [],
   viewModeName = '',
+  query = '',
   budget = {},
 } = {}) {
   const skillTokens = Array.isArray(skills)
@@ -328,7 +835,7 @@ export function buildContext({
   const warnings = [];
   const droppedSections = [];
 
-  const docRes = formatDocContext(currentDoc, selection, alloc.doc, viewModeName);
+  const docRes = formatDocContext(currentDoc, selection, alloc.doc, viewModeName, query);
   if (docRes.text) {
     parts.push(docRes.text);
     docParts.push(docRes.text);
@@ -360,5 +867,11 @@ export function buildContext({
     warnings,
     droppedSections,
     budgets: alloc,
+    docMeta: {
+      clipped: docRes.clipped,
+      ranges: docRes.ranges,
+      hasOutline: docRes.hasOutline,
+      matchedSections: docRes.matchedSections,
+    },
   };
 }

@@ -6,74 +6,74 @@
 // 分组：画布 / 正文 / 交互 / 结构 / 语法高亮
 export const PRESETS = [
   {
-    id: 'paper', name: '纸白', desc: '暖白护眼 · 浅色', tone: 'light',
+    id: 'paper', name: '素笺', desc: '暖白宣纸 · 浅色', tone: 'light',
     tokens: {
-      '--ed-bg': '#FCFCFA', '--ed-fg': '#2E3440', '--ed-fg-muted': '#6B7280', '--ed-fg-faint': '#9AA1AC',
-      '--ed-accent': '#2F6FEB', '--ed-selection': 'rgba(47,111,235,0.16)', '--ed-cursor': '#2F6FEB',
-      '--ed-activeline': 'rgba(15,23,42,0.045)', '--ed-border': '#E5E7EB', '--ed-quote-bg': '#F5F6F9',
-      '--ed-code-bg': '#F3F4F7', '--ed-code-border': '#E5E8EE',
-      '--ed-h': '#1F2937', '--ed-strong': '#111827', '--ed-em': '#111827', '--ed-link': '#2F6FEB',
-      '--ed-quote': '#6B7280', '--ed-string': '#B45309', '--ed-keyword': '#7C3AED',
-      '--ed-number': '#0F8A5F', '--ed-tag': '#0F8A5F', '--ed-attribute': '#B45309', '--ed-type': '#7C3AED',
+      '--ed-bg': '#FAF8F4', '--ed-fg': '#1F1E1C', '--ed-fg-muted': '#5C5851', '--ed-fg-faint': '#76726A',
+      '--ed-accent': '#2B59C3', '--ed-selection': 'rgba(43, 89, 195, 0.14)', '--ed-cursor': '#2B59C3',
+      '--ed-activeline': 'rgba(30, 26, 20, 0.032)', '--ed-border': '#E6E2DA', '--ed-quote-bg': '#F2EFE8',
+      '--ed-code-bg': '#F2EFE8', '--ed-code-border': '#E4DFD5',
+      '--ed-h': '#181715', '--ed-strong': '#141311', '--ed-em': '#2E2C28', '--ed-link': '#2B59C3',
+      '--ed-quote': '#5C5851', '--ed-string': '#9F5316', '--ed-keyword': '#6B46C1',
+      '--ed-number': '#1C7C54', '--ed-tag': '#1C7C54', '--ed-attribute': '#9F5316', '--ed-type': '#6B46C1',
     },
   },
   {
-    id: 'ink', name: '墨夜', desc: '经典蓝灰 · 深色', tone: 'dark',
+    id: 'ink', name: '墨砚', desc: '哑光玄墨 · 深色', tone: 'dark',
     tokens: {
-      '--ed-bg': '#191C22', '--ed-fg': '#E4E8EF', '--ed-fg-muted': '#9AA5B5', '--ed-fg-faint': '#7B8493',
-      '--ed-accent': '#5C92F7', '--ed-selection': 'rgba(92,146,247,0.22)', '--ed-cursor': '#5C92F7',
-      '--ed-activeline': 'rgba(255,255,255,0.055)', '--ed-border': '#2B313B', '--ed-quote-bg': '#1C2027',
-      '--ed-code-bg': '#21262E', '--ed-code-border': '#2E3540',
-      '--ed-h': '#F0F3F8', '--ed-strong': '#FFFFFF', '--ed-em': '#F0F3F8', '--ed-link': '#5C92F7',
-      '--ed-quote': '#9AA5B5', '--ed-string': '#E0A75F', '--ed-keyword': '#B79BF5',
-      '--ed-number': '#6CD3A5', '--ed-tag': '#6CD3A5', '--ed-attribute': '#E0A75F', '--ed-type': '#B79BF5',
+      '--ed-bg': '#191C22', '--ed-fg': '#E8E6E1', '--ed-fg-muted': '#9CA0AA', '--ed-fg-faint': '#7D8290',
+      '--ed-accent': '#739DF5', '--ed-selection': 'rgba(115, 157, 245, 0.20)', '--ed-cursor': '#739DF5',
+      '--ed-activeline': 'rgba(255, 255, 255, 0.035)', '--ed-border': '#292E38', '--ed-quote-bg': '#1E222A',
+      '--ed-code-bg': '#1E222A', '--ed-code-border': '#2C323E',
+      '--ed-h': '#F3F1EC', '--ed-strong': '#FAF8F4', '--ed-em': '#DDDAD3', '--ed-link': '#739DF5',
+      '--ed-quote': '#9CA0AA', '--ed-string': '#E3AE68', '--ed-keyword': '#BBA0F5',
+      '--ed-number': '#68CFA1', '--ed-tag': '#68CFA1', '--ed-attribute': '#E3AE68', '--ed-type': '#BBA0F5',
     },
   },
   {
-    id: 'sepia', name: '羊皮', desc: '复古米黄 · 浅色', tone: 'light',
+    id: 'sepia', name: '古卷', desc: '书页暖褐 · 浅色', tone: 'light',
     tokens: {
-      '--ed-bg': '#F5EFE3', '--ed-fg': '#4A3F32', '--ed-fg-muted': '#8A7A64', '--ed-fg-faint': '#A8997F',
-      '--ed-accent': '#9A6B3F', '--ed-selection': 'rgba(154,107,63,0.18)', '--ed-cursor': '#9A6B3F',
-      '--ed-activeline': 'rgba(120,90,50,0.05)', '--ed-border': '#E4D9C3', '--ed-quote-bg': '#EFE5D0',
-      '--ed-code-bg': '#EBDDBF', '--ed-code-border': '#DCCBAB',
-      '--ed-h': '#4A3F32', '--ed-strong': '#3A2F24', '--ed-em': '#4A3F32', '--ed-link': '#9A6B3F',
-      '--ed-quote': '#8A7A64', '--ed-string': '#A15C37', '--ed-keyword': '#8C4B6B',
-      '--ed-number': '#6E7A46', '--ed-tag': '#6E7A46', '--ed-attribute': '#A15C37', '--ed-type': '#8C4B6B',
+      '--ed-bg': '#F4EEE1', '--ed-fg': '#352B20', '--ed-fg-muted': '#746450', '--ed-fg-faint': '#8F7E68',
+      '--ed-accent': '#9C562B', '--ed-selection': 'rgba(156, 86, 43, 0.16)', '--ed-cursor': '#9C562B',
+      '--ed-activeline': 'rgba(100, 72, 36, 0.04)', '--ed-border': '#E0D5C0', '--ed-quote-bg': '#ECE3D0',
+      '--ed-code-bg': '#EAE0CC', '--ed-code-border': '#D8CBB1',
+      '--ed-h': '#292017', '--ed-strong': '#221A12', '--ed-em': '#3D3124', '--ed-link': '#9C562B',
+      '--ed-quote': '#746450', '--ed-string': '#9A4D2A', '--ed-keyword': '#7C4668',
+      '--ed-number': '#55723E', '--ed-tag': '#55723E', '--ed-attribute': '#9A4D2A', '--ed-type': '#7C4668',
     },
   },
   {
-    id: 'forest', name: '森林', desc: '低饱和绿 · 深色', tone: 'dark',
+    id: 'forest', name: '松烟', desc: '深林苔影 · 深色', tone: 'dark',
     tokens: {
-      '--ed-bg': '#16211C', '--ed-fg': '#DCE8DF', '--ed-fg-muted': '#8FA89A', '--ed-fg-faint': '#718778',
-      '--ed-accent': '#3FBB8B', '--ed-selection': 'rgba(63,187,139,0.2)', '--ed-cursor': '#3FBB8B',
-      '--ed-activeline': 'rgba(255,255,255,0.045)', '--ed-border': '#25342C', '--ed-quote-bg': '#1E2D26',
-      '--ed-code-bg': '#1B2A22', '--ed-code-border': '#2A3D31',
-      '--ed-h': '#E8F2EB', '--ed-strong': '#FFFFFF', '--ed-em': '#E8F2EB', '--ed-link': '#3FBB8B',
-      '--ed-quote': '#8FA89A', '--ed-string': '#A8C97F', '--ed-keyword': '#C9A0DC',
-      '--ed-number': '#E0B87A', '--ed-tag': '#7FC9A5', '--ed-attribute': '#A8C97F', '--ed-type': '#C9A0DC',
+      '--ed-bg': '#141C18', '--ed-fg': '#E0EAE3', '--ed-fg-muted': '#91A89B', '--ed-fg-faint': '#738A7D',
+      '--ed-accent': '#4BB88E', '--ed-selection': 'rgba(75, 184, 142, 0.20)', '--ed-cursor': '#4BB88E',
+      '--ed-activeline': 'rgba(255, 255, 255, 0.036)', '--ed-border': '#24332B', '--ed-quote-bg': '#19241E',
+      '--ed-code-bg': '#19241E', '--ed-code-border': '#283A30',
+      '--ed-h': '#EDF5EF', '--ed-strong': '#F5FAF7', '--ed-em': '#D5E3D9', '--ed-link': '#4BB88E',
+      '--ed-quote': '#91A89B', '--ed-string': '#AECB7E', '--ed-keyword': '#C4A2DC',
+      '--ed-number': '#E0B87A', '--ed-tag': '#7FC9A5', '--ed-attribute': '#AECB7E', '--ed-type': '#C4A2DC',
     },
   },
   {
-    id: 'dusk', name: '暮紫', desc: '柔和紫调 · 深色', tone: 'dark',
+    id: 'dusk', name: '暮岚', desc: '薄暮藤紫 · 深色', tone: 'dark',
     tokens: {
-      '--ed-bg': '#1E1B2E', '--ed-fg': '#E6E1F0', '--ed-fg-muted': '#9A92B5', '--ed-fg-faint': '#7B7396',
-      '--ed-accent': '#A583F0', '--ed-selection': 'rgba(165,131,240,0.22)', '--ed-cursor': '#A583F0',
-      '--ed-activeline': 'rgba(255,255,255,0.05)', '--ed-border': '#312B49', '--ed-quote-bg': '#241F3A',
-      '--ed-code-bg': '#282341', '--ed-code-border': '#3A3357',
-      '--ed-h': '#F0ECFA', '--ed-strong': '#FFFFFF', '--ed-em': '#F0ECFA', '--ed-link': '#A583F0',
-      '--ed-quote': '#9A92B5', '--ed-string': '#E0A75F', '--ed-keyword': '#C9A0F5',
-      '--ed-number': '#7FD4B0', '--ed-tag': '#7FD4B0', '--ed-attribute': '#E0A75F', '--ed-type': '#C9A0F5',
+      '--ed-bg': '#1A1826', '--ed-fg': '#E8E4F2', '--ed-fg-muted': '#9B95B5', '--ed-fg-faint': '#7E7799',
+      '--ed-accent': '#A68BF0', '--ed-selection': 'rgba(166, 139, 240, 0.20)', '--ed-cursor': '#A68BF0',
+      '--ed-activeline': 'rgba(255, 255, 255, 0.038)', '--ed-border': '#2D2842', '--ed-quote-bg': '#201D30',
+      '--ed-code-bg': '#211E33', '--ed-code-border': '#342E4E',
+      '--ed-h': '#F2EFFA', '--ed-strong': '#FAF8FF', '--ed-em': '#DDD7EC', '--ed-link': '#A68BF0',
+      '--ed-quote': '#9B95B5', '--ed-string': '#E3AE68', '--ed-keyword': '#CAA6F7',
+      '--ed-number': '#75D2B2', '--ed-tag': '#75D2B2', '--ed-attribute': '#E3AE68', '--ed-type': '#CAA6F7',
     },
   },
   {
-    id: 'terminal', name: '终端', desc: '高对比极客 · 深色', tone: 'dark',
+    id: 'terminal', name: '玄铁', desc: '石墨极简 · 深色', tone: 'dark',
     tokens: {
-      '--ed-bg': '#0D1117', '--ed-fg': '#E6EDF3', '--ed-fg-muted': '#8B949E', '--ed-fg-faint': '#6E7681',
-      '--ed-accent': '#58A6FF', '--ed-selection': 'rgba(88,166,255,0.24)', '--ed-cursor': '#58A6FF',
-      '--ed-activeline': 'rgba(255,255,255,0.05)', '--ed-border': '#21262D', '--ed-quote-bg': '#161B22',
-      '--ed-code-bg': '#161B22', '--ed-code-border': '#30363D',
-      '--ed-h': '#F0F6FC', '--ed-strong': '#FFFFFF', '--ed-em': '#F0F6FC', '--ed-link': '#58A6FF',
-      '--ed-quote': '#8B949E', '--ed-string': '#A5D6FF', '--ed-keyword': '#FF7B72',
+      '--ed-bg': '#101317', '--ed-fg': '#E6EBF0', '--ed-fg-muted': '#8E97A4', '--ed-fg-faint': '#727B88',
+      '--ed-accent': '#58A6FF', '--ed-selection': 'rgba(88, 166, 255, 0.22)', '--ed-cursor': '#58A6FF',
+      '--ed-activeline': 'rgba(255, 255, 255, 0.036)', '--ed-border': '#222730', '--ed-quote-bg': '#161A21',
+      '--ed-code-bg': '#151920', '--ed-code-border': '#2A303B',
+      '--ed-h': '#F2F6FA', '--ed-strong': '#FFFFFF', '--ed-em': '#DCE3EA', '--ed-link': '#58A6FF',
+      '--ed-quote': '#8E97A4', '--ed-string': '#A5D6FF', '--ed-keyword': '#F28B82',
       '--ed-number': '#79C0FF', '--ed-tag': '#7EE787', '--ed-attribute': '#A5D6FF', '--ed-type': '#FFA657',
     },
   },
@@ -91,14 +91,21 @@ export const ED_VAR_KEYS = [
   '--ed-code-fg', '--ed-builtin', '--ed-variable', '--ed-operator', '--ed-meta', '--ed-property',
 ];
 
-// 全组件换色时覆盖的 UI 变量键（这些变量原本由 data-mode/data-scheme 的 CSS 规则提供）
+// 全组件换色时覆盖的 UI 变量键（完整覆盖 5 层表面、边框、强调色、阴影、语义态与 Markdown 语法色）
 export const UI_VAR_KEYS = [
-  '--bg', '--bg-app', '--bg-panel', '--bg-hover', '--bg-active',
+  'color-scheme',
+  '--bg', '--bg-app', '--bg-panel', '--bg-subtle', '--bg-elevated',
+  '--bg-hover', '--bg-active',
   '--border', '--border-strong',
-  '--text', '--text-dim', '--text-faint',
+  '--text', '--text-dim', '--text-faint', '--text-muted',
   '--code-bg', '--code-border',
-  '--accent', '--accent-hover', '--accent-soft',
-  '--shadow-pop', '--shadow-sm', '--mark', '--scroll-thumb',
+  '--accent', '--accent-solid', '--accent-hover', '--accent-soft', '--accent-strong',
+  '--success', '--warning', '--danger', '--info',
+  '--backdrop',
+  '--shadow-xs', '--shadow-sm', '--shadow-card', '--shadow-pop', '--shadow-modal',
+  '--shadow-btn-accent', '--shadow-btn-accent-hover', '--shadow-btn-ghost',
+  '--mark', '--scroll-thumb',
+  '--md-syntax', '--md-heading', '--md-strong', '--md-em', '--md-code', '--md-link', '--md-quote',
 ];
 
 export const CANVASES = [
@@ -118,9 +125,9 @@ export const DEFAULT_THEME_PARAMS = {
   imageBlur: 0,            // 图片模糊度 0..20 px
   imageSize: 'cover',      // cover | contain | repeat
   typography: {
-    lineHeight: 1.68,      // 编辑区行高
+    lineHeight: 1.72,      // 编辑区行高
     letterSpacing: 0,      // 编辑区字距（px）
-    maxWidth: 860,         // 正文最大宽度（px），0 表示不限
+    maxWidth: 760,         // 正文最大宽度（px），0 表示不限
     activeLine: true,      // 当前行高亮
     cursorWidth: 2,        // 光标宽度（px）
   },
@@ -213,7 +220,7 @@ export function tokensFromColors(colors, tone) {
     '--ed-accent': accent,
     '--ed-selection': rgba(accent, dark ? 0.24 : 0.16),
     '--ed-cursor': accent,
-    '--ed-activeline': rgba(accent, dark ? 0.08 : 0.055),
+    '--ed-activeline': rgba(accent, dark ? 0.048 : 0.036),
     '--ed-border': border,
     '--ed-quote-bg': quoteBg,
     '--ed-code-bg': codeBg,
@@ -282,29 +289,69 @@ function deriveUiVars(T, dark) {
   const fg = T['--ed-fg'];
   const dim = T['--ed-fg-muted'];
   const faint = T['--ed-fg-faint'];
-  const border = T['--ed-border'];
   const accent = T['--ed-accent'];
+  const accentSolid = dark ? mixHex(accent, '#000000', 0.24) : accent;
 
   return {
+    'color-scheme': dark ? 'dark' : 'light',
     '--bg': bg,
-    '--bg-app': mixHex(bg, dark ? '#000000' : '#9aa5b5', dark ? 0.35 : 0.07),
-    '--bg-panel': mixHex(bg, fg, dark ? 0.055 : 0.022),
-    '--bg-hover': rgba(fg, dark ? 0.07 : 0.05),
-    '--bg-active': rgba(fg, dark ? 0.11 : 0.085),
-    '--border': border,
-    '--border-strong': mixHex(border, fg, dark ? 0.18 : 0.12),
+    '--bg-app': mixHex(bg, dark ? '#000000' : '#A69F93', dark ? 0.38 : 0.09),
+    '--bg-panel': mixHex(bg, dark ? '#000000' : '#B0A89B', dark ? 0.20 : 0.045),
+    '--bg-subtle': mixHex(bg, dark ? '#000000' : '#A8A092', dark ? 0.28 : 0.10),
+    '--bg-elevated': dark ? mixHex(bg, '#FFFFFF', 0.048) : mixHex(bg, '#FFFFFF', 0.82),
+    '--bg-hover': rgba(fg, dark ? 0.055 : 0.048),
+    '--bg-active': rgba(fg, dark ? 0.095 : 0.082),
+    '--border': rgba(fg, dark ? 0.082 : 0.085),
+    '--border-strong': rgba(fg, dark ? 0.15 : 0.15),
     '--text': fg,
     '--text-dim': dim,
     '--text-faint': faint,
+    '--text-muted': dim,
     '--code-bg': T['--ed-code-bg'],
-    '--code-border': T['--ed-code-border'],
+    '--code-border': rgba(fg, dark ? 0.085 : 0.09),
     '--accent': accent,
-    '--accent-hover': mixHex(accent, dark ? '#ffffff' : '#000000', dark ? 0.16 : 0.14),
-    '--accent-soft': rgba(accent, dark ? 0.18 : 0.12),
-    '--shadow-pop': dark ? '0 14px 38px rgba(0, 0, 0, 0.5)' : '0 12px 32px rgba(15, 23, 42, 0.14)',
-    '--shadow-sm': dark ? '0 1px 2px rgba(0, 0, 0, 0.3)' : '0 1px 2px rgba(15, 23, 42, 0.06)',
-    '--mark': T['--ed-string'],
-    '--scroll-thumb': rgba(fg, dark ? 0.2 : 0.18),
+    '--accent-solid': accentSolid,
+    '--accent-hover': mixHex(accentSolid, dark ? '#FFFFFF' : '#000000', dark ? 0.14 : 0.14),
+    '--accent-soft': rgba(accent, dark ? 0.14 : 0.10),
+    '--accent-strong': rgba(accent, dark ? 0.24 : 0.18),
+    '--success': dark ? '#52C794' : '#1C7C54',
+    '--warning': dark ? '#E6A34C' : '#B36210',
+    '--danger': dark ? '#F06A6E' : '#C93B3F',
+    '--info': accent,
+    '--backdrop': dark ? 'rgba(4, 6, 10, 0.56)' : 'rgba(20, 18, 14, 0.28)',
+    '--shadow-xs': dark
+      ? '0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04)'
+      : '0 1px 2px rgba(24, 20, 14, 0.045)',
+    '--shadow-sm': dark
+      ? '0 3px 10px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05)'
+      : '0 2px 6px rgba(24, 20, 14, 0.06), 0 1px 2px rgba(24, 20, 14, 0.04)',
+    '--shadow-card': dark
+      ? '0 6px 18px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.05)'
+      : '0 4px 12px rgba(24, 20, 14, 0.065), 0 1px 2px rgba(24, 20, 14, 0.04)',
+    '--shadow-pop': dark
+      ? '0 20px 52px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 0 0 1px rgba(255, 255, 255, 0.08)'
+      : '0 18px 44px rgba(24, 20, 14, 0.13), 0 4px 12px rgba(24, 20, 14, 0.06), 0 0 0 1px rgba(30, 26, 20, 0.07)',
+    '--shadow-modal': dark
+      ? '0 24px 64px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.09)'
+      : '0 22px 56px rgba(24, 20, 14, 0.16), 0 6px 16px rgba(24, 20, 14, 0.07), 0 0 0 1px rgba(30, 26, 20, 0.08)',
+    '--shadow-btn-accent': dark
+      ? '0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.16)'
+      : '0 1px 2px rgba(24, 20, 14, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.20)',
+    '--shadow-btn-accent-hover': dark
+      ? `0 4px 14px ${rgba(accentSolid, 0.42)}, inset 0 1px 0 rgba(255, 255, 255, 0.22)`
+      : `0 4px 12px ${rgba(accentSolid, 0.30)}, inset 0 1px 0 rgba(255, 255, 255, 0.24)`,
+    '--shadow-btn-ghost': dark
+      ? '0 1px 2px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.045)'
+      : '0 1px 2px rgba(24, 20, 14, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85)',
+    '--mark': dark ? 'rgba(217, 155, 48, 0.32)' : 'rgba(235, 179, 52, 0.34)',
+    '--scroll-thumb': rgba(fg, dark ? 0.16 : 0.15),
+    '--md-syntax': rgba(fg, dark ? 0.36 : 0.38),
+    '--md-heading': T['--ed-h'] || fg,
+    '--md-strong': T['--ed-strong'] || fg,
+    '--md-em': T['--ed-em'] || dim,
+    '--md-code': T['--ed-code-fg'] || T['--ed-string'] || accent,
+    '--md-link': T['--ed-link'] || accent,
+    '--md-quote': T['--ed-quote'] || dim,
   };
 }
 

@@ -92,35 +92,366 @@ export function parseEdits(raw) {
   return { edits: edits.filter((e) => e.op === 'INSERT' || e.end > 0), sawEnd, text };
 }
 
-/**
- * 把指令打到 baseLines 上。absStart 是这个切片在文档中的起始行号（1 基），
- * 用来把绝对行号换算成切片内下标并做越界检查。
- */
-export function applyEdits(baseLines, edits, absStart) {
-  const offset = absStart - 1;
-  const errors = [];
-  const ops = [];
+function hasMeaningfulText(lines) {
+  return Array.isArray(lines) && lines.some((l) => String(l || '').trim().length > 0);
+}
 
-  for (const e of edits) {
+function linesEqualAt(baseLines, idx0, targetLines, trimmed = false) {
+  if (idx0 < 0 || idx0 + targetLines.length > baseLines.length) return false;
+  for (let i = 0; i < targetLines.length; i++) {
+    const a = String(baseLines[idx0 + i] ?? '');
+    const b = String(targetLines[i] ?? '');
+    if (trimmed) {
+      if (a.trim() !== b.trim()) return false;
+      if ((a.trim().length === 0) !== (b.trim().length === 0)) return false;
+    } else if (a !== b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function structuralPrefix(line) {
+  const s = String(line || '').trim();
+  if (!s) return '';
+  const heading = s.match(/^(#{1,6}\s+)(.+)$/);
+  if (heading) {
+    const core = heading[2].replace(/[（(].*$/, '').trim().slice(0, 12);
+    return core.length >= 2 ? `${heading[1]}${core}` : '';
+  }
+  const boldKey = s.match(/^([-*+]?\s*\*\*[^*]{2,20}\*\*)/);
+  if (boldKey) return boldKey[1];
+  const kv = s.match(/^([-*+]?\s*[A-Za-z0-9_.\u4e00-\u9fff]{2,16}[：:])/);
+  if (kv) return kv[1];
+  return '';
+}
+
+/**
+ * 为已解析的编辑指令挂接快照行锚点（用于后续文档轻度偏移时的 ±3 行安全校准）。
+ * 保持锚点体积紧凑，便于随会话持久化。
+ */
+export function attachEditAnchors(edits, docLines, absStart = 1) {
+  const list = Array.isArray(edits) ? edits : [];
+  const lines = Array.isArray(docLines) ? docLines : [];
+  const offset = absStart - 1;
+  return list.map((e) => {
+    if (!e || typeof e !== 'object') return e;
+    const copy = { ...e };
     const start = e.start - offset;
     const end = e.end - offset;
     if (e.op === 'INSERT') {
-      // INSERT N = 插在第 N 行之后，N 可以是 0（文首）或总行数（文末）
-      if (start < 0 || start > baseLines.length) {
+      if (start >= 0 && start <= lines.length) {
+        copy.anchorBefore = start > 0 ? String(lines[start - 1] ?? '').slice(0, 300) : null;
+        copy.anchorAfter = start < lines.length ? String(lines[start] ?? '').slice(0, 300) : null;
+      }
+    } else if (start >= 1 && end <= lines.length && end >= start) {
+      const span = end - start + 1;
+      if (span <= 16) {
+        copy.anchorLines = lines.slice(start - 1, end).map((l) => String(l ?? '').slice(0, 300));
+      }
+      copy.anchorBefore = start > 1 ? String(lines[start - 2] ?? '').slice(0, 300) : null;
+      copy.anchorAfter = end < lines.length ? String(lines[end] ?? '').slice(0, 300) : null;
+    }
+    return copy;
+  });
+}
+
+function relocateWithExplicitAnchor(baseLines, e, nomStart, nomEnd, maxDrift) {
+  const n = baseLines.length;
+  if (e.op === 'INSERT') {
+    const hasBefore = e.anchorBefore !== undefined;
+    const hasAfter = e.anchorAfter !== undefined;
+    if (!hasBefore && !hasAfter) return { status: 'no_anchor' };
+
+    const checkPos = (pos, requireBoth) => {
+      if (pos < 0 || pos > n) return false;
+      const bOk = !hasBefore || (e.anchorBefore === null ? pos === 0 : pos > 0 && baseLines[pos - 1] === e.anchorBefore);
+      const aOk = !hasAfter || (e.anchorAfter === null ? pos === n : pos < n && baseLines[pos] === e.anchorAfter);
+      if (requireBoth) return bOk && aOk;
+      const bStrong = hasBefore && typeof e.anchorBefore === 'string' && e.anchorBefore.trim().length > 0 && pos > 0 && baseLines[pos - 1] === e.anchorBefore;
+      const aStrong = hasAfter && typeof e.anchorAfter === 'string' && e.anchorAfter.trim().length > 0 && pos < n && baseLines[pos] === e.anchorAfter;
+      return bStrong || aStrong;
+    };
+
+    if (checkPos(nomStart, true)) return { status: 'exact', start: nomStart, end: nomStart, delta: 0 };
+
+    const hasStrong = (typeof e.anchorBefore === 'string' && e.anchorBefore.trim().length > 0)
+      || (typeof e.anchorAfter === 'string' && e.anchorAfter.trim().length > 0);
+    if (!hasStrong) return { status: 'not_found' };
+
+    for (const requireBoth of [true, false]) {
+      for (let dist = 1; dist <= maxDrift; dist++) {
+        const hits = [];
+        for (const d of [-dist, dist]) {
+          const p = nomStart + d;
+          if (checkPos(p, requireBoth)) hits.push({ pos: p, delta: d });
+        }
+        if (hits.length === 1) {
+          return { status: 'relocated', start: hits[0].pos, end: hits[0].pos, delta: hits[0].delta, reason: 'anchor_exact' };
+        }
+        if (hits.length > 1) return { status: 'ambiguous' };
+      }
+    }
+    return { status: 'not_found' };
+  }
+
+  // REPLACE / DELETE with explicit anchorLines / anchorText
+  const anchorLines = Array.isArray(e.anchorLines) && e.anchorLines.length
+    ? e.anchorLines
+    : (typeof e.anchorText === 'string' && e.anchorText.length ? [e.anchorText] : null);
+  if (!anchorLines) return { status: 'no_anchor' };
+
+  const span = anchorLines.length;
+  if (nomStart >= 1 && nomStart + span - 1 <= n && linesEqualAt(baseLines, nomStart - 1, anchorLines, false)) {
+    return { status: 'exact', start: nomStart, end: nomStart + span - 1, delta: 0 };
+  }
+  if (!hasMeaningfulText(anchorLines)) return { status: 'not_found' };
+
+  const contextScore = (s, en) => {
+    let score = 0;
+    if (e.anchorBefore !== undefined) {
+      if (e.anchorBefore === null ? s === 1 : s > 1 && baseLines[s - 2] === e.anchorBefore) score += 2;
+    }
+    if (e.anchorAfter !== undefined) {
+      if (e.anchorAfter === null ? en === n : en < n && baseLines[en] === e.anchorAfter) score += 2;
+    }
+    return score;
+  };
+
+  for (const trimmed of [false, true]) {
+    for (let dist = 1; dist <= maxDrift; dist++) {
+      const hits = [];
+      for (const d of [-dist, dist]) {
+        const s = nomStart + d;
+        const en = s + span - 1;
+        if (s < 1 || en > n) continue;
+        if (linesEqualAt(baseLines, s - 1, anchorLines, trimmed)) {
+          hits.push({ start: s, end: en, delta: d, ctx: contextScore(s, en) });
+        }
+      }
+      if (hits.length === 1) {
+        return { status: 'relocated', start: hits[0].start, end: hits[0].end, delta: hits[0].delta, reason: trimmed ? 'anchor_trimmed' : 'anchor_exact' };
+      }
+      if (hits.length > 1) {
+        hits.sort((a, b) => b.ctx - a.ctx);
+        if (hits[0].ctx > hits[1].ctx) {
+          return { status: 'relocated', start: hits[0].start, end: hits[0].end, delta: hits[0].delta, reason: 'anchor_context' };
+        }
+        return { status: 'ambiguous' };
+      }
+    }
+  }
+  return { status: 'not_found' };
+}
+
+function relocateOutOfBoundsReplace(baseLines, e, nomStart, nomEnd, maxDrift) {
+  if (e.op !== 'REPLACE' || !Array.isArray(e.lines) || !e.lines.length) return { status: 'not_found' };
+  const n = baseLines.length;
+  const span = Math.max(1, nomEnd - nomStart + 1);
+  if (span > n) return { status: 'not_found' };
+
+  const firstNew = String(e.lines[0] ?? '').trim();
+  const lastNew = String(e.lines[e.lines.length - 1] ?? '').trim();
+  const firstPref = structuralPrefix(firstNew);
+  const lastPref = structuralPrefix(lastNew);
+
+  for (let dist = 1; dist <= maxDrift; dist++) {
+    const exactHits = [];
+    const prefHits = [];
+    for (const d of [-dist, dist]) {
+      const s = nomStart + d;
+      const en = s + span - 1;
+      if (s < 1 || en > n) continue;
+      const baseFirst = String(baseLines[s - 1] ?? '').trim();
+      const baseLast = String(baseLines[en - 1] ?? '').trim();
+      const exactFirst = firstNew.length >= 3 && baseFirst === firstNew;
+      const exactLast = lastNew.length >= 3 && baseLast === lastNew;
+      if (exactFirst || exactLast) {
+        exactHits.push({ start: s, end: en, delta: d });
+        continue;
+      }
+      const prefFirst = Boolean(firstPref) && structuralPrefix(baseFirst) === firstPref;
+      const prefLast = Boolean(lastPref) && structuralPrefix(baseLast) === lastPref;
+      if (prefFirst || prefLast) {
+        prefHits.push({ start: s, end: en, delta: d });
+      }
+    }
+    if (exactHits.length === 1) {
+      return { status: 'relocated', start: exactHits[0].start, end: exactHits[0].end, delta: exactHits[0].delta, reason: 'oob_boundary_exact' };
+    }
+    if (exactHits.length > 1) return { status: 'ambiguous' };
+    if (prefHits.length === 1) {
+      return { status: 'relocated', start: prefHits[0].start, end: prefHits[0].end, delta: prefHits[0].delta, reason: 'oob_prefix' };
+    }
+    if (prefHits.length > 1) return { status: 'ambiguous' };
+  }
+  return { status: 'not_found' };
+}
+
+/** 为补丁应用结果生成清晰、友好的恢复建议。 */
+export function buildPatchRecoveryHint({ appliedCount = 0, skippedCount = 0, totalCount = 0, relocated = [], errors = [] } = {}) {
+  const errCount = Array.isArray(errors) ? errors.length : 0;
+  const relCount = Array.isArray(relocated) ? relocated.length : 0;
+  const total = totalCount || (appliedCount + skippedCount);
+  if (appliedCount === 0 && errCount > 0) {
+    return {
+      status: 'failed',
+      message: `本次补丁未能安全定位到文档行号：${errors[0]}。建议选中目标段落后用 ⌘J 局部编辑，或点击「重新生成」。`,
+    };
+  }
+  if (appliedCount > 0 && errCount > 0) {
+    const relNote = relCount > 0 ? `（其中 ${relCount} 处已自动校准行号）` : '';
+    return {
+      status: 'partial',
+      message: `已安全应用 ${appliedCount}/${total} 处改动${relNote}，跳过 ${skippedCount || errCount} 处无效指令：${errors[0]}。请先核对差异后决定应用，或点击「重新生成」补全。`,
+    };
+  }
+  if (relCount > 0) {
+    return {
+      status: 'relocated',
+      message: `已自动校准 ${relCount} 处行号偏移（±3 行精确匹配），请在差异视图中核对后应用。`,
+    };
+  }
+  return { status: 'ok', message: '' };
+}
+
+/**
+ * 把指令打到 baseLines 上。absStart 是这个切片在文档中的起始行号（1 基），
+ * 用来把绝对行号换算成切片内下标、做安全 ±3 行精确锚点校准、重叠检测与越界检查。
+ */
+export function applyEdits(baseLines, edits, absStart, options = {}) {
+  const maxDrift = Number.isInteger(options.maxDrift) ? Math.max(0, options.maxDrift) : 3;
+  const enableFuzzyAnchor = options.enableFuzzyAnchor !== false;
+  const offset = absStart - 1;
+  const errors = [];
+  const relocated = [];
+  const candidateOps = [];
+  const editList = Array.isArray(edits) ? edits : [];
+
+  for (const e of editList) {
+    if (!e || typeof e !== 'object') continue;
+    let start = e.start - offset;
+    let end = e.end - offset;
+
+    if (e.op === 'INSERT') {
+      const hasAnchor = e.anchorBefore !== undefined || e.anchorAfter !== undefined || typeof e.anchorText === 'string';
+      const normalized = typeof e.anchorText === 'string' && e.anchorBefore === undefined
+        ? { ...e, anchorBefore: e.anchorText }
+        : e;
+      if (hasAnchor && enableFuzzyAnchor) {
+        const rel = relocateWithExplicitAnchor(baseLines, normalized, start, start, maxDrift);
+        if (rel.status === 'exact') {
+          start = rel.start;
+          end = rel.start;
+        } else if (rel.status === 'relocated') {
+          start = rel.start;
+          end = rel.start;
+          relocated.push({
+            op: e.op,
+            fromStart: e.start,
+            fromEnd: e.start,
+            toStart: start + offset,
+            toEnd: start + offset,
+            delta: rel.delta,
+            reason: rel.reason,
+          });
+        } else if (rel.status === 'ambiguous') {
+          errors.push(`指令 INSERT ${e.start} 在 ±${maxDrift} 行内存在多处相同锚点，无法安全定位`);
+          continue;
+        } else {
+          errors.push(`指令 INSERT ${e.start} 原文锚点已变化且在 ±${maxDrift} 行内未找到匹配`);
+          continue;
+        }
+      } else if (start < 0 || start > baseLines.length) {
         errors.push(`指令 INSERT ${e.start} 越界（可编辑范围共 ${baseLines.length} 行）`);
         continue;
       }
-    } else if (start < 1 || end > baseLines.length || end < start) {
-      errors.push(`指令 ${e.op} ${e.start}-${e.end} 超出可编辑范围（共 ${baseLines.length} 行）`);
+      candidateOps.push({ ...e, origStart: e.start, origEnd: e.end, start, end: start });
       continue;
     }
-    ops.push({ ...e, start, end });
+
+    // REPLACE / DELETE
+    const hasExplicitAnchor = (Array.isArray(e.anchorLines) && e.anchorLines.length > 0)
+      || (typeof e.anchorText === 'string' && e.anchorText.length > 0);
+    if (hasExplicitAnchor && enableFuzzyAnchor) {
+      const rel = relocateWithExplicitAnchor(baseLines, e, start, end, maxDrift);
+      if (rel.status === 'exact') {
+        start = rel.start;
+        end = rel.end;
+      } else if (rel.status === 'relocated') {
+        start = rel.start;
+        end = rel.end;
+        relocated.push({
+          op: e.op,
+          fromStart: e.start,
+          fromEnd: e.end,
+          toStart: start + offset,
+          toEnd: end + offset,
+          delta: rel.delta,
+          reason: rel.reason,
+        });
+      } else if (rel.status === 'ambiguous') {
+        errors.push(`指令 ${e.op} ${e.start}-${e.end} 在 ±${maxDrift} 行内存在多处相同内容，无法安全定位`);
+        continue;
+      } else {
+        errors.push(`指令 ${e.op} ${e.start}-${e.end} 对应原文已变化且在 ±${maxDrift} 行内未找到匹配`);
+        continue;
+      }
+    } else if (start < 1 || end > baseLines.length || end < start) {
+      let recovered = false;
+      if (enableFuzzyAnchor && end >= start && maxDrift > 0) {
+        const rel = relocateOutOfBoundsReplace(baseLines, e, start, end, maxDrift);
+        if (rel.status === 'relocated') {
+          start = rel.start;
+          end = rel.end;
+          relocated.push({
+            op: e.op,
+            fromStart: e.start,
+            fromEnd: e.end,
+            toStart: start + offset,
+            toEnd: end + offset,
+            delta: rel.delta,
+            reason: rel.reason,
+          });
+          recovered = true;
+        } else if (rel.status === 'ambiguous') {
+          errors.push(`指令 ${e.op} ${e.start}-${e.end} 越界且在 ±${maxDrift} 行内存在多处候选，无法安全定位`);
+          continue;
+        }
+      }
+      if (!recovered) {
+        errors.push(`指令 ${e.op} ${e.start}-${e.end} 超出可编辑范围（共 ${baseLines.length} 行）`);
+        continue;
+      }
+    }
+    candidateOps.push({ ...e, origStart: e.start, origEnd: e.end, start, end });
   }
 
-  // 从后往前打补丁，前面的行号才不会失效
-  ops.sort((a, b) => b.start - a.start || b.end - a.end);
+  // 重叠保护：REPLACE/DELETE 区间不允许互相重叠，防止错误覆盖相邻行
+  const nonInsert = candidateOps
+    .filter((op) => op.op !== 'INSERT')
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const safeOps = candidateOps.filter((op) => op.op === 'INSERT');
+  let lastEnd = 0;
+  for (const op of nonInsert) {
+    if (op.start <= lastEnd) {
+      errors.push(`指令 ${op.op} ${op.origStart}-${op.origEnd} 与其他修改行范围重叠，已跳过以防破坏文档`);
+      continue;
+    }
+    lastEnd = op.end;
+    safeOps.push(op);
+  }
+
+  // 从后往前打补丁；同一行号上 INSERT（插在 N 之后）先于 REPLACE/DELETE 执行，确保不互相错位
+  safeOps.sort((a, b) => {
+    if (b.start !== a.start) return b.start - a.start;
+    if (a.op === 'INSERT' && b.op !== 'INSERT') return -1;
+    if (b.op === 'INSERT' && a.op !== 'INSERT') return 1;
+    return b.end - a.end;
+  });
+
   const out = baseLines.slice();
-  for (const op of ops) {
+  for (const op of safeOps) {
     if (op.op === 'REPLACE') {
       out.splice(op.start - 1, op.end - op.start + 1, ...op.lines);
     } else if (op.op === 'DELETE') {
@@ -129,7 +460,28 @@ export function applyEdits(baseLines, edits, absStart) {
       out.splice(op.start, 0, ...op.lines);
     }
   }
-  return { lines: out, errors };
+
+  const appliedCount = safeOps.length;
+  const skippedCount = Math.max(0, editList.length - appliedCount);
+  const partial = appliedCount > 0 && errors.length > 0;
+  const recovery = buildPatchRecoveryHint({
+    appliedCount,
+    skippedCount,
+    totalCount: editList.length,
+    relocated,
+    errors,
+  });
+
+  return {
+    lines: out,
+    errors,
+    relocated,
+    appliedCount,
+    skippedCount,
+    partial,
+    recoveryHint: recovery.message,
+    recoveryStatus: recovery.status,
+  };
 }
 
 /** 代码围栏必须成对，否则预览会把后面所有内容当代码。 */
@@ -243,32 +595,65 @@ export async function runAgent({ task, actionId, docLines, fromLine, toLine, isS
     const parsed = parseEdits(raw);
 
     if (parsed.edits.length) {
-      const { lines, errors } = applyEdits(baseLines, parsed.edits, fromLine);
+      const applied = applyEdits(baseLines, parsed.edits, fromLine);
+      const { lines, errors, relocated, appliedCount, skippedCount } = applied;
       const newText = lines.join('\n');
-      const problems = [...errors];
+      const structuralProblems = [];
 
       // 用接口的 finish_reason 判截断（比猜 END 是否出现可靠）：被判 length 说明补丁可能少了一截
-      if (res.finish_reason === 'length') problems.push('输出达到长度上限被截断，请减少改动量或分批处理');
+      if (res.finish_reason === 'length') structuralProblems.push('输出达到长度上限被截断，请减少改动量或分批处理');
 
-      if (!fencesBalanced(newText)) problems.push('代码围栏（```）数量不成对');
+      if (!fencesBalanced(newText)) structuralProblems.push('代码围栏（```）数量不成对');
 
       if (actionId === 'layout') {
         const before = contentSignature(baseLines.join('\n'));
         const after = contentSignature(newText);
         if (before !== after) {
           const div = firstDivergence(before, after);
-          problems.push(
+          structuralProblems.push(
             `「排版整理」不应改动文字，但第 ${div ? div.at : '?'} 个字符处出现差异：` +
               `原文「${div ? div.a : '?'}」→ 现在「${div ? div.b : '?'}」`
           );
         }
       }
 
+      const problems = [...errors, ...structuralProblems];
       if (!problems.length) {
-        return { text: newText, mode: 'patch', rounds, stats, warnings, edits: parsed.edits.length };
+        if (relocated.length) {
+          warnings.push(`已自动校准 ${relocated.length} 处行号偏移（±3 行精确匹配）`);
+        }
+        return {
+          text: newText,
+          mode: 'patch',
+          rounds,
+          stats,
+          warnings,
+          edits: appliedCount,
+          relocated,
+          skippedEdits: 0,
+        };
       }
       lastProblem = problems.join('；');
-      if (round === 1) break;
+
+      // 末轮若存在部分安全生效指令且所有结构/内容安全护栏全部通过，则交由差异视图人工审阅并附恢复提示，不直接丢失有效修改
+      if (round === 1) {
+        if (appliedCount > 0 && !structuralProblems.length) {
+          warnings.push(applied.recoveryHint);
+          return {
+            text: newText,
+            mode: 'partial',
+            rounds,
+            stats,
+            warnings,
+            edits: appliedCount,
+            skippedEdits: skippedCount,
+            relocated,
+            errors,
+            recoveryHint: applied.recoveryHint,
+          };
+        }
+        break;
+      }
 
       messages.push({ role: 'assistant', content: raw });
       messages.push({

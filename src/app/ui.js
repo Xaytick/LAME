@@ -5,47 +5,92 @@ import { convertFileSrc } from './ipc.js';
 /* ------------------------------------------------------------------ toast */
 const toastHost = () => document.getElementById('toast-host');
 
-export function toast(message, { error = false, duration = 2200 } = {}) {
+export function toast(message, { error = false, duration, action = null } = {}) {
   const host = toastHost();
   if (!host) return;
+  const ttl = Number.isFinite(duration) ? duration : (action ? 4200 : 2200);
+  // 限制同时堆叠数量，避免高频提示遮挡界面
+  while (host.children.length >= 4) host.firstElementChild?.remove();
+
   const el = document.createElement('div');
-  el.className = 'toast' + (error ? ' error' : '');
-  el.textContent = message;
-  host.appendChild(el);
-  setTimeout(() => {
-    el.style.transition = 'opacity .2s ease';
+  el.className = 'toast' + (error ? ' error' : '') + (action ? ' has-action' : '');
+  const text = document.createElement('span');
+  text.className = 'toast-text';
+  text.textContent = message;
+  el.appendChild(text);
+
+  let dismissed = false;
+  let timer = null;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
+    el.style.transition = 'opacity .18s ease, transform .18s ease';
     el.style.opacity = '0';
-    setTimeout(() => el.remove(), 220);
-  }, duration);
+    el.style.transform = 'translateY(4px)';
+    setTimeout(() => el.remove(), 200);
+  };
+
+  if (action && action.label && typeof action.onClick === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action';
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => {
+      dismiss();
+      action.onClick();
+    });
+    el.appendChild(btn);
+  }
+
+  host.appendChild(el);
+  timer = setTimeout(dismiss, ttl);
+  return { dismiss };
 }
 
 /* ------------------------------------------------------------------ 菜单 */
 const menuEl = () => document.getElementById('menu-popover');
 const ctxEl = () => document.getElementById('ctx-menu');
+let activeMenuHost = null;
+
+function menuFocusableItems(host) {
+  if (!host) return [];
+  return Array.from(host.querySelectorAll('button.menu-item:not(:disabled)'));
+}
+
+function focusMenuIndex(host, idx) {
+  const items = menuFocusableItems(host);
+  if (!items.length) return;
+  const wrapped = ((idx % items.length) + items.length) % items.length;
+  items.forEach((b, i) => b.classList.toggle('kb-focus', i === wrapped));
+  items[wrapped].scrollIntoView({ block: 'nearest' });
+}
 
 function fillMenu(host, items) {
   host.innerHTML = '';
+  host.setAttribute('role', 'menu');
   for (const item of items) {
     if (item.sep) {
       const sep = document.createElement('div');
       sep.className = 'menu-sep';
+      sep.setAttribute('role', 'separator');
       host.appendChild(sep);
       continue;
     }
     if (item.title) {
       const t = document.createElement('div');
-      t.className = 'set-group-title';
-      t.style.padding = '6px 10px 2px';
+      t.className = 'set-group-title menu-group-title';
       t.textContent = item.title;
       host.appendChild(t);
       continue;
     }
     const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitem');
     btn.className = 'menu-item' + (item.danger ? ' danger' : '');
     if (item.disabled) {
       btn.disabled = true;
-      btn.style.opacity = '0.45';
-      btn.style.cursor = 'default';
+      btn.classList.add('is-disabled');
     }
     if (item.checked !== undefined) {
       const ck = document.createElement('span');
@@ -63,11 +108,16 @@ function fillMenu(host, items) {
       hint.textContent = item.hint;
       btn.appendChild(hint);
     }
-    if (!item.disabled && item.onClick) {
-      btn.addEventListener('click', () => {
-        hideMenus();
-        item.onClick();
+    if (!item.disabled) {
+      btn.addEventListener('pointerenter', () => {
+        menuFocusableItems(host).forEach((b) => b.classList.toggle('kb-focus', b === btn));
       });
+      if (item.onClick) {
+        btn.addEventListener('click', () => {
+          hideMenus();
+          item.onClick();
+        });
+      }
     }
     host.appendChild(btn);
   }
@@ -75,9 +125,12 @@ function fillMenu(host, items) {
 
 /** 锚定某个按钮弹出下拉菜单（靠近视口底边时自动向上翻转）。 */
 export function showMenu(anchor, items) {
+  const ctx = ctxEl();
+  if (ctx) ctx.classList.add('hidden');
   const host = menuEl();
   fillMenu(host, items);
   host.classList.remove('hidden');
+  activeMenuHost = host;
   const rect = anchor.getBoundingClientRect();
   const w = host.offsetWidth;
   const h = host.offsetHeight;
@@ -90,26 +143,82 @@ export function showMenu(anchor, items) {
 
 /** 在鼠标位置弹出右键菜单。 */
 export function showContextMenu(x, y, items) {
+  const m = menuEl();
+  if (m) m.classList.add('hidden');
   const host = ctxEl();
   fillMenu(host, items);
   host.classList.remove('hidden');
+  activeMenuHost = host;
   const rect = host.getBoundingClientRect();
-  host.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
-  host.style.top = `${Math.min(y, window.innerHeight - rect.height - 8)}px`;
+  host.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  host.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
 }
 
 export function hideMenus() {
-  menuEl().classList.add('hidden');
-  ctxEl().classList.add('hidden');
+  const m = menuEl();
+  const c = ctxEl();
+  if (m) m.classList.add('hidden');
+  if (c) c.classList.add('hidden');
+  activeMenuHost = null;
 }
+
+export function isMenuOpen() {
+  const m = menuEl();
+  const c = ctxEl();
+  return Boolean((m && !m.classList.contains('hidden')) || (c && !c.classList.contains('hidden')));
+}
+
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (!activeMenuHost || activeMenuHost.classList.contains('hidden')) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      hideMenus();
+      return;
+    }
+    const items = menuFocusableItems(activeMenuHost);
+    if (!items.length) return;
+    const cur = items.findIndex((b) => b.classList.contains('kb-focus'));
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      focusMenuIndex(activeMenuHost, cur < 0 ? 0 : cur + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      focusMenuIndex(activeMenuHost, cur < 0 ? items.length - 1 : cur - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      focusMenuIndex(activeMenuHost, 0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      focusMenuIndex(activeMenuHost, items.length - 1);
+    } else if (e.key === 'Enter' && cur >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      items[cur].click();
+    }
+  },
+  true
+);
 
 document.addEventListener(
   'pointerdown',
   (e) => {
     const m = menuEl();
     const c = ctxEl();
-    if (!m.classList.contains('hidden') && !m.contains(e.target)) m.classList.add('hidden');
-    if (!c.classList.contains('hidden') && !c.contains(e.target)) c.classList.add('hidden');
+    if (m && !m.classList.contains('hidden') && !m.contains(e.target)) {
+      m.classList.add('hidden');
+      if (activeMenuHost === m) activeMenuHost = null;
+    }
+    if (c && !c.classList.contains('hidden') && !c.contains(e.target)) {
+      c.classList.add('hidden');
+      if (activeMenuHost === c) activeMenuHost = null;
+    }
   },
   true
 );
@@ -117,27 +226,71 @@ window.addEventListener('blur', hideMenus);
 window.addEventListener('resize', hideMenus);
 
 /* ------------------------------------------------------------------ 输入对话框 */
-/** 轻量输入框（WebView 里 window.prompt 不可用，重命名/新建都得靠它）。 */
-export function promptDialog({ title = tr('ui.input'), label = '', value = '', confirmText = tr('ok'), placeholder = '' } = {}) {
+/** 轻量输入框（WebView 里 window.prompt 不可用，重命名/新建都得靠它）。
+ *  同时兼容 promptDialog({ title, label, value, confirmText, okText, placeholder })
+ *  与旧式 promptDialog(titleString, opts) 调用方式。 */
+export function promptDialog(arg1 = {}, arg2 = {}) {
+  const opts = typeof arg1 === 'string' ? { ...(arg2 || {}), title: arg1 } : (arg1 || {});
+  const {
+    title = tr('ui.input'),
+    label = '',
+    value = '',
+    confirmText = opts.okText || tr('ok'),
+    placeholder = '',
+  } = opts;
+
   return new Promise((resolve) => {
     const wrap = document.createElement('div');
-    wrap.className = 'overlay';
-    wrap.style.paddingTop = '26vh';
-    wrap.innerHTML = `
-      <div class="quickopen-box" style="width:min(420px,86vw)">
-        <div style="padding:14px 16px 8px">
-          <div style="font-size:13px;font-weight:600;margin-bottom:${label ? '4px' : '10px'}">${title}</div>
-          ${label ? `<div style="font-size:11.5px;color:var(--text-faint);margin-bottom:8px">${label}</div>` : ''}
-          <input id="pd-input" type="text" style="width:100%;height:32px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg);outline:none;font-size:13px" placeholder="${placeholder}" />
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;padding:8px 16px 14px">
-          <button class="btn ghost" id="pd-cancel">${tr('cancel')}</button>
-          <button class="btn" id="pd-ok">${confirmText}</button>
-        </div>
-      </div>`;
-    document.body.appendChild(wrap);
-    const input = wrap.querySelector('#pd-input');
+    wrap.className = 'overlay prompt-overlay';
+    wrap.setAttribute('role', 'presentation');
+
+    const card = document.createElement('div');
+    card.className = 'prompt-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+
+    const body = document.createElement('div');
+    body.className = 'prompt-body';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'prompt-title';
+    titleEl.textContent = title;
+    body.appendChild(titleEl);
+
+    if (label) {
+      const labelEl = document.createElement('div');
+      labelEl.className = 'prompt-label';
+      labelEl.textContent = label;
+      body.appendChild(labelEl);
+    }
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'prompt-input';
+    input.placeholder = placeholder || '';
     input.value = value || '';
+    input.spellcheck = false;
+    body.appendChild(input);
+
+    const actions = document.createElement('div');
+    actions.className = 'prompt-actions';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn ghost';
+    cancelBtn.textContent = tr('cancel');
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.className = 'btn';
+    okBtn.textContent = confirmText;
+    actions.append(cancelBtn, okBtn);
+
+    card.append(body, actions);
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+
+    const prevFocus = document.activeElement;
+    const focusables = [input, cancelBtn, okBtn];
+
     setTimeout(() => {
       input.focus();
       const dot = input.value.lastIndexOf('.');
@@ -147,23 +300,147 @@ export function promptDialog({ title = tr('ui.input'), label = '', value = '', c
     const close = (result) => {
       wrap.remove();
       document.removeEventListener('keydown', onKey, true);
+      if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+        try { prevFocus.focus(); } catch (_) {}
+      }
       resolve(result);
     };
     const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = focusables.indexOf(document.activeElement);
+        const nextIdx = e.shiftKey
+          ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+          : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+        focusables[nextIdx].focus();
+        return;
+      }
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         close(null);
       } else if (e.key === 'Enter') {
+        if (document.activeElement === cancelBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          close(null);
+          return;
+        }
+        e.preventDefault();
         e.stopPropagation();
         close(input.value.trim() || null);
       }
     };
     document.addEventListener('keydown', onKey, true);
-    wrap.querySelector('#pd-ok').addEventListener('click', () => close(input.value.trim() || null));
-    wrap.querySelector('#pd-cancel').addEventListener('click', () => close(null));
+    okBtn.addEventListener('click', () => close(input.value.trim() || null));
+    cancelBtn.addEventListener('click', () => close(null));
     wrap.addEventListener('pointerdown', (e) => {
       if (e.target === wrap) close(null);
     });
+  });
+}
+
+/**
+ * 轻量多按钮选择对话框（用于关闭窗口时「全部保存 / 放弃修改 / 取消」等场景）。
+ * 返回被点击按钮的 `id`，按 Esc 或点击遮罩返回 `null`。
+ */
+export function choiceDialog({ title = 'LAME', message = '', buttons = [] } = {}) {
+  return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
+    const wrap = document.createElement('div');
+    wrap.className = 'overlay prompt-overlay';
+    wrap.setAttribute('role', 'presentation');
+
+    const card = document.createElement('div');
+    card.className = 'prompt-card choice-card';
+    card.setAttribute('role', 'alertdialog');
+    card.setAttribute('aria-modal', 'true');
+
+    const body = document.createElement('div');
+    body.className = 'prompt-body';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'prompt-title';
+    titleEl.textContent = title;
+    body.appendChild(titleEl);
+
+    if (message) {
+      const msgEl = document.createElement('div');
+      msgEl.className = 'prompt-label choice-message';
+      msgEl.textContent = message;
+      body.appendChild(msgEl);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'prompt-actions choice-actions';
+
+    const focusables = [];
+    const close = (result) => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey, true);
+      if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+        try { prevFocus.focus(); } catch (_) {}
+      }
+      resolve(result);
+    };
+
+    const list = Array.isArray(buttons) && buttons.length
+      ? buttons
+      : [{ id: 'ok', label: tr('ok'), variant: 'primary' }];
+
+    for (const item of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const variant = item.variant || 'ghost';
+      btn.className =
+        variant === 'primary'
+          ? 'btn'
+          : variant === 'danger'
+            ? 'btn danger'
+            : variant === 'success'
+              ? 'btn success'
+              : 'btn ghost';
+      btn.textContent = item.label || item.id;
+      btn.addEventListener('click', () => close(item.id));
+      actions.appendChild(btn);
+      focusables.push(btn);
+    }
+
+    card.append(body, actions);
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+
+    const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close(null);
+        return;
+      }
+      if (e.key === 'Tab' && focusables.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = focusables.indexOf(document.activeElement);
+        const nextIdx = e.shiftKey
+          ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+          : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+        focusables[nextIdx].focus();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    wrap.addEventListener('pointerdown', (e) => {
+      if (e.target === wrap) close(null);
+    });
+
+    setTimeout(() => {
+      const primary =
+        focusables.find((b) => !b.classList.contains('ghost') && !b.classList.contains('danger')) ||
+        focusables[focusables.length - 1];
+      if (primary) primary.focus();
+    }, 20);
   });
 }
 
@@ -202,11 +479,17 @@ export function initLightbox() {
   const host = document.createElement('div');
   host.id = 'lightbox';
   host.className = 'hidden';
-  host.innerHTML = '<img alt="" /><div class="lb-hint">' + tr('ui.lightboxHint') + '</div>';
+  host.innerHTML = '<img alt="" /><div class="lb-hint"></div>';
+  const hint = host.querySelector('.lb-hint');
+  hint.textContent = tr('ui.lightboxHint');
+  document.addEventListener('languagechange', () => {
+    hint.textContent = tr('ui.lightboxHint');
+  });
   document.body.appendChild(host);
 
   const img = host.querySelector('img');
-  const st = { scale: 1, x: 0, y: 0, dragging: false, sx: 0, sy: 0 };
+  img.draggable = false;
+  const st = { scale: 1, x: 0, y: 0, dragging: false, moved: false, sx: 0, sy: 0, downX: 0, downY: 0, pointerId: null };
   lbState = { host, img, st };
 
   const apply = () => {
@@ -218,56 +501,101 @@ export function initLightbox() {
     st.y = 0;
     apply();
   };
+  const stopDrag = (e) => {
+    if (!st.dragging) return;
+    st.dragging = false;
+    host.style.cursor = 'grab';
+    const pid = e && e.pointerId != null ? e.pointerId : st.pointerId;
+    st.pointerId = null;
+    if (pid != null) {
+      try {
+        if (host.hasPointerCapture && host.hasPointerCapture(pid)) {
+          host.releasePointerCapture(pid);
+        }
+      } catch (_) {}
+    }
+  };
 
-  host.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const delta = -e.deltaY * 0.0016;
-    const next = Math.min(8, Math.max(0.15, st.scale * (1 + delta)));
-    // 以光标为锚点缩放：先把光标位置换算成图片坐标，缩放后补偿位移
-    const rect = img.getBoundingClientRect();
-    const cx = e.clientX - (rect.left + rect.width / 2);
-    const cy = e.clientY - (rect.top + rect.height / 2);
-    st.x -= cx * (next / st.scale - 1);
-    st.y -= cy * (next / st.scale - 1);
-    st.scale = next;
-    apply();
-  });
+  host.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const delta = -e.deltaY * 0.0016;
+      const next = Math.min(8, Math.max(0.15, st.scale * (1 + delta)));
+      // 以光标为锚点缩放：先把光标位置换算成图片坐标，缩放后补偿位移
+      const rect = img.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      st.x -= cx * (next / st.scale - 1);
+      st.y -= cy * (next / st.scale - 1);
+      st.scale = next;
+      apply();
+    },
+    { passive: false }
+  );
   host.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     st.dragging = true;
+    st.moved = false;
+    st.downX = e.clientX;
+    st.downY = e.clientY;
     st.sx = e.clientX - st.x;
     st.sy = e.clientY - st.y;
+    st.pointerId = e.pointerId;
     host.style.cursor = 'grabbing';
+    try {
+      host.setPointerCapture(e.pointerId);
+    } catch (_) {}
   });
   host.addEventListener('pointermove', (e) => {
     if (!st.dragging) return;
+    if (!st.moved && Math.hypot(e.clientX - st.downX, e.clientY - st.downY) > 4) {
+      st.moved = true;
+    }
     st.x = e.clientX - st.sx;
     st.y = e.clientY - st.sy;
     apply();
   });
-  host.addEventListener('pointerup', () => {
-    st.dragging = false;
-    host.style.cursor = 'grab';
-  });
+  host.addEventListener('pointerup', stopDrag);
+  host.addEventListener('pointercancel', stopDrag);
+  host.addEventListener('lostpointercapture', stopDrag);
   host.addEventListener('dblclick', reset);
   host.addEventListener('click', (e) => {
+    if (st.moved) {
+      st.moved = false;
+      return;
+    }
     if (e.target === host) closeLightbox();
   });
   return { host, img, reset };
 }
 
-export function openLightbox(src) {
+export function openLightbox(src, opts = {}) {
   if (!lbState) initLightbox();
   const { host, img, st } = lbState;
-  img.src = src;
+  const raw = String(src || '');
+  const isSvg = Boolean(opts && opts.isSvg) || /^data:image\/svg\+xml/i.test(raw);
+  host.classList.toggle('lb-is-svg', isSvg);
+  img.classList.toggle('lb-svg', isSvg);
+  img.src = raw;
   st.scale = 1;
   st.x = 0;
   st.y = 0;
+  st.dragging = false;
+  st.moved = false;
+  st.pointerId = null;
   img.style.transform = '';
+  host.style.cursor = 'grab';
   host.classList.remove('hidden');
 }
 
 export function closeLightbox() {
-  if (lbState) lbState.host.classList.add('hidden');
+  if (!lbState) return;
+  const { host, st } = lbState;
+  st.dragging = false;
+  st.moved = false;
+  st.pointerId = null;
+  host.classList.add('hidden');
 }
 
 export function lightboxOpen() {

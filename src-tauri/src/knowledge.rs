@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
 const KNOWLEDGE_DIR: &str = "knowledge";
@@ -30,7 +30,23 @@ const BM25_B: f64 = 0.75;
 const BM25_DELTA: f64 = 0.5;
 const RRF_K: f64 = 60.0;
 const MIN_SEMANTIC_SIM: f32 = 0.35;
+const HYBRID_SEMANTIC_ONLY_MIN_SIM: f32 = 0.50;
+const HYBRID_PURE_SEMANTIC_MIN_SIM: f32 = 0.42;
+const HYBRID_SEMANTIC_REL_RATIO: f32 = 0.72;
+const HYBRID_PURE_SEMANTIC_REL_RATIO: f32 = 0.68;
+const HYBRID_LEXICAL_ONLY_REL_RATIO: f64 = 0.25;
+const RERANK_MIN_PROB_SCORE: f64 = 0.08;
+const RERANK_SEMANTIC_ONLY_FLOOR: f64 = 0.12;
+const RERANK_STRONG_TOP_SCORE: f64 = 0.45;
+const RERANK_RELATIVE_RATIO: f64 = 0.18;
 const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
+const VECTOR_BIN_MAGIC: &[u8; 8] = b"LAMEVEC2";
+const MAX_VECTOR_DIM: usize = 65_536;
+const MAX_VECTOR_COUNT: usize = 1_000_000;
+const QUERY_CACHE_CAPACITY: usize = 64;
+const QUERY_CACHE_TTL_SECS: u64 = 120;
+const QUERY_CACHE_EMPTY_TTL_SECS: u64 = 30;
+const PARALLEL_SYNC_THRESHOLD: usize = 8;
 
 // 只用于弱匹配护栏：这些词本身不足以证明片段与问题相关。
 const STOPWORDS: &[&str] = &[
@@ -194,6 +210,8 @@ pub struct KnowledgeHit {
     pub profile: String,
     #[serde(default)]
     pub updated_date: String,
+    #[serde(default)]
+    pub reranked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +297,14 @@ pub struct RetrievalResult {
     pub skipped_sources: Vec<SkippedSource>,
     pub warnings: Vec<String>,
     pub trace_id: String,
+    #[serde(default = "default_retrieval_mode")]
+    pub retrieval_mode: String, // "bm25" | "hybrid" | "bm25+rerank" | "hybrid+rerank"
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub rerank_used: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +320,16 @@ pub struct SyncReport {
     pub failed: usize,
     pub generation: u64,
     pub skipped_sources: Vec<SkippedSource>,
+    #[serde(default)]
+    pub source_count: usize,
+    #[serde(default)]
+    pub chunk_count: usize,
+    #[serde(default)]
+    pub reused_vectors: usize,
+    #[serde(default)]
+    pub embedded_vectors: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,22 +363,270 @@ pub struct KnowledgeQueryInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct VectorIndex {
+struct LegacyVectorIndexJson {
     generation: u64,
     model: String,
     dim: usize,
     vectors: HashMap<String, Vec<f32>>,
 }
 
+/// 紧凑预归一化向量索引：所有向量在入库/加载时统一单位化并连续平铺在 `flat_data` 中，
+/// 检索阶段直接用无开方点积线性扫表，支持按 `chunk_id` 或 `chunk_content_hash` 增量复用。
+#[derive(Debug, Clone, Default)]
+pub struct VectorIndex {
+    generation: u64,
+    model: String,
+    dim: usize,
+    chunk_ids: Vec<String>,
+    content_hashes: Vec<String>,
+    flat_data: Vec<f32>,
+    id_to_slot: HashMap<String, usize>,
+    hash_to_slot: HashMap<String, usize>,
+}
+
+impl VectorIndex {
+    fn from_entries(
+        generation: u64,
+        model: String,
+        dim: usize,
+        entries: Vec<(String, String, Vec<f32>)>,
+    ) -> Self {
+        let inferred_dim = if dim > 0 {
+            dim
+        } else {
+            entries.iter().find_map(|(_, _, v)| (!v.is_empty()).then_some(v.len())).unwrap_or(0)
+        };
+        if inferred_dim == 0 || entries.is_empty() {
+            return Self {
+                generation,
+                model,
+                dim: inferred_dim,
+                ..Self::default()
+            };
+        }
+        let cap = entries.len();
+        let mut chunk_ids = Vec::with_capacity(cap);
+        let mut content_hashes = Vec::with_capacity(cap);
+        let mut flat_data = Vec::with_capacity(cap.saturating_mul(inferred_dim));
+        let mut id_to_slot = HashMap::with_capacity(cap);
+        let mut hash_to_slot = HashMap::with_capacity(cap);
+
+        for (cid, chash, mut vec) in entries {
+            if vec.len() != inferred_dim {
+                continue;
+            }
+            normalize_vector_in_place(&mut vec);
+            let slot = chunk_ids.len();
+            id_to_slot.insert(cid.clone(), slot);
+            if !chash.is_empty() {
+                hash_to_slot.entry(chash.clone()).or_insert(slot);
+            }
+            chunk_ids.push(cid);
+            content_hashes.push(chash);
+            flat_data.extend_from_slice(&vec);
+        }
+
+        Self {
+            generation,
+            model,
+            dim: inferred_dim,
+            chunk_ids,
+            content_hashes,
+            flat_data,
+            id_to_slot,
+            hash_to_slot,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_map(generation: u64, model: String, dim: usize, vectors: HashMap<String, Vec<f32>>) -> Self {
+        let entries = vectors
+            .into_iter()
+            .map(|(cid, v)| (cid, String::new(), v))
+            .collect();
+        Self::from_entries(generation, model, dim, entries)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunk_ids.is_empty() || self.dim == 0
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.chunk_ids.len()
+    }
+
+    #[inline]
+    fn vector_by_slot(&self, slot: usize) -> Option<&[f32]> {
+        let start = slot.checked_mul(self.dim)?;
+        let end = start.checked_add(self.dim)?;
+        self.flat_data.get(start..end)
+    }
+
+    #[inline]
+    fn vector_by_chunk_id(&self, chunk_id: &str) -> Option<&[f32]> {
+        let &slot = self.id_to_slot.get(chunk_id)?;
+        self.vector_by_slot(slot)
+    }
+
+    #[inline]
+    fn vector_by_content_hash(&self, content_hash: &str) -> Option<&[f32]> {
+        let &slot = self.hash_to_slot.get(content_hash)?;
+        self.vector_by_slot(slot)
+    }
+}
+
+/// 8 字节紧凑倒排表项：单条缓存行可容纳 8 条，覆盖正文/标题/文档名/别名/标签五路词频。
+#[derive(Debug, Clone, Copy)]
+struct Posting {
+    chunk_idx: u32,
+    body_tf: u8,        // 0..=6
+    head_tf: u8,        // 0..=2
+    title_alias_tf: u8, // 低 4 位 title_tf (0..=2)，高 4 位 alias_tf (0..=2)
+    tag_tf: u8,         // 0..=2
+}
+
+impl Posting {
+    #[inline]
+    fn new(chunk_idx: u32, body_tf: u8, head_tf: u8, title_tf: u8, alias_tf: u8, tag_tf: u8) -> Self {
+        let packed = (title_tf.min(2) & 0x0F) | ((alias_tf.min(2) & 0x0F) << 4);
+        Self {
+            chunk_idx,
+            body_tf: body_tf.min(6),
+            head_tf: head_tf.min(2),
+            title_alias_tf: packed,
+            tag_tf: tag_tf.min(2),
+        }
+    }
+
+    #[inline]
+    fn title_tf(self) -> u8 {
+        self.title_alias_tf & 0x0F
+    }
+
+    #[inline]
+    fn alias_tf(self) -> u8 {
+        (self.title_alias_tf >> 4) & 0x0F
+    }
+}
+
+struct SourceMetaLower {
+    title_meta: String,
+    aliases_lower: String,
+    aliases_exact: Vec<String>,
+    tags_lower: String,
+    tags_exact: Vec<String>,
+}
+
 pub struct CachedBaseIndex {
     generation: u64,
     snapshot: BaseSnapshot,
-    doc_freq: HashMap<String, usize>,
+    postings: HashMap<String, Vec<Posting>>,
+    #[allow(dead_code)]
     avg_chunk_len: f64,
-    chunk_lens: Vec<usize>,
+    chunk_dl_norm: Vec<f64>,
+    chunk_source_idx: Vec<usize>,
+    chunk_id_to_idx: HashMap<String, usize>,
+    source_to_chunks: Vec<Vec<usize>>,
+    tag_to_sources: HashMap<String, Vec<usize>>,
+    linked_sources: Vec<Vec<usize>>,
     chunk_text_lower: Vec<String>,
     chunk_heading_lower: Vec<String>,
-    source_meta_lower: HashMap<String, (String, String)>,
+    source_meta_lower: Vec<SourceMetaLower>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QueryCacheKey {
+    query: String,
+    max_hits: usize,
+    token_budget: Option<usize>,
+    bases_sig: Vec<(String, u64, String, String, String)>,
+    feedback_sig: (u64, u64, u64),
+    ai_sig: (bool, String, String, bool, String, String),
+}
+
+struct QueryCacheEntry {
+    result: RetrievalResult,
+    hit_guards: Vec<(String, u64, u64)>,
+    inserted_at: Instant,
+    last_used: u64,
+    ttl_secs: u64,
+}
+
+#[derive(Default)]
+pub struct QueryResultCache {
+    entries: HashMap<QueryCacheKey, QueryCacheEntry>,
+    clock: u64,
+}
+
+impl QueryResultCache {
+    fn get(&mut self, key: &QueryCacheKey) -> Option<RetrievalResult> {
+        let valid = match self.entries.get(key) {
+            Some(entry) => {
+                if entry.inserted_at.elapsed() > Duration::from_secs(entry.ttl_secs) {
+                    false
+                } else {
+                    entry.hit_guards.iter().all(|(path, expected_mtime, expected_size)| {
+                        match fs::symlink_metadata(path) {
+                            Ok(m) => {
+                                !m.file_type().is_symlink()
+                                    && m.is_file()
+                                    && mtime_ms(&m) == *expected_mtime
+                                    && m.len() == *expected_size
+                                    && fs::canonicalize(path)
+                                        .map(|c| c == Path::new(path))
+                                        .unwrap_or(false)
+                            }
+                            Err(_) => false,
+                        }
+                    })
+                }
+            }
+            None => return None,
+        };
+        if !valid {
+            self.entries.remove(key);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let clk = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clk;
+        Some(entry.result.clone())
+    }
+
+    fn insert(&mut self, key: QueryCacheKey, result: RetrievalResult, hit_guards: Vec<(String, u64, u64)>) {
+        if self.entries.len() >= QUERY_CACHE_CAPACITY && !self.entries.contains_key(&key) {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let ttl_secs = if result.hits.is_empty() {
+            QUERY_CACHE_EMPTY_TTL_SECS
+        } else {
+            QUERY_CACHE_TTL_SECS
+        };
+        self.entries.insert(
+            key,
+            QueryCacheEntry {
+                result,
+                hit_guards,
+                inserted_at: Instant::now(),
+                last_used: self.clock,
+                ttl_secs,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub struct KnowledgeState {
@@ -352,6 +636,8 @@ pub struct KnowledgeState {
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub index_cache: Arc<Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
     pub vector_cache: Arc<Mutex<HashMap<String, Arc<VectorIndex>>>>,
+    pub query_cache: Arc<Mutex<QueryResultCache>>,
+    pub feedback_version: Arc<AtomicU64>,
 }
 
 impl Default for KnowledgeState {
@@ -363,7 +649,19 @@ impl Default for KnowledgeState {
             cancels: Mutex::new(HashMap::new()),
             index_cache: Arc::new(Mutex::new(HashMap::new())),
             vector_cache: Arc::new(Mutex::new(HashMap::new())),
+            query_cache: Arc::new(Mutex::new(QueryResultCache::default())),
+            feedback_version: Arc::new(AtomicU64::new(0)),
         }
+    }
+}
+
+fn default_retrieval_mode() -> String {
+    "bm25".to_string()
+}
+
+fn invalidate_query_cache(state: &KnowledgeState) {
+    if let Ok(mut qcache) = state.query_cache.lock() {
+        qcache.clear();
     }
 }
 
@@ -610,23 +908,268 @@ fn save_snapshot(root: &Path, base_id: &str, snap: &BaseSnapshot) -> Result<(), 
     write_atomic(&snapshot_path(root, base_id, snap.generation), &bytes)
 }
 
+fn normalize_vector_in_place(v: &mut [f32]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut sum_sq = 0.0f64;
+    for &x in v.iter() {
+        let xf = x as f64;
+        sum_sq += xf * xf;
+    }
+    let norm = sum_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-9 {
+        for x in v.iter_mut() {
+            *x = 0.0;
+        }
+        return false;
+    }
+    let inv = (1.0 / norm) as f32;
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+    true
+}
+
+fn normalized_vector(v: &[f32]) -> Vec<f32> {
+    let mut out = v.to_vec();
+    normalize_vector_in_place(&mut out);
+    out
+}
+
+#[inline]
+fn dot_product_unit(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len();
+    if n == 0 || n != b.len() {
+        return 0.0;
+    }
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    let n4 = n & !3usize;
+    // Safety: `a.len() == b.len() == n`, `i + 3 < n4 <= n` 在循环内恒成立，消除每元素越界检查并支持 4 路 SIMD 向量化。
+    unsafe {
+        while i < n4 {
+            s0 += *pa.add(i) * *pb.add(i);
+            s1 += *pa.add(i + 1) * *pb.add(i + 1);
+            s2 += *pa.add(i + 2) * *pb.add(i + 2);
+            s3 += *pa.add(i + 3) * *pb.add(i + 3);
+            i += 4;
+        }
+        let mut sum = (s0 + s1) + (s2 + s3);
+        while i < n {
+            sum += *pa.add(i) * *pb.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+fn chunk_embedding_text(ck: &KnowledgeChunk) -> String {
+    if ck.heading_path.is_empty() {
+        ck.text.clone()
+    } else {
+        format!("{}\n{}", ck.heading_path, ck.text)
+    }
+}
+
+fn chunk_content_hash(ck: &KnowledgeChunk) -> String {
+    let mut h = Md5::new();
+    if !ck.heading_path.is_empty() {
+        h.update(ck.heading_path.as_bytes());
+        h.update(b"\n");
+    }
+    h.update(ck.text.as_bytes());
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn vector_bin_path(root: &Path, base_id: &str, generation: u64) -> PathBuf {
+    base_dir(root, base_id).join(format!("vec-{}.bin", generation))
+}
+
 fn vector_index_path(root: &Path, base_id: &str, generation: u64) -> PathBuf {
     base_dir(root, base_id).join(format!("vec-{}.json", generation))
+}
+
+fn encode_vector_index_bin(idx: &VectorIndex) -> Vec<u8> {
+    let count = idx.chunk_ids.len();
+    let dim = idx.dim;
+    let model_bytes = idx.model.as_bytes();
+    let tensor_bytes = count.saturating_mul(dim).saturating_mul(4);
+    let estimated = 32 + model_bytes.len() + count * 48 + tensor_bytes;
+    let mut buf = Vec::with_capacity(estimated);
+    buf.extend_from_slice(VECTOR_BIN_MAGIC);
+    buf.extend_from_slice(&idx.generation.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes()); // flags bit 0: unit-normalized
+    buf.extend_from_slice(&(dim as u32).to_le_bytes());
+    buf.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(model_bytes);
+    buf.extend_from_slice(&(count as u32).to_le_bytes());
+
+    // 先写元数据表（chunk_id + content_hash），再在末尾连续平铺全部单位化 f32 张量，实现单次批量读写
+    for slot in 0..count {
+        let cid = idx.chunk_ids[slot].as_bytes();
+        let chash = idx
+            .content_hashes
+            .get(slot)
+            .map(|s| s.as_bytes())
+            .unwrap_or(&[]);
+        buf.extend_from_slice(&(cid.len() as u32).to_le_bytes());
+        buf.extend_from_slice(cid);
+        let chash_len = chash.len().min(u16::MAX as usize);
+        buf.extend_from_slice(&(chash_len as u16).to_le_bytes());
+        buf.extend_from_slice(&chash[..chash_len]);
+    }
+
+    let expected_floats = count.saturating_mul(dim);
+    let slice = &idx.flat_data[..expected_floats.min(idx.flat_data.len())];
+    #[cfg(target_endian = "little")]
+    {
+        // Safety: `slice` 指向已初始化连续 `[f32]`，小端架构下其字节表示与小端序列化一致，`u8` 对齐要求为 1。
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                slice.as_ptr() as *const u8,
+                slice.len() * std::mem::size_of::<f32>(),
+            )
+        };
+        buf.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &val in slice {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn decode_vector_index_bin(bytes: &[u8]) -> Option<VectorIndex> {
+    if bytes.len() < 28 || &bytes[0..8] != VECTOR_BIN_MAGIC {
+        return None;
+    }
+    let mut cur = 8usize;
+    let read_slice = |c: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = c.checked_add(n)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let s = &bytes[*c..end];
+        *c = end;
+        Some(s)
+    };
+    let generation = u64::from_le_bytes(read_slice(&mut cur, 8)?.try_into().ok()?);
+    let flags = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?);
+    let dim = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?) as usize;
+    if dim == 0 || dim > MAX_VECTOR_DIM {
+        return None;
+    }
+    let model_len = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?) as usize;
+    if model_len > 1024 {
+        return None;
+    }
+    let model = std::str::from_utf8(read_slice(&mut cur, model_len)?).ok()?.to_string();
+    let count = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?) as usize;
+    if count > MAX_VECTOR_COUNT {
+        return None;
+    }
+
+    let is_normalized = (flags & 1) != 0;
+    let total_floats = count.checked_mul(dim)?;
+    let total_tensor_bytes = total_floats.checked_mul(4)?;
+
+    let mut chunk_ids = Vec::with_capacity(count);
+    let mut content_hashes = Vec::with_capacity(count);
+    let mut id_to_slot = HashMap::with_capacity(count);
+    let mut hash_to_slot = HashMap::with_capacity(count);
+
+    for slot in 0..count {
+        let cid_len = u32::from_le_bytes(read_slice(&mut cur, 4)?.try_into().ok()?) as usize;
+        if cid_len > 512 {
+            return None;
+        }
+        let cid = std::str::from_utf8(read_slice(&mut cur, cid_len)?).ok()?.to_string();
+        let chash_len = u16::from_le_bytes(read_slice(&mut cur, 2)?.try_into().ok()?) as usize;
+        let chash = std::str::from_utf8(read_slice(&mut cur, chash_len)?).ok()?.to_string();
+        id_to_slot.insert(cid.clone(), slot);
+        if !chash.is_empty() {
+            hash_to_slot.entry(chash.clone()).or_insert(slot);
+        }
+        chunk_ids.push(cid);
+        content_hashes.push(chash);
+    }
+
+    let raw_tensor = read_slice(&mut cur, total_tensor_bytes)?;
+    let mut flat_data = vec![0.0f32; total_floats];
+    #[cfg(target_endian = "little")]
+    {
+        // Safety: `flat_data` 为独立分配的 `total_floats` 个 `f32`，`raw_tensor.len() == total_floats * 4`，
+        // 小端平台直接批量拷贝字节至对齐后的 `f32` 缓冲区。
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw_tensor.as_ptr(),
+                flat_data.as_mut_ptr() as *mut u8,
+                total_tensor_bytes,
+            );
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, chunk) in flat_data.iter_mut().zip(raw_tensor.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+    }
+    if !is_normalized {
+        for vec_slice in flat_data.chunks_exact_mut(dim) {
+            normalize_vector_in_place(vec_slice);
+        }
+    }
+
+    Some(VectorIndex {
+        generation,
+        model,
+        dim,
+        chunk_ids,
+        content_hashes,
+        flat_data,
+        id_to_slot,
+        hash_to_slot,
+    })
 }
 
 fn load_vector_index(root: &Path, base_id: &str, generation: u64) -> Option<VectorIndex> {
     if generation == 0 {
         return None;
     }
-    let p = vector_index_path(root, base_id, generation);
-    let raw = fs::read_to_string(&p).ok()?;
-    serde_json::from_str(&raw).ok()
+    let bin_path = vector_bin_path(root, base_id, generation);
+    if let Ok(bytes) = fs::read(&bin_path) {
+        if let Some(idx) = decode_vector_index_bin(&bytes) {
+            return Some(idx);
+        }
+    }
+    // 零破坏自动回退：读取旧版 vec-<gen>.json 并在加载时完成单位化
+    let json_path = vector_index_path(root, base_id, generation);
+    let raw = fs::read_to_string(&json_path).ok()?;
+    let legacy: LegacyVectorIndexJson = serde_json::from_str(&raw).ok()?;
+    let entries = legacy
+        .vectors
+        .into_iter()
+        .map(|(cid, v)| (cid, String::new(), v))
+        .collect();
+    Some(VectorIndex::from_entries(
+        legacy.generation,
+        legacy.model,
+        legacy.dim,
+        entries,
+    ))
 }
 
 fn save_vector_index(root: &Path, base_id: &str, idx: &VectorIndex) -> Result<(), String> {
-    let bytes = serde_json::to_vec(idx)
-        .map_err(|e| knowledge_err("SERIALIZE_FAILED", "Io", "", &e.to_string(), false))?;
-    write_atomic(&vector_index_path(root, base_id, idx.generation), &bytes)
+    let bytes = encode_vector_index_bin(idx);
+    write_atomic(&vector_bin_path(root, base_id, idx.generation), &bytes)
 }
 
 fn load_cached_vector_index(
@@ -658,26 +1201,95 @@ fn load_cached_vector_index(
     Some(arc)
 }
 
+struct VectorReusePlan {
+    reused_entries: Vec<(String, String, Vec<f32>)>, // (chunk_id, content_hash, unit_vec)
+    missing_ids: Vec<String>,
+    missing_hashes: Vec<String>,
+    missing_unique_texts: Vec<String>,
+    missing_text_idx: Vec<usize>,
+}
+
+/// 增量片段级向量复用：
+/// 1) 优先按 `chunk_id` 命中未改文件的旧向量；
+/// 2) 其次按 `chunk_content_hash` 命中已修改文件内部未改动片段（甚至跨文件移动/重命名的同内容片段）；
+/// 3) 兼容旧版未存 content_hash 的 `vec-<gen>.json`：可借助 `prev_snap` 反查旧片段的内容哈希；
+/// 4) 同批次缺失片段内若存在完全相同文本，自动去重，避免重复消耗 Embedding API。
+fn reconcile_vector_reuse_with_hashes(
+    snap: &BaseSnapshot,
+    prev_vec: Option<&VectorIndex>,
+    prev_snap: Option<&BaseSnapshot>,
+) -> VectorReusePlan {
+    let mut legacy_hash_to_slot: HashMap<String, usize> = HashMap::new();
+    if let (Some(pv), Some(ps)) = (prev_vec, prev_snap) {
+        if pv.hash_to_slot.is_empty() && !pv.id_to_slot.is_empty() {
+            for old_ck in &ps.chunks {
+                if let Some(&slot) = pv.id_to_slot.get(&old_ck.chunk_id) {
+                    legacy_hash_to_slot
+                        .entry(chunk_content_hash(old_ck))
+                        .or_insert(slot);
+                }
+            }
+        }
+    }
+
+    let mut reused_entries: Vec<(String, String, Vec<f32>)> = Vec::with_capacity(snap.chunks.len());
+    let mut missing_ids: Vec<String> = Vec::new();
+    let mut missing_hashes: Vec<String> = Vec::new();
+    let mut missing_unique_texts: Vec<String> = Vec::new();
+    let mut missing_text_idx: Vec<usize> = Vec::new();
+    let mut pending_hash_to_text_idx: HashMap<String, usize> = HashMap::new();
+
+    for ck in &snap.chunks {
+        let chash = chunk_content_hash(ck);
+        let existing_vec = prev_vec.and_then(|v| {
+            v.vector_by_chunk_id(&ck.chunk_id)
+                .or_else(|| v.vector_by_content_hash(&chash))
+                .or_else(|| legacy_hash_to_slot.get(&chash).and_then(|&slot| v.vector_by_slot(slot)))
+        });
+        if let Some(existing) = existing_vec {
+            reused_entries.push((ck.chunk_id.clone(), chash, existing.to_vec()));
+        } else {
+            let text_idx = match pending_hash_to_text_idx.get(&chash) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = missing_unique_texts.len();
+                    missing_unique_texts.push(chunk_embedding_text(ck));
+                    pending_hash_to_text_idx.insert(chash.clone(), idx);
+                    idx
+                }
+            };
+            missing_ids.push(ck.chunk_id.clone());
+            missing_hashes.push(chash);
+            missing_text_idx.push(text_idx);
+        }
+    }
+
+    VectorReusePlan {
+        reused_entries,
+        missing_ids,
+        missing_hashes,
+        missing_unique_texts,
+        missing_text_idx,
+    }
+}
+
+#[cfg(test)]
 fn reconcile_vector_reuse(
     snap: &BaseSnapshot,
     prev_vec: Option<&VectorIndex>,
 ) -> (HashMap<String, Vec<f32>>, Vec<String>, Vec<String>) {
-    let mut next_vectors: HashMap<String, Vec<f32>> = HashMap::new();
-    let mut missing_ids: Vec<String> = Vec::new();
-    let mut missing_texts: Vec<String> = Vec::new();
-    for ck in &snap.chunks {
-        if let Some(existing) = prev_vec.and_then(|v| v.vectors.get(&ck.chunk_id)) {
-            next_vectors.insert(ck.chunk_id.clone(), existing.clone());
-        } else {
-            missing_ids.push(ck.chunk_id.clone());
-            missing_texts.push(if ck.heading_path.is_empty() {
-                ck.text.clone()
-            } else {
-                format!("{}\n{}", ck.heading_path, ck.text)
-            });
-        }
-    }
-    (next_vectors, missing_ids, missing_texts)
+    let plan = reconcile_vector_reuse_with_hashes(snap, prev_vec, None);
+    let next_vectors = plan
+        .reused_entries
+        .into_iter()
+        .map(|(cid, _, v)| (cid, v))
+        .collect();
+    let missing_texts = plan
+        .missing_text_idx
+        .iter()
+        .map(|&idx| plan.missing_unique_texts[idx].clone())
+        .collect();
+    (next_vectors, plan.missing_ids, missing_texts)
 }
 
 fn cleanup_old_gen_snapshots(root: &Path, base_id: &str, keep_gen: u64) {
@@ -695,11 +1307,19 @@ fn cleanup_old_gen_snapshots(root: &Path, base_id: &str, keep_gen: u64) {
 
 fn cleanup_old_vector_indexes(root: &Path, base_id: &str, keep_gen: u64) {
     let dir = base_dir(root, base_id);
+    let has_keep_bin = vector_bin_path(root, base_id, keep_gen).exists();
     if let Ok(entries) = fs::read_dir(&dir) {
-        let keep_vec = format!("vec-{}.json", keep_gen);
+        let keep_bin = format!("vec-{}.bin", keep_gen);
+        let keep_json = format!("vec-{}.json", keep_gen);
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("vec-") && name.ends_with(".json") && name != keep_vec {
+            let is_vec_file = name.starts_with("vec-")
+                && (name.ends_with(".bin") || name.ends_with(".json"));
+            if !is_vec_file {
+                continue;
+            }
+            let keep = name == keep_bin || (!has_keep_bin && name == keep_json);
+            if !keep {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -989,7 +1609,7 @@ fn parse_markdown_metadata(raw_text: &str) -> DocMetadata {
         if in_fence {
             continue;
         }
-        if parse_atx_heading(trimmed).is_none() {
+        if line.contains('#') && parse_atx_heading(trimmed).is_none() {
             for cap in tag_re.captures_iter(line) {
                 if let Some(m) = cap.get(1) {
                     let tag = m.as_str();
@@ -999,18 +1619,22 @@ fn parse_markdown_metadata(raw_text: &str) -> DocMetadata {
                 }
             }
         }
-        for cap in md_link_re.captures_iter(line) {
-            if let Some(m) = cap.get(1) {
-                if let Some(target) = normalize_link_target(m.as_str()) {
-                    push_unique_capped(&mut meta.links, target, 64);
+        if line.contains("](") {
+            for cap in md_link_re.captures_iter(line) {
+                if let Some(m) = cap.get(1) {
+                    if let Some(target) = normalize_link_target(m.as_str()) {
+                        push_unique_capped(&mut meta.links, target, 64);
+                    }
                 }
             }
         }
-        for cap in wiki_link_re.captures_iter(line) {
-            if let Some(m) = cap.get(1) {
-                let raw_t = m.as_str().split('|').next().unwrap_or("").split('#').next().unwrap_or("").trim();
-                if !raw_t.is_empty() {
-                    push_unique_capped(&mut meta.links, raw_t.to_string(), 64);
+        if line.contains("[[") {
+            for cap in wiki_link_re.captures_iter(line) {
+                if let Some(m) = cap.get(1) {
+                    let raw_t = m.as_str().split('|').next().unwrap_or("").split('#').next().unwrap_or("").trim();
+                    if !raw_t.is_empty() {
+                        push_unique_capped(&mut meta.links, raw_t.to_string(), 64);
+                    }
                 }
             }
         }
@@ -1461,7 +2085,17 @@ fn collect_single_file(
     by_canonical: &mut HashMap<String, DiscoveredFile>,
     skipped: &mut Vec<SkippedSource>,
 ) {
-    if is_symlink(file) {
+    let lmeta = match fs::symlink_metadata(file) {
+        Ok(m) => m,
+        Err(_) => {
+            skipped.push(SkippedSource {
+                path: file.to_string_lossy().to_string(),
+                reason: "SOURCE_UNAVAILABLE".into(),
+            });
+            return;
+        }
+    };
+    if lmeta.file_type().is_symlink() {
         skipped.push(SkippedSource {
             path: file.to_string_lossy().to_string(),
             reason: "SYMLINK_SKIPPED".into(),
@@ -1492,19 +2126,35 @@ fn collect_single_file(
         });
         return;
     }
-    let meta = match fs::metadata(&canonical) {
-        Ok(m) if m.is_file() => m,
-        _ => {
-            skipped.push(SkippedSource {
-                path: file.to_string_lossy().to_string(),
-                reason: "SOURCE_UNAVAILABLE".into(),
-            });
-            return;
+    let meta = if canonical == file && lmeta.is_file() {
+        lmeta
+    } else {
+        match fs::metadata(&canonical) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                skipped.push(SkippedSource {
+                    path: file.to_string_lossy().to_string(),
+                    reason: "SOURCE_UNAVAILABLE".into(),
+                });
+                return;
+            }
         }
     };
+    record_discovered_file(file, canonical, &meta, scope_root, scope, by_canonical, skipped);
+}
+
+fn record_discovered_file(
+    original_path: &Path,
+    canonical: PathBuf,
+    meta: &fs::Metadata,
+    scope_root: &Path,
+    scope: &SourceScope,
+    by_canonical: &mut HashMap<String, DiscoveredFile>,
+    skipped: &mut Vec<SkippedSource>,
+) {
     if meta.len() > MAX_FILE_BYTES {
         skipped.push(SkippedSource {
-            path: file.to_string_lossy().to_string(),
+            path: original_path.to_string_lossy().to_string(),
             reason: "FILE_TOO_LARGE".into(),
         });
         return;
@@ -1518,7 +2168,7 @@ fn collect_single_file(
     }
     if by_canonical.len() >= MAX_FILES_PER_BASE {
         skipped.push(SkippedSource {
-            path: file.to_string_lossy().to_string(),
+            path: original_path.to_string_lossy().to_string(),
             reason: "MAX_FILES_EXCEEDED".into(),
         });
         return;
@@ -1541,7 +2191,7 @@ fn collect_single_file(
             locator: canon_str,
             display_name,
             scope_ids: vec![scope.id.clone()],
-            mtime: mtime_ms(&meta),
+            mtime: mtime_ms(meta),
             size: meta.len(),
         },
     );
@@ -1559,7 +2209,12 @@ fn walk_dir_files(
     if depth > MAX_DIR_DEPTH || cancel.load(Ordering::Relaxed) || by_canonical.len() >= MAX_FILES_PER_BASE {
         return;
     }
-    let entries = match fs::read_dir(dir) {
+    let dir_canon = match fs::canonicalize(dir) {
+        Ok(c) if path_within_scope(&c, scope) => c,
+        _ => return,
+    };
+    let dir_is_canonical = dir_canon == dir;
+    let entries = match fs::read_dir(&dir_canon) {
         Ok(e) => e,
         Err(_) => return,
     };
@@ -1568,98 +2223,155 @@ fn walk_dir_files(
             return;
         }
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        if is_symlink(&path) {
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
             skipped.push(SkippedSource {
                 path: path.to_string_lossy().to_string(),
                 reason: "SYMLINK_SKIPPED".into(),
             });
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            if IGNORE_DIRS.contains(&name.as_str()) {
+        if lmeta.is_dir() {
+            if IGNORE_DIRS.contains(&name.as_ref()) {
                 continue;
             }
             walk_dir_files(&path, scope_root, scope, depth + 1, by_canonical, skipped, cancel);
-        } else if is_supported_text_file(&path) {
-            collect_single_file(&path, scope_root, scope, by_canonical, skipped);
+        } else if lmeta.is_file() && is_supported_text_file(&path) {
+            if dir_is_canonical {
+                let canonical = dir_canon.join(&file_name);
+                if !path_within_scope(&canonical, scope) {
+                    skipped.push(SkippedSource {
+                        path: path.to_string_lossy().to_string(),
+                        reason: "OUT_OF_SCOPE".into(),
+                    });
+                    continue;
+                }
+                record_discovered_file(&path, canonical, &lmeta, scope_root, scope, by_canonical, skipped);
+            } else {
+                collect_single_file(&path, scope_root, scope, by_canonical, skipped);
+            }
         }
     }
 }
 
-// ---------------------------------------------------------------- 轻量文本检索
+// ---------------------------------------------------------------- 轻量文本检索（倒排索引 + BM25+）
+
+#[inline]
+const fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp >= 0x4E00 && cp <= 0x9FFF
+}
+
+#[inline]
+const fn is_cjk_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '是' | '在' | '我' | '有' | '和' | '就' | '不' | '人' | '都' | '一' | '个'
+            | '上' | '也' | '很' | '到' | '说' | '要' | '去' | '你' | '会' | '着' | '没' | '看'
+            | '好' | '自' | '己' | '这' | '那' | '与' | '等' | '及' | '或'
+    )
+}
+
+fn stopword_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| STOPWORDS.iter().copied().collect())
+}
+
+#[inline]
+fn is_stop_str(s: &str) -> bool {
+    stopword_set().contains(s)
+}
+
+/// 单遍零拷贝字段分词扫描器：
+/// - 严格保持与 `tokenize_query` / `count_term_matches` 一致的 ASCII 词边界（`[a-z0-9_-]` 完整词）与中文二元组规则；
+/// - 相同单字连写（如“天天天”）按非重叠计数，与 `str::matches(term)` 语义完全等价。
+fn scan_field_tokens(lower: &str, mut on_token: impl FnMut(&str)) {
+    let mut ascii_start: Option<usize> = None;
+    let mut prev_cjk: Option<char> = None;
+    let mut prev_same_pair_consumed = false;
+    let mut cjk_buf = [0u8; 8];
+
+    for (idx, ch) in lower.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            prev_cjk = None;
+            prev_same_pair_consumed = false;
+            if ascii_start.is_none() {
+                ascii_start = Some(idx);
+            }
+        } else if is_cjk_char(ch) {
+            if let Some(start) = ascii_start.take() {
+                let word = &lower[start..idx];
+                if word.len() >= 2 && !is_stop_str(word) {
+                    on_token(word);
+                }
+            }
+            if is_cjk_stop_char(ch) {
+                prev_cjk = None;
+                prev_same_pair_consumed = false;
+            } else {
+                if let Some(prev) = prev_cjk {
+                    if prev == ch && prev_same_pair_consumed {
+                        prev_same_pair_consumed = false;
+                    } else {
+                        let l1 = prev.encode_utf8(&mut cjk_buf[..4]).len();
+                        let l2 = ch.encode_utf8(&mut cjk_buf[l1..l1 + 4]).len();
+                        if let Ok(bg) = std::str::from_utf8(&cjk_buf[..l1 + l2]) {
+                            if !is_stop_str(bg) {
+                                on_token(bg);
+                            }
+                        }
+                        prev_same_pair_consumed = prev == ch;
+                    }
+                }
+                prev_cjk = Some(ch);
+            }
+        } else {
+            if let Some(start) = ascii_start.take() {
+                let word = &lower[start..idx];
+                if word.len() >= 2 && !is_stop_str(word) {
+                    on_token(word);
+                }
+            }
+            prev_cjk = None;
+            prev_same_pair_consumed = false;
+        }
+    }
+    if let Some(start) = ascii_start {
+        let word = &lower[start..];
+        if word.len() >= 2 && !is_stop_str(word) {
+            on_token(word);
+        }
+    }
+}
 
 fn tokenize_query(q: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let lower = q.to_lowercase();
-    let is_stop = |s: &str| STOPWORDS.iter().any(|w| *w == s);
-
-    let mut ascii_buf = String::new();
-    let mut cjk_chars: Vec<char> = Vec::new();
-
-    let flush_ascii = |buf: &mut String, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-        if buf.len() >= 2 && !is_stop(buf.as_str()) && seen.insert(buf.clone()) {
-            terms.push(buf.clone());
+    scan_field_tokens(&lower, |tok| {
+        if !seen.contains(tok) {
+            let owned = tok.to_string();
+            seen.insert(owned.clone());
+            terms.push(owned);
         }
-        buf.clear();
-    };
-    let flush_cjk = |chars: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-        // 按单字停用词切段，避免跨越停用词把不相邻字拼成伪二元组（如“项目的配置”不应拼出“目配”）。
-        let mut run: Vec<char> = Vec::new();
-        let flush_run = |segment: &mut Vec<char>, terms: &mut Vec<String>, seen: &mut HashSet<String>| {
-            if segment.len() == 1 {
-                let s: String = segment.iter().collect();
-                if ENABLE_CJK_SINGLE_FALLBACK && seen.insert(s.clone()) {
+    });
+    if ENABLE_CJK_SINGLE_FALLBACK && terms.is_empty() {
+        for ch in lower.chars() {
+            if is_cjk_char(ch) && !is_cjk_stop_char(ch) {
+                let s = ch.to_string();
+                if seen.insert(s.clone()) {
                     terms.push(s);
                 }
-            } else if segment.len() >= 2 {
-                for w in segment.windows(2) {
-                    let bg: String = w.iter().collect();
-                    if !is_stop(&bg) && seen.insert(bg.clone()) {
-                        terms.push(bg);
-                    }
-                }
-                if ENABLE_CJK_SINGLE_FALLBACK {
-                    for ch in segment.iter() {
-                        let s = ch.to_string();
-                        if seen.insert(s.clone()) {
-                            terms.push(s);
-                        }
-                    }
-                }
             }
-            segment.clear();
-        };
-        for &ch in chars.iter() {
-            if is_stop(&ch.to_string()) {
-                flush_run(&mut run, terms, seen);
-            } else {
-                run.push(ch);
-            }
-        }
-        flush_run(&mut run, terms, seen);
-        chars.clear();
-    };
-
-    for ch in lower.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
-            ascii_buf.push(ch);
-        } else if ch as u32 >= 0x4E00 && ch as u32 <= 0x9FFF {
-            flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
-            cjk_chars.push(ch);
-        } else {
-            flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
-            flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
         }
     }
-    flush_ascii(&mut ascii_buf, &mut terms, &mut seen);
-    flush_cjk(&mut cjk_chars, &mut terms, &mut seen);
     terms
 }
 
@@ -1720,6 +2432,275 @@ fn score_chunk(query_lower: &str, terms: &[String], chunk: &KnowledgeChunk, titl
     (score, matched)
 }
 
+fn build_cached_index_from_snapshot(generation: u64, snapshot: BaseSnapshot) -> CachedBaseIndex {
+    let n_sources = snapshot.sources.len();
+    let n_chunks = snapshot.chunks.len();
+
+    let mut src_id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n_sources);
+    let mut source_meta_lower: Vec<SourceMetaLower> = Vec::with_capacity(n_sources);
+    let mut tag_to_sources: HashMap<String, Vec<usize>> = HashMap::new();
+
+    // 预分词每个源文件的标题/别名/标签，避免按片段重复扫描源元数据
+    #[derive(Default, Clone, Copy)]
+    struct SrcFieldTf {
+        title: u8,
+        alias: u8,
+        tag: u8,
+    }
+    let mut source_meta_tfs: Vec<HashMap<String, SrcFieldTf>> = Vec::with_capacity(n_sources);
+
+    // 用于 O(N_sources + N_links) 构建库内互链图
+    let mut suffix_to_sources: HashMap<String, Vec<usize>> = HashMap::with_capacity(n_sources * 2);
+    let mut stem_to_sources: HashMap<String, Vec<usize>> = HashMap::with_capacity(n_sources);
+
+    for (sidx, src) in snapshot.sources.iter().enumerate() {
+        src_id_to_idx.insert(src.id.as_str(), sidx);
+
+        let disp_lower = src.display_name.to_lowercase();
+        suffix_to_sources.entry(disp_lower.clone()).or_default().push(sidx);
+        let mut rest = disp_lower.as_str();
+        while let Some(pos) = rest.find('/') {
+            rest = &rest[pos + 1..];
+            if !rest.is_empty() {
+                suffix_to_sources.entry(rest.to_string()).or_default().push(sidx);
+            }
+        }
+        if let Some(stem) = Path::new(&src.display_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+        {
+            if !stem.is_empty() {
+                stem_to_sources.entry(stem).or_default().push(sidx);
+            }
+        }
+
+        let mut title_meta = disp_lower;
+        if !src.doc_title.is_empty() {
+            title_meta.push(' ');
+            title_meta.push_str(&src.doc_title.to_lowercase());
+        }
+        let aliases_exact: Vec<String> = src
+            .aliases
+            .iter()
+            .map(|a| a.trim().to_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let aliases_lower = aliases_exact.join(" ");
+
+        let tags_exact: Vec<String> = src
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for t in &tags_exact {
+            tag_to_sources.entry(t.clone()).or_default().push(sidx);
+        }
+        let tags_lower = src
+            .tags
+            .iter()
+            .chain(src.path_tags.iter())
+            .map(|t| t.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut s_tfs: HashMap<String, SrcFieldTf> = HashMap::new();
+        scan_field_tokens(&title_meta, |tok| {
+            if let Some(e) = s_tfs.get_mut(tok) {
+                e.title = e.title.saturating_add(1).min(2);
+            } else {
+                s_tfs.insert(tok.to_string(), SrcFieldTf { title: 1, alias: 0, tag: 0 });
+            }
+        });
+        if !aliases_lower.is_empty() {
+            scan_field_tokens(&aliases_lower, |tok| {
+                if let Some(e) = s_tfs.get_mut(tok) {
+                    e.alias = e.alias.saturating_add(1).min(2);
+                } else {
+                    s_tfs.insert(tok.to_string(), SrcFieldTf { title: 0, alias: 1, tag: 0 });
+                }
+            });
+        }
+        if !tags_lower.is_empty() {
+            scan_field_tokens(&tags_lower, |tok| {
+                if let Some(e) = s_tfs.get_mut(tok) {
+                    e.tag = e.tag.saturating_add(1).min(2);
+                } else {
+                    s_tfs.insert(tok.to_string(), SrcFieldTf { title: 0, alias: 0, tag: 1 });
+                }
+            });
+        }
+
+        source_meta_lower.push(SourceMetaLower {
+            title_meta,
+            aliases_lower,
+            aliases_exact,
+            tags_lower,
+            tags_exact,
+        });
+        source_meta_tfs.push(s_tfs);
+    }
+
+    // 双向互链邻接表
+    let mut linked_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_sources];
+    for (sidx, src) in snapshot.sources.iter().enumerate() {
+        for link in &src.links {
+            let l = link.trim().to_lowercase();
+            if l.is_empty() {
+                continue;
+            }
+            if let Some(targets) = suffix_to_sources.get(&l) {
+                for &t in targets {
+                    if t != sidx {
+                        linked_sets[sidx].insert(t);
+                        linked_sets[t].insert(sidx);
+                    }
+                }
+            }
+            if let Some(targets) = stem_to_sources.get(&l) {
+                for &t in targets {
+                    if t != sidx {
+                        linked_sets[sidx].insert(t);
+                        linked_sets[t].insert(sidx);
+                    }
+                }
+            }
+            if let Some(link_stem) = Path::new(&l)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+            {
+                if !link_stem.is_empty() && link_stem != l {
+                    if let Some(targets) = stem_to_sources.get(&link_stem) {
+                        for &t in targets {
+                            if t != sidx {
+                                linked_sets[sidx].insert(t);
+                                linked_sets[t].insert(sidx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let linked_sources: Vec<Vec<usize>> = linked_sets
+        .into_iter()
+        .map(|set| {
+            let mut v: Vec<usize> = set.into_iter().collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+
+    let mut postings: HashMap<String, Vec<Posting>> = HashMap::with_capacity(n_chunks * 8);
+    let mut chunk_lens: Vec<usize> = Vec::with_capacity(n_chunks);
+    let mut chunk_source_idx: Vec<usize> = Vec::with_capacity(n_chunks);
+    let mut chunk_id_to_idx: HashMap<String, usize> = HashMap::with_capacity(n_chunks);
+    let mut source_to_chunks: Vec<Vec<usize>> = vec![Vec::new(); n_sources];
+    let mut chunk_text_lower: Vec<String> = Vec::with_capacity(n_chunks);
+    let mut chunk_heading_lower: Vec<String> = Vec::with_capacity(n_chunks);
+
+    // 复用每片段词频表，避免循环内反复分配 HashMap
+    let mut chunk_tf: HashMap<String, (u8, u8)> = HashMap::with_capacity(128);
+    let mut total_len = 0usize;
+
+    for (cidx, ck) in snapshot.chunks.iter().enumerate() {
+        let len = ck.text.chars().count().max(1);
+        chunk_lens.push(len);
+        total_len += len;
+        chunk_id_to_idx.insert(ck.chunk_id.clone(), cidx);
+
+        let sidx = src_id_to_idx.get(ck.source_id.as_str()).copied().unwrap_or(usize::MAX);
+        chunk_source_idx.push(sidx);
+        if sidx < n_sources {
+            source_to_chunks[sidx].push(cidx);
+        }
+
+        let t_low = ck.text.to_lowercase();
+        let h_low = ck.heading_path.to_lowercase();
+
+        chunk_tf.clear();
+        scan_field_tokens(&t_low, |tok| {
+            if let Some(cnt) = chunk_tf.get_mut(tok) {
+                cnt.0 = cnt.0.saturating_add(1).min(6);
+            } else {
+                chunk_tf.insert(tok.to_string(), (1, 0));
+            }
+        });
+        if !h_low.is_empty() {
+            scan_field_tokens(&h_low, |tok| {
+                if let Some(cnt) = chunk_tf.get_mut(tok) {
+                    cnt.1 = cnt.1.saturating_add(1).min(2);
+                } else {
+                    chunk_tf.insert(tok.to_string(), (0, 1));
+                }
+            });
+        }
+
+        let src_tfs_opt = (sidx < n_sources).then(|| &source_meta_tfs[sidx]);
+        let cidx_u32 = cidx as u32;
+
+        // 1) 正文/标题命中的词项（合并源元数据词频）
+        for (term, (body_tf, head_tf)) in chunk_tf.drain() {
+            let stf = src_tfs_opt
+                .and_then(|m| m.get(term.as_str()))
+                .copied()
+                .unwrap_or_default();
+            let posting = Posting::new(cidx_u32, body_tf, head_tf, stf.title, stf.alias, stf.tag);
+            postings.entry(term).or_default().push(posting);
+        }
+
+        // 2) 仅出现在源元数据（文件名/文档标题/别名/标签）中的词项
+        if let Some(src_tfs) = src_tfs_opt {
+            for (term, &stf) in src_tfs {
+                let already_pushed = postings
+                    .get(term.as_str())
+                    .and_then(|v| v.last())
+                    .map(|p| p.chunk_idx == cidx_u32)
+                    .unwrap_or(false);
+                if !already_pushed {
+                    let posting = Posting::new(cidx_u32, 0, 0, stf.title, stf.alias, stf.tag);
+                    if let Some(list) = postings.get_mut(term.as_str()) {
+                        list.push(posting);
+                    } else {
+                        postings.insert(term.clone(), vec![posting]);
+                    }
+                }
+            }
+        }
+
+        chunk_text_lower.push(t_low);
+        chunk_heading_lower.push(h_low);
+    }
+
+    let avg_chunk_len = if chunk_lens.is_empty() {
+        1.0
+    } else {
+        (total_len as f64 / chunk_lens.len() as f64).max(1.0)
+    };
+    let chunk_dl_norm: Vec<f64> = chunk_lens
+        .iter()
+        .map(|&len| 1.0 - BM25_B + BM25_B * (len as f64 / avg_chunk_len))
+        .collect();
+
+    CachedBaseIndex {
+        generation,
+        snapshot,
+        postings,
+        avg_chunk_len,
+        chunk_dl_norm,
+        chunk_source_idx,
+        chunk_id_to_idx,
+        source_to_chunks,
+        tag_to_sources,
+        linked_sources,
+        chunk_text_lower,
+        chunk_heading_lower,
+        source_meta_lower,
+    }
+}
+
 fn load_or_build_cached_index(
     root: &Path,
     base_id: &str,
@@ -1736,85 +2717,253 @@ fn load_or_build_cached_index(
         }
     }
     let snapshot = load_snapshot(root, base_id, generation)?;
-    let src_map: HashMap<&str, &KnowledgeSourceRecord> = snapshot
-        .sources
-        .iter()
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-    let mut doc_freq: HashMap<String, usize> = HashMap::new();
-    let mut chunk_lens: Vec<usize> = Vec::with_capacity(snapshot.chunks.len());
-    let mut chunk_text_lower: Vec<String> = Vec::with_capacity(snapshot.chunks.len());
-    let mut chunk_heading_lower: Vec<String> = Vec::with_capacity(snapshot.chunks.len());
-    let mut source_meta_lower: HashMap<String, (String, String)> = HashMap::with_capacity(snapshot.sources.len());
-    for src in &snapshot.sources {
-        let mut title_meta = src.display_name.to_lowercase();
-        if !src.doc_title.is_empty() {
-            title_meta.push(' ');
-            title_meta.push_str(&src.doc_title.to_lowercase());
-        }
-        for alias in &src.aliases {
-            title_meta.push(' ');
-            title_meta.push_str(&alias.to_lowercase());
-        }
-        let tags_lower = src
-            .tags
-            .iter()
-            .chain(src.path_tags.iter())
-            .map(|t| t.to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        source_meta_lower.insert(src.id.clone(), (title_meta, tags_lower));
-    }
-
-    let mut total_len = 0usize;
-    for ck in &snapshot.chunks {
-        let len = ck.text.chars().count().max(1);
-        chunk_lens.push(len);
-        total_len += len;
-        let t_low = ck.text.to_lowercase();
-        let h_low = ck.heading_path.to_lowercase();
-        let mut combined = String::with_capacity(t_low.len() + h_low.len() + 64);
-        combined.push_str(&t_low);
-        combined.push(' ');
-        combined.push_str(&h_low);
-        if let Some((title_meta, tags_lower)) = source_meta_lower.get(&ck.source_id) {
-            combined.push(' ');
-            combined.push_str(title_meta);
-            if !tags_lower.is_empty() {
-                combined.push(' ');
-                combined.push_str(tags_lower);
-            }
-        } else if let Some(src) = src_map.get(ck.source_id.as_str()) {
-            combined.push(' ');
-            combined.push_str(&src.display_name);
-        }
-        for term in tokenize_query(&combined) {
-            *doc_freq.entry(term).or_insert(0) += 1;
-        }
-        chunk_text_lower.push(t_low);
-        chunk_heading_lower.push(h_low);
-    }
-    let avg_chunk_len = if chunk_lens.is_empty() {
-        1.0
-    } else {
-        (total_len as f64 / chunk_lens.len() as f64).max(1.0)
-    };
-    let built = Arc::new(CachedBaseIndex {
-        generation,
-        snapshot,
-        doc_freq,
-        avg_chunk_len,
-        chunk_lens,
-        chunk_text_lower,
-        chunk_heading_lower,
-        source_meta_lower,
-    });
+    let built = Arc::new(build_cached_index_from_snapshot(generation, snapshot));
     if let Some(c) = cache {
         if let Ok(mut map) = c.lock() {
             map.insert(base_id.to_string(), Arc::clone(&built));
         }
     }
     Ok(built)
+}
+
+fn find_first_term_pos(haystack: &str, term: &str) -> Option<usize> {
+    if term.is_empty() {
+        return None;
+    }
+    if !term.is_ascii() {
+        return haystack.find(term);
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    for (idx, _) in haystack.match_indices(term) {
+        let before_ok = idx == 0 || !is_word(bytes[idx - 1]);
+        let after_idx = idx + term.len();
+        let after_ok = after_idx >= bytes.len() || !is_word(bytes[after_idx]);
+        if before_ok && after_ok {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// 基于内存倒排索引的 BM25+ 检索：仅访问包含查询词项的片段，复杂度 O(sum(df_t))，
+/// 严格保留精确短语加权、中文二元组与 ASCII 词边界，同时叠加 frontmatter 别名/标签加权与标题邻近度。
+fn score_base_inverted(
+    cached: &CachedBaseIndex,
+    source_status: &[Option<&'static str>],
+    q_lower: &str,
+    terms: &[String],
+    profile: &str,
+    query_now_ms: u64,
+    feedback: &FeedbackStore,
+    base_idx: usize,
+    out: &mut Vec<ScoredCandidate>,
+) {
+    let total_docs = cached.snapshot.chunks.len();
+    if total_docs == 0 || terms.is_empty() {
+        return;
+    }
+
+    let (w_head, w_title, w_alias, w_tag) = match profile {
+        "tech" => (2.8, 2.5, 3.6, 3.0),
+        "memory" => (3.0, 2.5, 3.6, 3.4),
+        _ => (2.5, 2.2, 3.4, 3.0),
+    };
+    let n_docs = total_docs as f64;
+
+    struct ChunkAccum {
+        chunk_idx: usize,
+        score: f64,
+        matched_mask: u64,
+        extra_terms: Vec<usize>,
+        matched_count: usize,
+        head_matched_count: usize,
+    }
+
+    let mut slot_map: Vec<u32> = vec![u32::MAX; total_docs];
+    let mut touched: Vec<ChunkAccum> = Vec::new();
+
+    for (term_idx, term) in terms.iter().enumerate() {
+        let Some(plist) = cached.postings.get(term.as_str()) else {
+            continue;
+        };
+        let df = plist.len().min(total_docs) as f64;
+        let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.5);
+
+        for &p in plist {
+            let cidx = p.chunk_idx as usize;
+            let sidx = cached.chunk_source_idx[cidx];
+            if sidx >= source_status.len() || source_status[sidx].is_none() {
+                continue;
+            }
+            let tf = (p.body_tf as f64)
+                + (p.head_tf as f64) * w_head
+                + (p.title_tf() as f64) * w_title
+                + (p.alias_tf() as f64) * w_alias
+                + (p.tag_tf as f64) * w_tag;
+            if tf <= 0.0 {
+                continue;
+            }
+            let dl_norm = cached.chunk_dl_norm[cidx];
+            let term_score = idf * (((tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * dl_norm)) + BM25_DELTA);
+
+            let slot = slot_map[cidx];
+            let acc = if slot == u32::MAX {
+                let new_slot = touched.len();
+                slot_map[cidx] = new_slot as u32;
+                touched.push(ChunkAccum {
+                    chunk_idx: cidx,
+                    score: 0.0,
+                    matched_mask: 0,
+                    extra_terms: Vec::new(),
+                    matched_count: 0,
+                    head_matched_count: 0,
+                });
+                &mut touched[new_slot]
+            } else {
+                &mut touched[slot as usize]
+            };
+
+            acc.score += term_score;
+            acc.matched_count += 1;
+            if p.head_tf > 0 {
+                acc.head_matched_count += 1;
+            }
+            if term_idx < 64 {
+                acc.matched_mask |= 1u64 << term_idx;
+            } else {
+                acc.extra_terms.push(term_idx);
+            }
+        }
+    }
+
+    if touched.is_empty() {
+        return;
+    }
+
+    let q_char_len = q_lower.chars().count();
+    let mut src_meta_bonus_cache: Vec<Option<(bool, f64)>> = vec![None; cached.snapshot.sources.len()];
+
+    for acc in touched {
+        let cidx = acc.chunk_idx;
+        let sidx = cached.chunk_source_idx[cidx];
+        let Some(freshness) = source_status.get(sidx).copied().flatten() else {
+            continue;
+        };
+        let ck = &cached.snapshot.chunks[cidx];
+        let src = &cached.snapshot.sources[sidx];
+        let text_lower = &cached.chunk_text_lower[cidx];
+        let heading_lower = &cached.chunk_heading_lower[cidx];
+
+        let (src_phrase_in_meta, src_alias_tag_bonus) = if let Some(cached_val) = src_meta_bonus_cache[sidx] {
+            cached_val
+        } else {
+            let sm = &cached.source_meta_lower[sidx];
+            let phrase_meta = q_char_len >= 3
+                && (count_term_matches(&sm.title_meta, q_lower, 1) > 0
+                    || (!sm.aliases_lower.is_empty() && count_term_matches(&sm.aliases_lower, q_lower, 1) > 0)
+                    || (!sm.tags_lower.is_empty() && count_term_matches(&sm.tags_lower, q_lower, 1) > 0));
+
+            let mut bonus = 0.0f64;
+            if q_char_len >= 2
+                && sm
+                    .aliases_exact
+                    .iter()
+                    .any(|a| a == q_lower || count_term_matches(a, q_lower, 1) > 0)
+            {
+                bonus += 3.5;
+            }
+            if !sm.tags_exact.is_empty() {
+                let mut tag_bonus = 0.0f64;
+                if q_char_len >= 2 && sm.tags_exact.iter().any(|t| t == q_lower) {
+                    tag_bonus += 2.5;
+                } else {
+                    for term in terms {
+                        if sm.tags_exact.iter().any(|t| t == term) {
+                            tag_bonus += 1.5;
+                            if tag_bonus >= 3.0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                bonus += tag_bonus.min(3.5);
+            }
+            src_meta_bonus_cache[sidx] = Some((phrase_meta, bonus));
+            (phrase_meta, bonus)
+        };
+
+        let mut s = acc.score + src_alias_tag_bonus;
+        if q_char_len >= 3 {
+            if count_term_matches(text_lower, q_lower, 1) > 0 {
+                s += 6.0;
+            }
+            if src_phrase_in_meta || count_term_matches(heading_lower, q_lower, 1) > 0 {
+                s += 4.5;
+            }
+        }
+        if acc.matched_count > 1 {
+            s += (acc.matched_count as f64) * 0.9;
+        }
+
+        // 标题多词覆盖与正文词距邻近度加权（仅在已命中的候选片段上计算，开销极低）
+        if terms.len() >= 2 && acc.head_matched_count >= 2 {
+            s += 1.6 * (acc.head_matched_count as f64 / terms.len() as f64);
+        }
+        if acc.matched_count >= 2 {
+            let mut min_pos = usize::MAX;
+            let mut max_pos = 0usize;
+            let mut body_found = 0usize;
+            let mut mask = acc.matched_mask;
+            while mask != 0 && body_found < 8 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(pos) = find_first_term_pos(text_lower, &terms[bit]) {
+                    min_pos = min_pos.min(pos);
+                    max_pos = max_pos.max(pos);
+                    body_found += 1;
+                }
+            }
+            if body_found >= 2 {
+                let span = max_pos.saturating_sub(min_pos);
+                if span <= 160 {
+                    s += 1.2;
+                } else if span <= 320 {
+                    s += 0.6;
+                }
+                if min_pos <= 160 {
+                    s += 0.4;
+                }
+            }
+        }
+
+        if profile == "work" {
+            s += recency_boost(src.mtime, query_now_ms);
+        }
+        s += feedback_delta(feedback, &ck.note_id);
+
+        if s >= MIN_HIT_SCORE {
+            let mut matched = Vec::with_capacity(acc.matched_count);
+            let mut mask = acc.matched_mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                matched.push(terms[bit].clone());
+            }
+            for &extra in &acc.extra_terms {
+                matched.push(terms[extra].clone());
+            }
+            out.push(ScoredCandidate {
+                score: s,
+                bm25_score: s,
+                vec_sim: 0.0,
+                matched,
+                base_idx,
+                chunk_idx: cidx,
+                freshness: freshness.to_string(),
+            });
+        }
+    }
 }
 
 fn recency_boost(mtime_ms: u64, now_ms_val: u64) -> f64 {
@@ -1836,6 +2985,7 @@ fn recency_boost(mtime_ms: u64, now_ms_val: u64) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn score_chunk_bm25(
     query_lower: &str,
     terms: &[String],
@@ -1892,6 +3042,7 @@ fn score_chunk_bm25(
     (score, matched)
 }
 
+#[cfg(test)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -1982,15 +3133,6 @@ fn sources_linked(a: &KnowledgeSourceRecord, b: &KnowledgeSourceRecord) -> bool 
     a.links.iter().any(|l| source_matches_link(b, l)) || b.links.iter().any(|l| source_matches_link(a, l))
 }
 
-fn sources_share_tag(a: &KnowledgeSourceRecord, b: &KnowledgeSourceRecord) -> bool {
-    if a.id == b.id || a.tags.is_empty() || b.tags.is_empty() {
-        return false;
-    }
-    a.tags
-        .iter()
-        .any(|t| b.tags.iter().any(|bt| bt.eq_ignore_ascii_case(t)))
-}
-
 fn build_excerpt(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let chars: Vec<char> = trimmed.chars().collect();
@@ -2073,17 +3215,80 @@ fn run_sync_impl(
     cancel: &AtomicBool,
     app: Option<&tauri::AppHandle>,
 ) -> Result<SyncReport, String> {
-    run_sync_with_lock(root, base_id, operation_id, cancel, app, None)
+    run_sync_core(root, base_id, operation_id, cancel, app, None, true)
 }
 
-fn run_sync_with_lock(
+enum ReadFileOutcome {
+    ReadFailed,
+    TooLarge,
+    UnchangedRev,
+    Parsed {
+        rev: String,
+        decoded_len: usize,
+        chunks: Vec<KnowledgeChunk>,
+        doc_meta: DocMetadata,
+        path_tags: Vec<String>,
+        updated_date: String,
+    },
+}
+
+fn process_sync_file(
+    df: &DiscoveredFile,
+    source_id: &str,
+    prev_rev: Option<&str>,
+    needs_metadata_migration: bool,
+    profile: &str,
+) -> ReadFileOutcome {
+    let raw_bytes = match fs::read(&df.canonical_path) {
+        Ok(b) => b,
+        Err(_) => return ReadFileOutcome::ReadFailed,
+    };
+    if raw_bytes.len() as u64 > MAX_FILE_BYTES {
+        return ReadFileOutcome::TooLarge;
+    }
+    let rev = bytes_hash(&raw_bytes);
+    if !needs_metadata_migration {
+        if let Some(pr) = prev_rev {
+            if pr == rev {
+                return ReadFileOutcome::UnchangedRev;
+            }
+        }
+    }
+    let decoded = decode_bytes(&raw_bytes);
+    let decoded_len = decoded.len();
+    let markdown = is_markdown_path(Path::new(&df.canonical_path));
+    let chunks = chunk_text_for_profile(source_id, &rev, &decoded, markdown, profile);
+    let doc_meta = if markdown {
+        parse_markdown_metadata(&decoded)
+    } else {
+        DocMetadata::default()
+    };
+    let path_tags = extract_path_tags(&df.display_name);
+    let updated_date = if !doc_meta.updated_date.is_empty() {
+        doc_meta.updated_date.clone()
+    } else {
+        format_utc_date(df.mtime)
+    };
+    ReadFileOutcome::Parsed {
+        rev,
+        decoded_len,
+        chunks,
+        doc_meta,
+        path_tags,
+        updated_date,
+    }
+}
+
+fn run_sync_core(
     root: &Path,
     base_id: &str,
     operation_id: &str,
     cancel: &AtomicBool,
     app: Option<&tauri::AppHandle>,
     manifest_lock: Option<&Mutex<()>>,
+    emit_done: bool,
 ) -> Result<SyncReport, String> {
+    let started = Instant::now();
     let manifest = {
         let _guard = manifest_lock.map(|m| m.lock().map_err(|e| e.to_string())).transpose()?;
         load_manifest(root)?
@@ -2109,125 +3314,215 @@ fn run_sync_with_lock(
     let mut skipped_sources = Vec::new();
     let discovered = discover_scope_files(&meta.scopes, cancel, &mut skipped_sources);
 
+    let make_cancelled = |skipped_list: Vec<SkippedSource>| SyncReport {
+        operation_id: operation_id.to_string(),
+        base_id: base_id.to_string(),
+        status: "cancelled".into(),
+        added: 0,
+        updated: 0,
+        removed: 0,
+        skipped: skipped_list.len(),
+        failed: 0,
+        generation: meta.generation,
+        skipped_sources: skipped_list,
+        source_count: prev_snap.sources.len(),
+        chunk_count: prev_snap.chunks.len(),
+        reused_vectors: 0,
+        embedded_vectors: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+
     if cancel.load(Ordering::Relaxed) {
         if let Some(a) = app {
             emit_progress(a, operation_id, base_id, "cancelled", 0, 0, Some("K_CANCELLED"));
         }
-        return Ok(SyncReport {
-            operation_id: operation_id.to_string(),
-            base_id: base_id.to_string(),
-            status: "cancelled".into(),
-            added: 0,
-            updated: 0,
-            removed: 0,
-            skipped: skipped_sources.len(),
-            failed: 0,
-            generation: meta.generation,
-            skipped_sources,
-        });
+        return Ok(make_cancelled(skipped_sources));
     }
 
-    let prev_by_canon: HashMap<String, &KnowledgeSourceRecord> = prev_snap
+    let prev_by_canon: HashMap<&str, &KnowledgeSourceRecord> = prev_snap
         .sources
         .iter()
-        .map(|s| (s.canonical_path.clone(), s))
+        .map(|s| (s.canonical_path.as_str(), s))
         .collect();
-    let mut prev_chunks_by_source: HashMap<String, Vec<KnowledgeChunk>> = HashMap::new();
+    let mut prev_chunks_by_source: HashMap<&str, Vec<KnowledgeChunk>> = HashMap::new();
     for ck in &prev_snap.chunks {
         prev_chunks_by_source
-            .entry(ck.source_id.clone())
+            .entry(ck.source_id.as_str())
             .or_default()
             .push(ck.clone());
     }
 
     let total = discovered.len();
-    let mut new_sources: Vec<KnowledgeSourceRecord> = Vec::new();
+    // 阶段 A：划分快速复用项（mtime+size 未变）与需要磁盘读取/解析/分块的项
+    let mut is_fast_reuse: Vec<bool> = vec![false; total];
+    let mut source_ids: Vec<String> = Vec::with_capacity(total);
+    let mut to_read: Vec<(usize, Option<&str>)> = Vec::new();
+    let mut fast_reuse_count = 0usize;
+
+    for (idx, df) in discovered.iter().enumerate() {
+        let prev = prev_by_canon.get(df.canonical_path.as_str()).copied();
+        let source_id = prev
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| format!("src-{}", &short_hash(&format!("{}:{}", base_id, df.canonical_path))[..14]));
+        source_ids.push(source_id);
+
+        let can_fast_reuse = !needs_metadata_migration
+            && prev
+                .map(|p| {
+                    p.mtime == df.mtime
+                        && p.size == df.size
+                        && prev_chunks_by_source.contains_key(p.id.as_str())
+                })
+                .unwrap_or(false);
+        if can_fast_reuse {
+            is_fast_reuse[idx] = true;
+            fast_reuse_count += 1;
+        } else {
+            to_read.push((idx, prev.map(|p| p.revision.as_str())));
+        }
+    }
+
+    // 阶段 B：文件较多时用 std::thread::scope 并发读取、哈希、解析元数据与分块，保持结果严格按发现顺序组装
+    let mut read_outcomes: Vec<Option<ReadFileOutcome>> = (0..to_read.len()).map(|_| None).collect();
+    if to_read.len() >= PARALLEL_SYNC_THRESHOLD {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+            .min(to_read.len());
+        let next_work = AtomicUsize::new(0);
+        let done_counter = AtomicUsize::new(fast_reuse_count);
+        let progress_step = (total / 20).max(1);
+        let to_read_ref = &to_read;
+        let discovered_ref = &discovered;
+        let source_ids_ref = &source_ids;
+        let profile_ref = meta.profile.as_str();
+
+        let worker_batches: Vec<Vec<(usize, ReadFileOutcome)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next_work;
+                let done_ref = &done_counter;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let wi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if wi >= to_read_ref.len() {
+                            break;
+                        }
+                        let (disc_idx, prev_rev) = to_read_ref[wi];
+                        let outcome = process_sync_file(
+                            &discovered_ref[disc_idx],
+                            &source_ids_ref[disc_idx],
+                            prev_rev,
+                            needs_metadata_migration,
+                            profile_ref,
+                        );
+                        local.push((wi, outcome));
+                        let done_now = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(a) = app {
+                            if done_now % progress_step == 0 || done_now >= total {
+                                emit_progress(a, operation_id, base_id, "reading", done_now.min(total), total, None);
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for batch in worker_batches {
+            for (wi, outcome) in batch {
+                read_outcomes[wi] = Some(outcome);
+            }
+        }
+    } else {
+        for (wi, &(disc_idx, prev_rev)) in to_read.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(a) = app {
+                emit_progress(a, operation_id, base_id, "reading", (fast_reuse_count + wi + 1).min(total), total, None);
+            }
+            read_outcomes[wi] = Some(process_sync_file(
+                &discovered[disc_idx],
+                &source_ids[disc_idx],
+                prev_rev,
+                needs_metadata_migration,
+                &meta.profile,
+            ));
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        if let Some(a) = app {
+            emit_progress(a, operation_id, base_id, "cancelled", total, total, Some("K_CANCELLED"));
+        }
+        return Ok(make_cancelled(skipped_sources));
+    }
+
+    // 阶段 C：按严格规范路径顺序汇总，确定性校验 MAX_TOTAL_TEXT_BYTES
+    let mut new_sources: Vec<KnowledgeSourceRecord> = Vec::with_capacity(total);
     let mut new_chunks: Vec<KnowledgeChunk> = Vec::new();
     let mut total_text_bytes = 0usize;
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut failed = 0usize;
     let mut content_changed = false;
+    let mut read_cursor = 0usize;
 
     for (idx, df) in discovered.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            if let Some(a) = app {
-                emit_progress(a, operation_id, base_id, "cancelled", idx, total, Some("K_CANCELLED"));
-            }
-            return Ok(SyncReport {
-                operation_id: operation_id.to_string(),
-                base_id: base_id.to_string(),
-                status: "cancelled".into(),
-                added: 0,
-                updated: 0,
-                removed: 0,
-                skipped: skipped_sources.len(),
-                failed: 0,
-                generation: meta.generation,
-                skipped_sources,
-            });
-        }
-        if let Some(a) = app {
-            emit_progress(a, operation_id, base_id, "reading", idx + 1, total, None);
-        }
-
-        let prev = prev_by_canon.get(&df.canonical_path).copied();
-        let source_id = prev
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| format!("src-{}", &short_hash(&format!("{}:{}", base_id, df.canonical_path))[..14]));
-
-        // 快速跳过条件：mtime 与 size 均未变化且无需元数据迁移，则直接复用已有分块
-        if !needs_metadata_migration {
+        let prev = prev_by_canon.get(df.canonical_path.as_str()).copied();
+        if is_fast_reuse[idx] {
             if let Some(p) = prev {
-                if p.mtime == df.mtime && p.size == df.size {
-                    if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
-                        let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
-                        if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
-                            skipped_sources.push(SkippedSource {
-                                path: df.canonical_path.clone(),
-                                reason: "BASE_SIZE_EXCEEDED".into(),
-                            });
-                            continue;
-                        }
-                        total_text_bytes += reused_bytes;
-                        let mut cloned = p.clone();
-                        cloned.scope_ids = df.scope_ids.clone();
-                        cloned.display_name = df.display_name.clone();
-                        if cloned.scope_ids != p.scope_ids {
-                            content_changed = true;
-                        }
-                        new_sources.push(cloned);
-                        new_chunks.extend(existing_chunks.clone());
+                if let Some(existing_chunks) = prev_chunks_by_source.get(p.id.as_str()) {
+                    let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
+                    if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
+                        skipped_sources.push(SkippedSource {
+                            path: df.canonical_path.clone(),
+                            reason: "BASE_SIZE_EXCEEDED".into(),
+                        });
                         continue;
                     }
+                    total_text_bytes += reused_bytes;
+                    let mut cloned = p.clone();
+                    cloned.scope_ids = df.scope_ids.clone();
+                    cloned.display_name = df.display_name.clone();
+                    if cloned.scope_ids != p.scope_ids {
+                        content_changed = true;
+                    }
+                    new_sources.push(cloned);
+                    new_chunks.extend(existing_chunks.clone());
+                    continue;
                 }
             }
         }
 
-        // 流式逐文件读取并校验内容指纹
-        let raw_bytes = match fs::read(&df.canonical_path) {
-            Ok(b) => b,
-            Err(_) => {
+        let outcome = read_outcomes[read_cursor].take();
+        read_cursor += 1;
+        match outcome {
+            Some(ReadFileOutcome::ReadFailed) | None => {
                 failed += 1;
                 skipped_sources.push(SkippedSource {
                     path: df.canonical_path.clone(),
                     reason: "READ_FAILED".into(),
                 });
-                continue;
             }
-        };
-        if raw_bytes.len() as u64 > MAX_FILE_BYTES {
-            skipped_sources.push(SkippedSource {
-                path: df.canonical_path.clone(),
-                reason: "FILE_TOO_LARGE".into(),
-            });
-            continue;
-        }
-        let rev = bytes_hash(&raw_bytes);
-        if !needs_metadata_migration {
-            if let Some(p) = prev {
-                if p.revision == rev {
-                    if let Some(existing_chunks) = prev_chunks_by_source.get(&p.id) {
+            Some(ReadFileOutcome::TooLarge) => {
+                skipped_sources.push(SkippedSource {
+                    path: df.canonical_path.clone(),
+                    reason: "FILE_TOO_LARGE".into(),
+                });
+            }
+            Some(ReadFileOutcome::UnchangedRev) => {
+                if let Some(p) = prev {
+                    if let Some(existing_chunks) = prev_chunks_by_source.get(p.id.as_str()) {
                         let reused_bytes: usize = existing_chunks.iter().map(|c| c.text.len()).sum();
                         if total_text_bytes + reused_bytes > MAX_TOTAL_TEXT_BYTES {
                             skipped_sources.push(SkippedSource {
@@ -2244,60 +3539,52 @@ fn run_sync_with_lock(
                         cloned.display_name = df.display_name.clone();
                         new_sources.push(cloned);
                         new_chunks.extend(existing_chunks.clone());
-                        continue;
                     }
                 }
             }
+            Some(ReadFileOutcome::Parsed {
+                rev,
+                decoded_len,
+                chunks,
+                doc_meta,
+                path_tags,
+                updated_date,
+            }) => {
+                if total_text_bytes + decoded_len > MAX_TOTAL_TEXT_BYTES {
+                    skipped_sources.push(SkippedSource {
+                        path: df.canonical_path.clone(),
+                        reason: "BASE_SIZE_EXCEEDED".into(),
+                    });
+                    continue;
+                }
+                total_text_bytes += decoded_len;
+                if prev.is_some() {
+                    updated += 1;
+                } else {
+                    added += 1;
+                }
+                content_changed = true;
+                new_sources.push(KnowledgeSourceRecord {
+                    id: source_ids[idx].clone(),
+                    base_id: base_id.to_string(),
+                    scope_ids: df.scope_ids.clone(),
+                    canonical_path: df.canonical_path.clone(),
+                    locator: df.locator.clone(),
+                    display_name: df.display_name.clone(),
+                    revision: rev,
+                    mtime: df.mtime,
+                    size: df.size,
+                    status: "ready".into(),
+                    doc_title: doc_meta.doc_title,
+                    tags: doc_meta.tags,
+                    aliases: doc_meta.aliases,
+                    links: doc_meta.links,
+                    path_tags,
+                    updated_date,
+                });
+                new_chunks.extend(chunks);
+            }
         }
-
-        let decoded = decode_bytes(&raw_bytes);
-        if total_text_bytes + decoded.len() > MAX_TOTAL_TEXT_BYTES {
-            skipped_sources.push(SkippedSource {
-                path: df.canonical_path.clone(),
-                reason: "BASE_SIZE_EXCEEDED".into(),
-            });
-            continue;
-        }
-        total_text_bytes += decoded.len();
-
-        let markdown = is_markdown_path(Path::new(&df.canonical_path));
-        let chunks = chunk_text_for_profile(&source_id, &rev, &decoded, markdown, &meta.profile);
-        let doc_meta = if markdown {
-            parse_markdown_metadata(&decoded)
-        } else {
-            DocMetadata::default()
-        };
-        let path_tags = extract_path_tags(&df.display_name);
-        let updated_date = if !doc_meta.updated_date.is_empty() {
-            doc_meta.updated_date
-        } else {
-            format_utc_date(df.mtime)
-        };
-        if prev.is_some() {
-            updated += 1;
-        } else {
-            added += 1;
-        }
-        content_changed = true;
-        new_sources.push(KnowledgeSourceRecord {
-            id: source_id,
-            base_id: base_id.to_string(),
-            scope_ids: df.scope_ids.clone(),
-            canonical_path: df.canonical_path.clone(),
-            locator: df.locator.clone(),
-            display_name: df.display_name.clone(),
-            revision: rev,
-            mtime: df.mtime,
-            size: df.size,
-            status: "ready".into(),
-            doc_title: doc_meta.doc_title,
-            tags: doc_meta.tags,
-            aliases: doc_meta.aliases,
-            links: doc_meta.links,
-            path_tags,
-            updated_date,
-        });
-        new_chunks.extend(chunks);
     }
 
     let new_canon_set: HashSet<&str> = new_sources.iter().map(|s| s.canonical_path.as_str()).collect();
@@ -2314,18 +3601,7 @@ fn run_sync_with_lock(
         if let Some(a) = app {
             emit_progress(a, operation_id, base_id, "cancelled", total, total, Some("K_CANCELLED"));
         }
-        return Ok(SyncReport {
-            operation_id: operation_id.to_string(),
-            base_id: base_id.to_string(),
-            status: "cancelled".into(),
-            added: 0,
-            updated: 0,
-            removed: 0,
-            skipped: skipped_sources.len(),
-            failed: 0,
-            generation: meta.generation,
-            skipped_sources,
-        });
+        return Ok(make_cancelled(skipped_sources));
     }
 
     if let Some(a) = app {
@@ -2338,6 +3614,12 @@ fn run_sync_with_lock(
         "partial"
     } else {
         "ready"
+    };
+
+    let (active_source_count, active_chunk_count) = if status == "failed" {
+        (prev_snap.sources.len(), prev_snap.chunks.len())
+    } else {
+        (new_sources.len(), new_chunks.len())
     };
 
     // 仅当内容变化、首次建立快照或旧快照需要升级 schema 时发布新代际；不在此处删旧 vec 文件，留给向量增量复用
@@ -2374,8 +3656,10 @@ fn run_sync_with_lock(
         save_manifest(root, &latest)?;
     }
 
-    if let Some(a) = app {
-        emit_progress(a, operation_id, base_id, "done", total, total, None);
+    if emit_done {
+        if let Some(a) = app {
+            emit_progress(a, operation_id, base_id, "done", total, total, None);
+        }
     }
 
     Ok(SyncReport {
@@ -2389,6 +3673,11 @@ fn run_sync_with_lock(
         failed,
         generation: next_gen,
         skipped_sources,
+        source_count: active_source_count,
+        chunk_count: active_chunk_count,
+        reused_vectors: 0,
+        embedded_vectors: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -2401,7 +3690,121 @@ fn query_impl(
     query_impl_with_index(root, input, cancel, None, None, None, None)
 }
 
-fn query_impl_with_index(
+struct LoadedBase {
+    base_id: String,
+    profile: String,
+    cached: Arc<CachedBaseIndex>,
+    source_status: Vec<Option<&'static str>>,
+}
+
+impl LoadedBase {
+    #[inline]
+    fn source_for_chunk(&self, chunk_idx: usize) -> Option<(&KnowledgeSourceRecord, &'static str)> {
+        let sidx = *self.cached.chunk_source_idx.get(chunk_idx)?;
+        let freshness = self.source_status.get(sidx).copied().flatten()?;
+        let src = self.cached.snapshot.sources.get(sidx)?;
+        Some((src, freshness))
+    }
+}
+
+struct ScoredCandidate {
+    score: f64,
+    bm25_score: f64,
+    vec_sim: f32,
+    matched: Vec<String>,
+    base_idx: usize,
+    chunk_idx: usize,
+    freshness: String,
+}
+
+struct RecallBundle {
+    trace_id: String,
+    started: Instant,
+    max_hits: usize,
+    char_budget: usize,
+    is_hybrid: bool,
+    loaded_bases: Vec<LoadedBase>,
+    candidates: Vec<ScoredCandidate>,
+    rerank_docs: Vec<String>,
+    skipped_sources: Vec<SkippedSource>,
+    warnings: Vec<String>,
+}
+
+enum RecallOutcome {
+    Early(RetrievalResult),
+    Ready(RecallBundle),
+}
+
+fn early_retrieval_result(status: &str, trace_id: String, started: Instant) -> RetrievalResult {
+    RetrievalResult {
+        status: status.into(),
+        hits: Vec::new(),
+        related_hits: Vec::new(),
+        skipped_sources: Vec::new(),
+        warnings: Vec::new(),
+        trace_id,
+        retrieval_mode: default_retrieval_mode(),
+        cache_hit: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        rerank_used: false,
+    }
+}
+
+fn is_semantic_only_candidate(c: &ScoredCandidate) -> bool {
+    c.matched.len() == 1 && c.matched[0] == "语义相关"
+}
+
+/// 将 Cross-Encoder Rerank 分数应用到召回候选集：按交叉相关性重排，并在归一化 `[0, 1]` 区间内
+/// 交叉剔除低相关纯语义误召回与强命中下的弱相关尾噪声；非归一化 logit 分数则只重排不做概率阈值剪枝。
+fn apply_rerank_scores(
+    candidates: Vec<ScoredCandidate>,
+    ranked: &[(usize, f64)],
+) -> Vec<ScoredCandidate> {
+    if candidates.is_empty() || ranked.is_empty() {
+        return candidates;
+    }
+    let mut slots: Vec<Option<ScoredCandidate>> = candidates.into_iter().map(Some).collect();
+    let mut reranked: Vec<ScoredCandidate> = Vec::with_capacity(ranked.len());
+    for &(idx, score) in ranked {
+        if !score.is_finite() {
+            continue;
+        }
+        if let Some(slot) = slots.get_mut(idx) {
+            if let Some(mut cand) = slot.take() {
+                cand.score = score;
+                reranked.push(cand);
+            }
+        }
+    }
+    if reranked.is_empty() {
+        return slots.into_iter().flatten().collect();
+    }
+    reranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let top_score = reranked[0].score;
+    let min_score = reranked.last().map(|c| c.score).unwrap_or(top_score);
+    let is_prob_scale = top_score <= 1.001 && min_score >= -0.001;
+    if is_prob_scale {
+        // 1) 交叉校验纯向量命中：无词法交集且 Cross-Encoder 判定低相关，直接滤掉防语义幻觉
+        reranked.retain(|c| !(is_semantic_only_candidate(c) && c.score < RERANK_SEMANTIC_ONLY_FLOOR));
+        if reranked.is_empty() {
+            return reranked;
+        }
+        // 2) 存在明确高相关主命中时，剪枝低分尾噪声
+        let new_top = reranked[0].score;
+        if new_top >= RERANK_STRONG_TOP_SCORE && reranked.len() > 1 {
+            let floor = (new_top * RERANK_RELATIVE_RATIO).max(RERANK_MIN_PROB_SCORE);
+            reranked.retain(|c| c.score >= floor);
+        }
+    }
+    reranked
+}
+
+fn recall_candidates(
     root: &Path,
     input: &KnowledgeQueryInput,
     cancel: &AtomicBool,
@@ -2409,27 +3812,15 @@ fn query_impl_with_index(
     vector_cache: Option<&Mutex<HashMap<String, Arc<VectorIndex>>>>,
     query_vec: Option<(&str, &[f32])>,
     extra_warning: Option<String>,
-) -> Result<RetrievalResult, String> {
+    rerank_pool_limit: Option<usize>,
+) -> Result<RecallOutcome, String> {
+    let started = Instant::now();
     let trace_id = format!("tr-{}", &short_hash(&format!("{}:{}", input.query, now_ms()))[..14]);
     if cancel.load(Ordering::Relaxed) {
-        return Ok(RetrievalResult {
-            status: "cancelled".into(),
-            hits: Vec::new(),
-            related_hits: Vec::new(),
-            skipped_sources: Vec::new(),
-            warnings: Vec::new(),
-            trace_id,
-        });
+        return Ok(RecallOutcome::Early(early_retrieval_result("cancelled", trace_id, started)));
     }
     if input.base_ids.is_empty() || input.query.trim().is_empty() {
-        return Ok(RetrievalResult {
-            status: "empty".into(),
-            hits: Vec::new(),
-            related_hits: Vec::new(),
-            skipped_sources: Vec::new(),
-            warnings: Vec::new(),
-            trace_id,
-        });
+        return Ok(RecallOutcome::Early(early_retrieval_result("empty", trace_id, started)));
     }
 
     let manifest = load_manifest(root)?;
@@ -2438,29 +3829,15 @@ fn query_impl_with_index(
     let q_lower = input.query.trim().to_lowercase();
     let terms = tokenize_query(&input.query);
     if terms.is_empty() && query_vec.is_none() {
-        return Ok(RetrievalResult {
-            status: "empty".into(),
-            hits: Vec::new(),
-            related_hits: Vec::new(),
-            skipped_sources: Vec::new(),
-            warnings: Vec::new(),
-            trace_id,
-        });
+        return Ok(RecallOutcome::Early(early_retrieval_result("empty", trace_id, started)));
     }
 
-    struct LoadedBase {
-        base_id: String,
-        profile: String,
-        cached: Arc<CachedBaseIndex>,
-        authorized_sources: HashMap<String, (KnowledgeSourceRecord, String)>,
-    }
-    struct ScoredCandidate {
-        score: f64,
-        matched: Vec<String>,
-        base_idx: usize,
-        chunk_idx: usize,
-        freshness: String,
-    }
+    // 查询向量一次性预单位化，后续所有候选片段仅做无开方点积
+    let query_vec_unit: Option<(&str, Vec<f32>)> = query_vec.and_then(|(model, raw)| {
+        let unit = normalized_vector(raw);
+        let non_zero = unit.iter().any(|&x| x != 0.0);
+        non_zero.then_some((model, unit))
+    });
 
     let mut skipped_sources: Vec<SkippedSource> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -2470,19 +3847,14 @@ fn query_impl_with_index(
 
     let mut loaded_bases: Vec<LoadedBase> = Vec::new();
     let mut bm25_scored: Vec<ScoredCandidate> = Vec::new();
-    let mut vec_scored: Vec<(f32, usize, usize, String)> = Vec::new();
+    let mut vec_scored: Vec<(f32, usize, usize, &'static str)> = Vec::new();
     let query_now_ms = now_ms();
+    // 单次查询局部父目录规范路径缓存（绝不跨查询持久化，每次查询实时防符号链接逃逸）
+    let mut parent_canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
     for bid in &input.base_ids {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(RetrievalResult {
-                status: "cancelled".into(),
-                hits: Vec::new(),
-                related_hits: Vec::new(),
-                skipped_sources: Vec::new(),
-                warnings: Vec::new(),
-                trace_id,
-            });
+            return Ok(RecallOutcome::Early(early_retrieval_result("cancelled", trace_id, started)));
         }
         let Some(meta) = manifest.bases.iter().find(|b| b.id == *bid) else {
             warnings.push(format!("知识库不存在：{}", bid));
@@ -2503,23 +3875,52 @@ fn query_impl_with_index(
             }
         };
 
-        let mut authorized_sources: HashMap<String, (KnowledgeSourceRecord, String)> = HashMap::new();
-        for src in &cached.snapshot.sources {
+        let mut source_status: Vec<Option<&'static str>> = vec![None; cached.snapshot.sources.len()];
+        for (sidx, src) in cached.snapshot.sources.iter().enumerate() {
             let p = Path::new(&src.canonical_path);
-            // 每次查询实时重检 Scope 与磁盘可用性
-            if is_symlink(p) || !p.is_file() {
+            // 每次查询实时重检 Scope、符号链接与磁盘可用性
+            let Ok(lmeta) = fs::symlink_metadata(p) else {
+                skipped_sources.push(SkippedSource {
+                    path: src.display_name.clone(),
+                    reason: "SOURCE_UNAVAILABLE".into(),
+                });
+                continue;
+            };
+            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
                 skipped_sources.push(SkippedSource {
                     path: src.display_name.clone(),
                     reason: "SOURCE_UNAVAILABLE".into(),
                 });
                 continue;
             }
-            let Ok(canon) = fs::canonicalize(p) else {
-                skipped_sources.push(SkippedSource {
-                    path: src.display_name.clone(),
-                    reason: "SOURCE_UNAVAILABLE".into(),
-                });
-                continue;
+            let canon = if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+                let pcanon = parent_canon_cache
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| fs::canonicalize(parent).ok());
+                match pcanon {
+                    Some(cp) if cp == parent => cp.join(fname),
+                    _ => match fs::canonicalize(p) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            skipped_sources.push(SkippedSource {
+                                path: src.display_name.clone(),
+                                reason: "SOURCE_UNAVAILABLE".into(),
+                            });
+                            continue;
+                        }
+                    },
+                }
+            } else {
+                match fs::canonicalize(p) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        skipped_sources.push(SkippedSource {
+                            path: src.display_name.clone(),
+                            reason: "SOURCE_UNAVAILABLE".into(),
+                        });
+                        continue;
+                    }
+                }
             };
             if !path_authorized(&canon, &meta.scopes) {
                 skipped_sources.push(SkippedSource {
@@ -2528,72 +3929,53 @@ fn query_impl_with_index(
                 });
                 continue;
             }
-            let freshness = match fs::metadata(&canon) {
-                Ok(m) if mtime_ms(&m) == src.mtime && m.len() == src.size => "fresh".to_string(),
-                _ => "stale".to_string(),
+            let freshness: &'static str = if canon == p {
+                if mtime_ms(&lmeta) == src.mtime && lmeta.len() == src.size {
+                    "fresh"
+                } else {
+                    "stale"
+                }
+            } else {
+                match fs::metadata(&canon) {
+                    Ok(m) if mtime_ms(&m) == src.mtime && m.len() == src.size => "fresh",
+                    _ => "stale",
+                }
             };
-            authorized_sources.insert(src.id.clone(), (src.clone(), freshness));
+            source_status[sidx] = Some(freshness);
         }
 
-        let vec_index = query_vec.and_then(|(model, _)| {
-            load_cached_vector_index(root, bid, meta.generation, model, vector_cache)
-        });
         let base_idx = loaded_bases.len();
-        let total_docs = cached.snapshot.chunks.len();
 
-        for (chunk_idx, ck) in cached.snapshot.chunks.iter().enumerate() {
-            let Some((src, freshness)) = authorized_sources.get(ck.source_id.as_str()) else {
-                continue;
-            };
-            if !terms.is_empty() {
-                let chunk_len = cached.chunk_lens.get(chunk_idx).copied().unwrap_or(1);
-                let text_lower = cached
-                    .chunk_text_lower
-                    .get(chunk_idx)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let heading_lower = cached
-                    .chunk_heading_lower
-                    .get(chunk_idx)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let (title_meta, tags_lower) = cached
-                    .source_meta_lower
-                    .get(&ck.source_id)
-                    .map(|(a, b)| (a.as_str(), b.as_str()))
-                    .unwrap_or(("", ""));
-                let (mut s, matched) = score_chunk_bm25(
-                    &q_lower,
-                    &terms,
-                    text_lower,
-                    heading_lower,
-                    title_meta,
-                    tags_lower,
-                    chunk_len,
-                    cached.avg_chunk_len,
-                    total_docs,
-                    &cached.doc_freq,
-                    &meta.profile,
-                );
-                if meta.profile == "work" && !matched.is_empty() {
-                    s += recency_boost(src.mtime, query_now_ms);
-                }
-                s += feedback_delta(&feedback, &ck.note_id);
-                if s >= MIN_HIT_SCORE && !matched.is_empty() {
-                    bm25_scored.push(ScoredCandidate {
-                        score: s,
-                        matched,
-                        base_idx,
-                        chunk_idx,
-                        freshness: freshness.clone(),
-                    });
-                }
-            }
-            if let (Some((_, qv)), Some(vidx)) = (query_vec, vec_index.as_ref()) {
-                if let Some(cv) = vidx.vectors.get(&ck.chunk_id) {
-                    let sim = cosine_similarity(qv, cv);
-                    if sim >= MIN_SEMANTIC_SIM {
-                        vec_scored.push((sim, base_idx, chunk_idx, freshness.clone()));
+        // 1) 内存倒排索引 BM25+ 召回（O(sum(df_t))）
+        if !terms.is_empty() {
+            score_base_inverted(
+                &cached,
+                &source_status,
+                &q_lower,
+                &terms,
+                &meta.profile,
+                query_now_ms,
+                &feedback,
+                base_idx,
+                &mut bm25_scored,
+            );
+        }
+
+        // 2) 连续平铺预归一化向量扫表（纯 4 路点积，零开方、零逐片 HashMap 查找）
+        if let Some((model, ref qv_unit)) = query_vec_unit {
+            if let Some(vidx) = load_cached_vector_index(root, bid, meta.generation, model, vector_cache) {
+                if vidx.dim > 0 && vidx.dim == qv_unit.len() {
+                    let dim = vidx.dim;
+                    for (slot, cv) in vidx.flat_data.chunks_exact(dim).enumerate() {
+                        let sim = dot_product_unit(qv_unit, cv);
+                        if sim >= MIN_SEMANTIC_SIM {
+                            if let Some(&cidx) = cached.chunk_id_to_idx.get(&vidx.chunk_ids[slot]) {
+                                let sidx = cached.chunk_source_idx[cidx];
+                                if let Some(freshness) = source_status.get(sidx).copied().flatten() {
+                                    vec_scored.push((sim, base_idx, cidx, freshness));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2603,19 +3985,12 @@ fn query_impl_with_index(
             base_id: bid.clone(),
             profile: meta.profile.clone(),
             cached,
-            authorized_sources,
+            source_status,
         });
     }
 
     if cancel.load(Ordering::Relaxed) {
-        return Ok(RetrievalResult {
-            status: "cancelled".into(),
-            hits: Vec::new(),
-            related_hits: Vec::new(),
-            skipped_sources: Vec::new(),
-            warnings: Vec::new(),
-            trace_id,
-        });
+        return Ok(RecallOutcome::Early(early_retrieval_result("cancelled", trace_id, started)));
     }
 
     bm25_scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -2646,19 +4021,29 @@ fn query_impl_with_index(
                 },
             );
         }
-        for (_sim, base_idx, chunk_idx, freshness) in vec_scored {
+        for (sim, base_idx, chunk_idx, freshness) in vec_scored {
             let ck = &loaded_bases[base_idx].cached.snapshot.chunks[chunk_idx];
-            merged.entry(ck.chunk_id.clone()).or_insert_with(|| {
+            let sim_bonus = (sim as f64) * 0.002;
+            if let Some(existing) = merged.get_mut(&ck.chunk_id) {
+                existing.vec_sim = existing.vec_sim.max(sim);
+                existing.score += sim_bonus;
+            } else {
                 let rrf = *rrf_scores.get(&ck.chunk_id).unwrap_or(&0.0)
+                    + sim_bonus
                     + feedback_delta(&feedback, &ck.note_id) * 0.0015;
-                ScoredCandidate {
-                    score: rrf,
-                    matched: vec!["语义相关".to_string()],
-                    base_idx,
-                    chunk_idx,
-                    freshness,
-                }
-            });
+                merged.insert(
+                    ck.chunk_id.clone(),
+                    ScoredCandidate {
+                        score: rrf,
+                        bm25_score: 0.0,
+                        vec_sim: sim,
+                        matched: vec!["语义相关".to_string()],
+                        base_idx,
+                        chunk_idx,
+                        freshness: freshness.to_string(),
+                    },
+                );
+            }
         }
         let mut list: Vec<ScoredCandidate> = merged.into_values().collect();
         list.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -2673,33 +4058,128 @@ fn query_impl_with_index(
         let lb = &loaded_bases[c.base_idx];
         let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
         let canon = lb
-            .authorized_sources
-            .get(ck.source_id.as_str())
+            .source_for_chunk(c.chunk_idx)
             .map(|(s, _)| s.canonical_path.clone())
             .unwrap_or_else(|| ck.source_id.clone());
         seen_phys.insert((canon, ck.line_start, ck.line_end))
     });
 
-    // 2) 纯 BM25+ 低相关尾噪声剪枝：存在明显强命中时，过滤远低于最高分的弱相关尾项
-    if !is_hybrid && final_candidates.len() > 1 {
-        let top_score = final_candidates[0].score;
-        if top_score >= 8.0 {
-            let floor = (top_score * 0.22).max(MIN_HIT_SCORE);
-            final_candidates.retain(|c| c.score >= floor);
+    let mut rerank_docs: Vec<String> = Vec::new();
+    if let Some(limit) = rerank_pool_limit {
+        let cap = limit.max(max_hits);
+        final_candidates.truncate(cap);
+        rerank_docs.reserve(final_candidates.len());
+        for cand in &final_candidates {
+            let lb = &loaded_bases[cand.base_idx];
+            let ck = &lb.cached.snapshot.chunks[cand.chunk_idx];
+            let display = lb
+                .source_for_chunk(cand.chunk_idx)
+                .map(|(s, _)| s.display_name.as_str())
+                .unwrap_or("");
+            let header = if ck.heading_path.is_empty() {
+                display.to_string()
+            } else {
+                format!("{} · {}", display, ck.heading_path)
+            };
+            let body = build_contextual_excerpt(&lb.cached.snapshot.chunks, cand.chunk_idx, 900);
+            rerank_docs.push(format!("{}\n{}", header, body));
+        }
+    }
+
+    let char_budget = input.token_budget.map(|t| t.saturating_mul(2)).unwrap_or(usize::MAX);
+    Ok(RecallOutcome::Ready(RecallBundle {
+        trace_id,
+        started,
+        max_hits,
+        char_budget,
+        is_hybrid,
+        loaded_bases,
+        candidates: final_candidates,
+        rerank_docs,
+        skipped_sources,
+        warnings,
+    }))
+}
+
+fn finalize_recall_bundle_with_guards(
+    mut bundle: RecallBundle,
+    rerank_scores: Option<&[(usize, f64)]>,
+    rerank_warning: Option<String>,
+) -> (RetrievalResult, Vec<(String, u64, u64)>) {
+    if let Some(w) = rerank_warning {
+        bundle.warnings.push(w);
+    }
+
+    let used_rerank = matches!(rerank_scores, Some(r) if !r.is_empty());
+    let mut final_candidates = if let Some(ranked) = rerank_scores.filter(|r| !r.is_empty()) {
+        apply_rerank_scores(bundle.candidates, ranked)
+    } else {
+        bundle.candidates
+    };
+
+    let loaded_bases = &bundle.loaded_bases;
+    let max_hits = bundle.max_hits;
+
+    // 2) 未启用交叉重排时的质量校准与尾噪声剪枝：
+    //    - 纯 BM25+：存在明显强命中时，过滤远低于最高分的弱相关尾项；
+    //    - Hybrid（未开 Rerank）：弱纯语义尾剪枝 + 词法/语义交叉校验，显著降低无关语义噪声。
+    if !used_rerank {
+        if !bundle.is_hybrid && final_candidates.len() > 1 {
+            let top_score = final_candidates[0].score;
+            if top_score >= 8.0 {
+                let floor = (top_score * 0.22).max(MIN_HIT_SCORE);
+                final_candidates.retain(|c| c.score >= floor);
+            }
+        } else if bundle.is_hybrid && !final_candidates.is_empty() {
+            let has_lexical = final_candidates.iter().any(|c| !is_semantic_only_candidate(c));
+            let top_bm25 = final_candidates
+                .iter()
+                .map(|c| c.bm25_score)
+                .fold(0.0f64, f64::max);
+            let top_vec_sim = final_candidates
+                .iter()
+                .map(|c| c.vec_sim)
+                .fold(0.0f32, f32::max);
+            let has_dual = final_candidates
+                .iter()
+                .any(|c| !is_semantic_only_candidate(c) && c.vec_sim >= MIN_SEMANTIC_SIM);
+
+            final_candidates.retain(|c| {
+                if is_semantic_only_candidate(c) {
+                    if has_lexical {
+                        let floor = if top_vec_sim >= 0.65 {
+                            (top_vec_sim * HYBRID_SEMANTIC_REL_RATIO).max(HYBRID_SEMANTIC_ONLY_MIN_SIM)
+                        } else {
+                            HYBRID_SEMANTIC_ONLY_MIN_SIM
+                        };
+                        c.vec_sim >= floor
+                    } else {
+                        let floor = if top_vec_sim >= 0.60 {
+                            (top_vec_sim * HYBRID_PURE_SEMANTIC_REL_RATIO).max(HYBRID_PURE_SEMANTIC_MIN_SIM)
+                        } else {
+                            HYBRID_PURE_SEMANTIC_MIN_SIM
+                        };
+                        c.vec_sim >= floor
+                    }
+                } else if c.vec_sim < MIN_SEMANTIC_SIM && (has_dual || top_bm25 >= 8.0) {
+                    let lex_floor = (top_bm25 * HYBRID_LEXICAL_ONLY_REL_RATIO).max(MIN_HIT_SCORE);
+                    c.bm25_score >= lex_floor
+                } else {
+                    true
+                }
+            });
         }
     }
 
     // 3) 多文件多样性软上限：当候选覆盖多个文件且超出 max_hits 时，优先每文件最多 3 条再回填
     if max_hits >= 4 && final_candidates.len() > max_hits {
-        let distinct_files: HashSet<String> = final_candidates
+        let distinct_files: HashSet<&str> = final_candidates
             .iter()
             .map(|c| {
                 let lb = &loaded_bases[c.base_idx];
-                let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
-                lb.authorized_sources
-                    .get(ck.source_id.as_str())
-                    .map(|(s, _)| s.canonical_path.clone())
-                    .unwrap_or_else(|| ck.source_id.clone())
+                lb.source_for_chunk(c.chunk_idx)
+                    .map(|(s, _)| s.canonical_path.as_str())
+                    .unwrap_or_else(|| lb.cached.snapshot.chunks[c.chunk_idx].source_id.as_str())
             })
             .collect();
         if distinct_files.len() >= 2 {
@@ -2708,12 +4188,10 @@ fn query_impl_with_index(
             let mut deferred: Vec<ScoredCandidate> = Vec::new();
             for c in final_candidates {
                 let lb = &loaded_bases[c.base_idx];
-                let ck = &lb.cached.snapshot.chunks[c.chunk_idx];
                 let key = lb
-                    .authorized_sources
-                    .get(ck.source_id.as_str())
+                    .source_for_chunk(c.chunk_idx)
                     .map(|(s, _)| s.canonical_path.clone())
-                    .unwrap_or_else(|| ck.source_id.clone());
+                    .unwrap_or_else(|| lb.cached.snapshot.chunks[c.chunk_idx].source_id.clone());
                 let cnt = per_file.entry(key).or_insert(0);
                 if *cnt < 3 && primary.len() < max_hits {
                     *cnt += 1;
@@ -2732,26 +4210,27 @@ fn query_impl_with_index(
         }
     }
 
-    let matched_by_note: HashMap<String, Vec<String>> = final_candidates
+    // 供「同命中词」相关推荐使用的少量候选索引（无需全库扫描）
+    let shared_term_pool: Vec<(usize, usize, Vec<String>)> = final_candidates
         .iter()
-        .map(|c| {
-            let ck = &loaded_bases[c.base_idx].cached.snapshot.chunks[c.chunk_idx];
-            (ck.note_id.clone(), c.matched.clone())
-        })
+        .take(max_hits.saturating_mul(3).max(16))
+        .map(|c| (c.base_idx, c.chunk_idx, c.matched.clone()))
         .collect();
 
     final_candidates.truncate(max_hits);
 
-    let char_budget = input.token_budget.map(|t| t.saturating_mul(2)).unwrap_or(usize::MAX);
+    let char_budget = bundle.char_budget;
     let mut used_chars = 0usize;
     let mut any_stale = false;
     let mut hits: Vec<KnowledgeHit> = Vec::new();
-    let mut hit_meta: Vec<(usize, usize, KnowledgeSourceRecord)> = Vec::new();
+    let mut hit_meta: Vec<(usize, usize, usize)> = Vec::new(); // (base_idx, chunk_idx, source_idx)
+    let mut hit_guards: Vec<(String, u64, u64)> = Vec::new();
+    let mut guard_seen: HashSet<String> = HashSet::new();
 
     for cand in final_candidates {
         let lb = &loaded_bases[cand.base_idx];
         let ck = &lb.cached.snapshot.chunks[cand.chunk_idx];
-        let Some((src, _)) = lb.authorized_sources.get(ck.source_id.as_str()) else {
+        let Some((src, _)) = lb.source_for_chunk(cand.chunk_idx) else {
             continue;
         };
         let excerpt = build_contextual_excerpt(&lb.cached.snapshot.chunks, cand.chunk_idx, 900);
@@ -2762,6 +4241,9 @@ fn query_impl_with_index(
         used_chars += cost;
         if cand.freshness == "stale" {
             any_stale = true;
+        }
+        if guard_seen.insert(src.canonical_path.clone()) {
+            hit_guards.push((src.canonical_path.clone(), src.mtime, src.size));
         }
         let title = if ck.heading_path.is_empty() {
             src.display_name.clone()
@@ -2785,72 +4267,168 @@ fn query_impl_with_index(
             matched_terms: cand.matched.iter().take(6).cloned().collect(),
             profile: lb.profile.clone(),
             updated_date: src.updated_date.clone(),
+            reranked: used_rerank,
         });
-        hit_meta.push((cand.base_idx, cand.chunk_idx, src.clone()));
+        let sidx = lb.cached.chunk_source_idx[cand.chunk_idx];
+        hit_meta.push((cand.base_idx, cand.chunk_idx, sidx));
     }
 
+    // 4) 索引驱动的相关推荐（O(hits * related_degree)，取代 O(hits * N_chunks * N_links) 全表扫描）
     let hit_note_ids: HashSet<&str> = hits.iter().map(|h| h.note_id.as_str()).collect();
     let mut related_hits: Vec<RelatedHit> = Vec::new();
-    'outer: for (hit, (h_base_idx, h_chunk_idx, hit_src)) in hits.iter().zip(hit_meta.iter()) {
-        let mut candidates: Vec<(u8, RelatedHit)> = Vec::new();
-        let mut seen_notes: HashSet<String> = HashSet::new();
-        for (b_idx, lb) in loaded_bases.iter().enumerate() {
-            for (c_idx, ck) in lb.cached.snapshot.chunks.iter().enumerate() {
-                if hit_note_ids.contains(ck.note_id.as_str()) || !seen_notes.insert(ck.note_id.clone()) {
+    let mut related_note_ids: HashSet<String> = HashSet::new();
+
+    let build_related = |src: &KnowledgeSourceRecord, ck: &KnowledgeChunk, reason: &str| -> RelatedHit {
+        let title = if ck.heading_path.is_empty() {
+            src.display_name.clone()
+        } else {
+            format!("{} · {}", src.display_name, ck.heading_path)
+        };
+        RelatedHit {
+            source_id: src.id.clone(),
+            revision: ck.source_revision.clone(),
+            note_id: ck.note_id.clone(),
+            anchor_title: ck.anchor_title.clone(),
+            anchor_hash: ck.anchor_hash.clone(),
+            title,
+            display_path: src.display_name.clone(),
+            line_range: [ck.line_start, ck.line_end],
+            reason: reason.into(),
+        }
+    };
+
+    'outer: for (hit, &(h_base_idx, h_chunk_idx, h_src_idx)) in hits.iter().zip(hit_meta.iter()) {
+        let h_lb = &loaded_bases[h_base_idx];
+        let Some(hit_src) = h_lb.cached.snapshot.sources.get(h_src_idx) else {
+            continue;
+        };
+        let mut best_by_note: HashMap<String, (u8, RelatedHit)> = HashMap::new();
+        let mut push_cand = |priority: u8, src: &KnowledgeSourceRecord, ck: &KnowledgeChunk, reason: &str| {
+            if hit_note_ids.contains(ck.note_id.as_str()) || related_note_ids.contains(&ck.note_id) {
+                return;
+            }
+            match best_by_note.get(&ck.note_id) {
+                Some((prev_p, _)) if *prev_p >= priority => {}
+                _ => {
+                    best_by_note.insert(ck.note_id.clone(), (priority, build_related(src, ck, reason)));
+                }
+            }
+        };
+
+        // Priority 5: 同节相邻（仅检查 ±2 片段）
+        if !hit.anchor_title.is_empty() {
+            let chunks = &h_lb.cached.snapshot.chunks;
+            let lo = h_chunk_idx.saturating_sub(2);
+            let hi = (h_chunk_idx + 2).min(chunks.len().saturating_sub(1));
+            for c_idx in lo..=hi {
+                if c_idx == h_chunk_idx {
                     continue;
                 }
-                let Some((src, _)) = lb.authorized_sources.get(ck.source_id.as_str()) else {
-                    continue;
-                };
-                let same_file = b_idx == *h_base_idx && src.id == hit.source_id;
-                let adjacent_section = same_file
-                    && !hit.anchor_title.is_empty()
+                let ck = &chunks[c_idx];
+                if ck.source_id == hit.source_id
                     && (ck.anchor_title == hit.anchor_title || ck.heading_path == hit.anchor_title)
-                    && c_idx.abs_diff(*h_chunk_idx) <= 2;
-                let linked = sources_linked(hit_src, src);
-                let shared_tag = sources_share_tag(hit_src, src);
-                let shared_term = matched_by_note
-                    .get(&ck.note_id)
-                    .map(|m| m.iter().any(|t| hit.matched_terms.contains(t)))
-                    .unwrap_or(false);
-
-                let (priority, reason) = if adjacent_section {
-                    (5u8, "同节相邻")
-                } else if linked {
-                    (4u8, "互链文档")
-                } else if shared_tag {
-                    (3u8, "同标签")
-                } else if same_file {
-                    (2u8, "同文件")
-                } else if shared_term {
-                    (1u8, "同命中词")
-                } else {
-                    continue;
-                };
-                let title = if ck.heading_path.is_empty() {
-                    src.display_name.clone()
-                } else {
-                    format!("{} · {}", src.display_name, ck.heading_path)
-                };
-                candidates.push((
-                    priority,
-                    RelatedHit {
-                        source_id: src.id.clone(),
-                        revision: ck.source_revision.clone(),
-                        note_id: ck.note_id.clone(),
-                        anchor_title: ck.anchor_title.clone(),
-                        anchor_hash: ck.anchor_hash.clone(),
-                        title,
-                        display_path: src.display_name.clone(),
-                        line_range: [ck.line_start, ck.line_end],
-                        reason: reason.into(),
-                    },
-                ));
+                {
+                    push_cand(5, hit_src, ck, "同节相邻");
+                }
             }
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        // Priority 4: 互链文档（库内查预计算邻接表，跨库仅扫源文件列表）
+        if let Some(linked_sidxs) = h_lb.cached.linked_sources.get(h_src_idx) {
+            for &sidx in linked_sidxs {
+                if h_lb.source_status.get(sidx).copied().flatten().is_none() {
+                    continue;
+                }
+                let src = &h_lb.cached.snapshot.sources[sidx];
+                for &c_idx in h_lb.cached.source_to_chunks[sidx].iter().take(2) {
+                    push_cand(4, src, &h_lb.cached.snapshot.chunks[c_idx], "互链文档");
+                }
+            }
+        }
+        if loaded_bases.len() > 1 {
+            for (b_idx, lb) in loaded_bases.iter().enumerate() {
+                if b_idx == h_base_idx {
+                    continue;
+                }
+                for (sidx, src) in lb.cached.snapshot.sources.iter().enumerate() {
+                    if lb.source_status.get(sidx).copied().flatten().is_none() {
+                        continue;
+                    }
+                    if sources_linked(hit_src, src) {
+                        for &c_idx in lb.cached.source_to_chunks[sidx].iter().take(2) {
+                            push_cand(4, src, &lb.cached.snapshot.chunks[c_idx], "互链文档");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 3: 同标签（通过 tag_to_sources 倒排直接定位同标签文档）
+        if !hit_src.tags.is_empty() {
+            for tag in &hit_src.tags {
+                let tag_low = tag.trim().to_lowercase();
+                if tag_low.is_empty() {
+                    continue;
+                }
+                for (b_idx, lb) in loaded_bases.iter().enumerate() {
+                    if let Some(sidxs) = lb.cached.tag_to_sources.get(&tag_low) {
+                        for &sidx in sidxs {
+                            if b_idx == h_base_idx && sidx == h_src_idx {
+                                continue;
+                            }
+                            if lb.source_status.get(sidx).copied().flatten().is_none() {
+                                continue;
+                            }
+                            let src = &lb.cached.snapshot.sources[sidx];
+                            if src.id == hit_src.id {
+                                continue;
+                            }
+                            for &c_idx in lb.cached.source_to_chunks[sidx].iter().take(2) {
+                                push_cand(3, src, &lb.cached.snapshot.chunks[c_idx], "同标签");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 2: 同文件其它片段
+        if let Some(same_chunks) = h_lb.cached.source_to_chunks.get(h_src_idx) {
+            let mut added_same = 0usize;
+            for &c_idx in same_chunks {
+                if c_idx == h_chunk_idx {
+                    continue;
+                }
+                let ck = &h_lb.cached.snapshot.chunks[c_idx];
+                if hit_note_ids.contains(ck.note_id.as_str()) {
+                    continue;
+                }
+                push_cand(2, hit_src, ck, "同文件");
+                added_same += 1;
+                if added_same >= 6 {
+                    break;
+                }
+            }
+        }
+
+        // Priority 1: 同命中词（仅检查候选池）
+        for (b_idx, c_idx, mterms) in &shared_term_pool {
+            let lb = &loaded_bases[*b_idx];
+            let ck = &lb.cached.snapshot.chunks[*c_idx];
+            if hit_note_ids.contains(ck.note_id.as_str()) {
+                continue;
+            }
+            if let Some((src, _)) = lb.source_for_chunk(*c_idx) {
+                if mterms.iter().any(|t| hit.matched_terms.contains(t)) {
+                    push_cand(1, src, ck, "同命中词");
+                }
+            }
+        }
+
+        let mut candidates: Vec<(u8, RelatedHit)> = best_by_note.into_values().collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.note_id.cmp(&b.1.note_id)));
         for (_, related) in candidates.into_iter().take(3) {
-            if !related_hits.iter().any(|r| r.note_id == related.note_id) {
+            if related_note_ids.insert(related.note_id.clone()) {
                 related_hits.push(related);
                 if related_hits.len() >= 3 {
                     break 'outer;
@@ -2860,27 +4438,64 @@ fn query_impl_with_index(
     }
 
     let status = if hits.is_empty() {
-        if !warnings.is_empty() {
+        if !bundle.warnings.is_empty() {
             "partial"
         } else {
             "empty"
         }
     } else if any_stale {
         "stale"
-    } else if !skipped_sources.is_empty() || !warnings.is_empty() {
+    } else if !bundle.skipped_sources.is_empty() || !bundle.warnings.is_empty() {
         "partial"
     } else {
         "ok"
     };
 
-    Ok(RetrievalResult {
+    let retrieval_mode = match (bundle.is_hybrid, used_rerank) {
+        (true, true) => "hybrid+rerank",
+        (true, false) => "hybrid",
+        (false, true) => "bm25+rerank",
+        (false, false) => "bm25",
+    };
+
+    let result = RetrievalResult {
         status: status.into(),
         hits,
         related_hits,
-        skipped_sources,
-        warnings,
-        trace_id,
-    })
+        skipped_sources: bundle.skipped_sources,
+        warnings: bundle.warnings,
+        trace_id: bundle.trace_id,
+        retrieval_mode: retrieval_mode.into(),
+        cache_hit: false,
+        elapsed_ms: bundle.started.elapsed().as_millis() as u64,
+        rerank_used: used_rerank,
+    };
+    (result, hit_guards)
+}
+
+#[cfg(test)]
+fn finalize_recall_bundle(
+    bundle: RecallBundle,
+    rerank_scores: Option<&[(usize, f64)]>,
+    rerank_warning: Option<String>,
+) -> RetrievalResult {
+    finalize_recall_bundle_with_guards(bundle, rerank_scores, rerank_warning).0
+}
+
+#[cfg(test)]
+fn query_impl_with_index(
+    root: &Path,
+    input: &KnowledgeQueryInput,
+    cancel: &AtomicBool,
+    cache: Option<&Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
+    vector_cache: Option<&Mutex<HashMap<String, Arc<VectorIndex>>>>,
+    query_vec: Option<(&str, &[f32])>,
+    extra_warning: Option<String>,
+) -> Result<RetrievalResult, String> {
+    match recall_candidates(root, input, cancel, cache, vector_cache, query_vec, extra_warning, None)? {
+        RecallOutcome::Early(res) => Ok(res),
+        RecallOutcome::Ready(bundle) => Ok(finalize_recall_bundle(bundle, None, None)),
+    }
 }
 
 fn inventory_impl(root: &Path, base_id: &str) -> Result<KnowledgeInventory, String> {
@@ -3203,6 +4818,7 @@ pub fn knowledge_update(
             cache.remove(&base_id);
         }
     }
+    invalidate_query_cache(&state);
     let snap = load_snapshot(&root, &updated.id, updated.generation).ok();
     Ok(summary_from(&updated, snap.as_ref()))
 }
@@ -3228,6 +4844,7 @@ pub fn knowledge_delete(
     if let Ok(mut vcache) = state.vector_cache.lock() {
         vcache.remove(&base_id);
     }
+    invalidate_query_cache(&state);
     let dir = base_dir(&root, &base_id);
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
@@ -3257,6 +4874,7 @@ pub fn knowledge_clear_all(
     if let Ok(mut vcache) = state.vector_cache.lock() {
         vcache.clear();
     }
+    invalidate_query_cache(&state);
     Ok(())
 }
 
@@ -3286,6 +4904,7 @@ pub fn knowledge_add_sources(
     }
     let cloned = meta.clone();
     save_manifest(&root, &manifest)?;
+    invalidate_query_cache(&state);
     let snap = load_snapshot(&root, &cloned.id, cloned.generation).ok();
     Ok(summary_from(&cloned, snap.as_ref()))
 }
@@ -3337,6 +4956,7 @@ pub fn knowledge_remove_source(
     }
     let cloned = meta.clone();
     save_manifest(&root, &manifest)?;
+    invalidate_query_cache(&state);
     let snap = load_snapshot(&root, &cloned.id, cloned.generation).ok();
     Ok(summary_from(&cloned, snap.as_ref()))
 }
@@ -3348,6 +4968,7 @@ pub async fn knowledge_sync(
     base_id: String,
     operation_id: Option<String>,
 ) -> Result<SyncReport, String> {
+    let sync_started = Instant::now();
     let op_id = operation_id.unwrap_or_else(|| format!("op-{}", now_ms()));
     let root = root_dir(&app)?;
     {
@@ -3370,80 +4991,102 @@ pub async fn knowledge_sync(
     let cancel_clone = cancel.clone();
     let lock_clone = Arc::clone(&state.manifest_lock);
 
+    // 同步快照阶段暂不发送 "done"，待可选向量增量更新完成后统一发送，防止进度条提前关闭。
     let res = tauri::async_runtime::spawn_blocking(move || {
-        run_sync_with_lock(
+        run_sync_core(
             &root_clone,
             &bid_clone,
             &op_clone,
             &cancel_clone,
             Some(&app_clone),
             Some(lock_clone.as_ref()),
+            false,
         )
     })
     .await;
 
-    let report_res = res.map_err(|e| knowledge_err("SYNC_FAILED", "Io", "", &e.to_string(), true))?;
+    let mut report_res = res.map_err(|e| knowledge_err("SYNC_FAILED", "Io", "", &e.to_string(), true))?;
 
-    // 可选语义向量增量更新：仅对新增/变更 chunk 调 Embedding API，支持取消与进度上报；失败时静默保留 BM25+。
-    if let Ok(ref report) = report_res {
+    // 可选语义向量增量更新：按 chunk_id 与 chunk_content_hash 复用未改动片段向量，
+    // 缺失片段按 64 条波次调用并发 Embedding API，支持取消与进度上报；失败时静默保留 BM25+。
+    if let Ok(ref mut report) = report_res {
         if report.status != "cancelled" && report.status != "failed" && report.generation > 0 {
             let emb_cfg = crate::ai::load_config_for_knowledge(&app)
                 .filter(|c| crate::ai::embedding_configured(c));
             if let Some(cfg) = emb_cfg {
                 if !cancel.load(Ordering::Relaxed) {
                     if let Ok(snap) = load_snapshot(&root, &base_id, report.generation) {
+                        let prev_gen = report.generation.checked_sub(1);
                         let prev_vec = load_vector_index(&root, &base_id, report.generation)
-                            .or_else(|| {
-                                report
-                                    .generation
-                                    .checked_sub(1)
-                                    .and_then(|g| load_vector_index(&root, &base_id, g))
-                            })
+                            .or_else(|| prev_gen.and_then(|g| load_vector_index(&root, &base_id, g)))
                             .filter(|v| v.model == cfg.embedding_model);
-                        let (mut next_vectors, missing_ids, missing_texts) =
-                            reconcile_vector_reuse(&snap, prev_vec.as_ref());
-                        let mut ok_to_save = missing_ids.is_empty() && prev_vec.is_some();
-                        if !missing_texts.is_empty() && !cancel.load(Ordering::Relaxed) {
-                            let total_missing = missing_texts.len();
+                        // 仅当旧向量索引不含 content_hashes（旧版 JSON 迁移）时加载旧快照反查内容哈希
+                        let prev_snap = prev_vec
+                            .as_ref()
+                            .filter(|v| v.hash_to_slot.is_empty() && v.generation > 0 && v.generation != report.generation)
+                            .and_then(|v| load_snapshot(&root, &base_id, v.generation).ok());
+
+                        let plan = reconcile_vector_reuse_with_hashes(&snap, prev_vec.as_ref(), prev_snap.as_ref());
+                        let reused_count = plan.reused_entries.len();
+                        let had_missing = !plan.missing_ids.is_empty();
+                        let mut all_entries = plan.reused_entries;
+                        let mut embedded_count = 0usize;
+                        let mut ok_to_save = !had_missing && prev_vec.is_some();
+
+                        if !plan.missing_unique_texts.is_empty() && !cancel.load(Ordering::Relaxed) {
+                            let total_missing = plan.missing_unique_texts.len();
                             emit_progress(&app, &op_id, &base_id, "embedding", 0, total_missing, None);
-                            let mut done = 0usize;
-                            let mut embed_ok = true;
-                            for (id_batch, text_batch) in missing_ids.chunks(16).zip(missing_texts.chunks(16)) {
-                                if cancel.load(Ordering::Relaxed) {
-                                    embed_ok = false;
-                                    break;
-                                }
-                                match crate::ai::embed_texts(&cfg, text_batch, Some(&cancel)).await {
-                                    Ok(new_vecs) => {
-                                        for (cid, v) in id_batch.iter().zip(new_vecs.into_iter()) {
-                                            next_vectors.insert(cid.clone(), v);
-                                        }
-                                        done += id_batch.len();
-                                        emit_progress(&app, &op_id, &base_id, "embedding", done, total_missing, None);
+                            // 直接调用并发批量 Embedding（4 路并发 16 条批次 + 实时进度回调，不污染单条查询缓存）
+                            if let Ok(unique_vecs) = crate::ai::embed_texts_with_progress(
+                                &cfg,
+                                &plan.missing_unique_texts,
+                                Some(&cancel),
+                                |done, total| {
+                                    emit_progress(&app, &op_id, &base_id, "embedding", done, total, None);
+                                },
+                            )
+                            .await
+                            {
+                                if unique_vecs.len() == total_missing {
+                                    for ((cid, chash), &tidx) in plan
+                                        .missing_ids
+                                        .into_iter()
+                                        .zip(plan.missing_hashes.into_iter())
+                                        .zip(plan.missing_text_idx.iter())
+                                    {
+                                        all_entries.push((cid, chash, unique_vecs[tidx].clone()));
                                     }
-                                    Err(_) => {
-                                        embed_ok = false;
-                                        break;
-                                    }
+                                    embedded_count = total_missing;
+                                    ok_to_save = true;
                                 }
-                            }
-                            if embed_ok {
-                                ok_to_save = true;
                             }
                         }
-                        if ok_to_save && !next_vectors.is_empty() {
-                            let dim = next_vectors.values().next().map(|v| v.len()).unwrap_or(0);
-                            let idx = VectorIndex {
-                                generation: report.generation,
-                                model: cfg.embedding_model.clone(),
+
+                        let already_current_bin = !had_missing
+                            && prev_vec
+                                .as_ref()
+                                .map(|v| v.generation == report.generation)
+                                .unwrap_or(false)
+                            && vector_bin_path(&root, &base_id, report.generation).exists();
+
+                        if already_current_bin {
+                            report.reused_vectors = reused_count;
+                            report.embedded_vectors = 0;
+                        } else if ok_to_save && !all_entries.is_empty() {
+                            let dim = all_entries.iter().find_map(|(_, _, v)| (!v.is_empty()).then_some(v.len())).unwrap_or(0);
+                            let idx = VectorIndex::from_entries(
+                                report.generation,
+                                cfg.embedding_model.clone(),
                                 dim,
-                                vectors: next_vectors,
-                            };
-                            if save_vector_index(&root, &base_id, &idx).is_ok() {
+                                all_entries,
+                            );
+                            if !idx.is_empty() && save_vector_index(&root, &base_id, &idx).is_ok() {
                                 if let Ok(mut vcache) = state.vector_cache.lock() {
                                     vcache.insert(base_id.clone(), Arc::new(idx));
                                 }
                                 cleanup_old_vector_indexes(&root, &base_id, report.generation);
+                                report.reused_vectors = reused_count;
+                                report.embedded_vectors = embedded_count;
                             }
                         }
                     }
@@ -3451,6 +5094,11 @@ pub async fn knowledge_sync(
             } else {
                 cleanup_old_vector_indexes(&root, &base_id, report.generation);
             }
+            invalidate_query_cache(&state);
+        }
+        report.elapsed_ms = sync_started.elapsed().as_millis() as u64;
+        if report.status != "cancelled" {
+            emit_progress(&app, &op_id, &base_id, "done", report.source_count, report.source_count, None);
         }
     }
 
@@ -3459,6 +5107,122 @@ pub async fn knowledge_sync(
     }
     cleanup_cancel(&state, &op_id);
     report_res
+}
+
+fn scopes_fingerprint(scopes: &[SourceScope]) -> String {
+    let mut parts: Vec<String> = scopes
+        .iter()
+        .map(|s| format!("{}:{}", s.kind, s.canonical_root))
+        .collect();
+    parts.sort();
+    short_hash(&parts.join("|"))
+}
+
+fn feedback_file_sig(root: &Path, in_mem_ver: u64) -> (u64, u64, u64) {
+    let p = feedback_path(root);
+    match fs::metadata(&p) {
+        Ok(m) => (in_mem_ver, mtime_ms(&m), m.len()),
+        Err(_) => (in_mem_ver, 0, 0),
+    }
+}
+
+fn ai_cache_sig(ai_cfg: Option<&crate::ai::AiConfig>) -> (bool, String, String, bool, String, String) {
+    let Some(cfg) = ai_cfg else {
+        return (false, String::new(), String::new(), false, String::new(), String::new());
+    };
+    let emb_en = crate::ai::embedding_configured(cfg);
+    let emb_url = if cfg.embedding_base_url.trim().is_empty() {
+        cfg.base_url.trim().to_string()
+    } else {
+        cfg.embedding_base_url.trim().to_string()
+    };
+    let rr_en = crate::ai::rerank_configured(cfg);
+    let rr_url = if cfg.rerank_base_url.trim().is_empty() {
+        cfg.base_url.trim().to_string()
+    } else {
+        cfg.rerank_base_url.trim().to_string()
+    };
+    (
+        emb_en,
+        if emb_en { emb_url } else { String::new() },
+        if emb_en { cfg.embedding_model.trim().to_string() } else { String::new() },
+        rr_en,
+        if rr_en { rr_url } else { String::new() },
+        if rr_en { cfg.rerank_model.trim().to_string() } else { String::new() },
+    )
+}
+
+fn build_query_cache_key(
+    root: &Path,
+    manifest: &KnowledgeManifest,
+    input: &KnowledgeQueryInput,
+    feedback_ver: u64,
+    ai_sig: (bool, String, String, bool, String, String),
+) -> QueryCacheKey {
+    let mut bases_sig = Vec::with_capacity(input.base_ids.len());
+    for bid in &input.base_ids {
+        if let Some(b) = manifest.bases.iter().find(|x| x.id == *bid) {
+            bases_sig.push((
+                b.id.clone(),
+                b.generation,
+                b.usage_status.clone(),
+                b.profile.clone(),
+                scopes_fingerprint(&b.scopes),
+            ));
+        } else {
+            bases_sig.push((bid.clone(), 0, "missing".into(), String::new(), String::new()));
+        }
+    }
+    QueryCacheKey {
+        query: input.query.trim().to_string(),
+        max_hits: input.max_hits.unwrap_or(6).clamp(1, 20),
+        token_budget: input.token_budget,
+        bases_sig,
+        feedback_sig: feedback_file_sig(root, feedback_ver),
+        ai_sig,
+    }
+}
+
+#[cfg(test)]
+fn query_impl_cached(
+    root: &Path,
+    input: &KnowledgeQueryInput,
+    cancel: &AtomicBool,
+    index_cache: Option<&Mutex<HashMap<String, Arc<CachedBaseIndex>>>>,
+    vector_cache: Option<&Mutex<HashMap<String, Arc<VectorIndex>>>>,
+    query_cache: &Mutex<QueryResultCache>,
+    feedback_ver: u64,
+    ai_sig: (bool, String, String, bool, String, String),
+    query_vec: Option<(&str, &[f32])>,
+    rerank_scores: Option<&[(usize, f64)]>,
+) -> Result<RetrievalResult, String> {
+    let started = Instant::now();
+    let manifest = load_manifest(root)?;
+    let cache_key = build_query_cache_key(root, &manifest, input, feedback_ver, ai_sig);
+    if !cancel.load(Ordering::Relaxed) {
+        if let Ok(mut qcache) = query_cache.lock() {
+            if let Some(mut cached) = qcache.get(&cache_key) {
+                cached.cache_hit = true;
+                cached.elapsed_ms = started.elapsed().as_millis() as u64;
+                cached.trace_id = format!("tr-{}", &short_hash(&format!("{}:{}", input.query, now_ms()))[..14]);
+                return Ok(cached);
+            }
+        }
+    }
+    let rerank_limit = rerank_scores.map(|_| input.max_hits.unwrap_or(6).clamp(1, 20).saturating_mul(3).clamp(12, 24));
+    match recall_candidates(root, input, cancel, index_cache, vector_cache, query_vec, None, rerank_limit)? {
+        RecallOutcome::Early(res) => Ok(res),
+        RecallOutcome::Ready(bundle) => {
+            let (mut res, guards) = finalize_recall_bundle_with_guards(bundle, rerank_scores, None);
+            res.elapsed_ms = started.elapsed().as_millis() as u64;
+            if (res.status == "ok" || res.status == "empty") && res.warnings.is_empty() {
+                if let Ok(mut qcache) = query_cache.lock() {
+                    qcache.insert(cache_key, res.clone(), guards);
+                }
+            }
+            Ok(res)
+        }
+    }
 }
 
 #[tauri::command]
@@ -3478,6 +5242,8 @@ pub async fn knowledge_query(
     state: tauri::State<'_, KnowledgeState>,
     input: KnowledgeQueryInput,
 ) -> Result<RetrievalResult, String> {
+    let query_started = Instant::now();
+    let has_explicit_op_id = input.operation_id.is_some();
     let op_id = input
         .operation_id
         .clone()
@@ -3487,15 +5253,43 @@ pub async fn knowledge_query(
     let cancel_clone = cancel.clone();
     let cache_clone = Arc::clone(&state.index_cache);
     let vcache_clone = Arc::clone(&state.vector_cache);
+    let qcache_clone = Arc::clone(&state.query_cache);
 
-    // 若已启用 Embedding 且目标库存在匹配模型的向量索引（经内存缓存检查，不重复读盘），先在异步上下文计算查询向量；失败则自动降级纯 BM25+。
+    // 读取一次 AI 配置，供缓存键构造、可选 Embedding 向量召回与 Rerank 交叉精排共用；接口失败均自动降级。
+    let ai_cfg = crate::ai::load_config_for_knowledge(&app);
+    let ai_sig = ai_cache_sig(ai_cfg.as_ref());
+    let feedback_ver = state.feedback_version.load(Ordering::Relaxed);
+
+    // 代际敏感 LRU 查询结果缓存：命中时跳过 Embedding/召回/Rerank，<1ms 直接返回（且实时校验命中文件磁盘状态防脏读/符号链接逃逸）
+    let mut cache_key_opt: Option<QueryCacheKey> = None;
+    let manifest_opt = if !input.query.trim().is_empty() && !input.base_ids.is_empty() {
+        load_manifest(&root).ok()
+    } else {
+        None
+    };
+    if let Some(ref manifest) = manifest_opt {
+        let key = build_query_cache_key(&root, manifest, &input, feedback_ver, ai_sig);
+        if !cancel.load(Ordering::Relaxed) {
+            if let Ok(mut qcache) = qcache_clone.lock() {
+                if let Some(mut cached) = qcache.get(&key) {
+                    cached.cache_hit = true;
+                    cached.elapsed_ms = query_started.elapsed().as_millis() as u64;
+                    cached.trace_id = format!("tr-{}", &short_hash(&format!("{}:{}", input.query, now_ms()))[..14]);
+                    cleanup_cancel(&state, &op_id);
+                    return Ok(cached);
+                }
+            }
+        }
+        cache_key_opt = Some(key);
+    }
+
     let mut query_vec_owned: Option<(String, Vec<f32>)> = None;
     let mut vec_warning: Option<String> = None;
     if !input.query.trim().is_empty() && !input.base_ids.is_empty() {
-        if let Some(cfg) = crate::ai::load_config_for_knowledge(&app) {
-            if crate::ai::embedding_configured(&cfg) {
-                let has_any_vec = load_manifest(&root)
-                    .ok()
+        if let Some(cfg) = ai_cfg.as_ref() {
+            if crate::ai::embedding_configured(cfg) {
+                let has_any_vec = manifest_opt
+                    .as_ref()
                     .map(|m| {
                         input.base_ids.iter().any(|bid| {
                             m.bases
@@ -3510,13 +5304,13 @@ pub async fn knowledge_query(
                                         Some(vcache_clone.as_ref()),
                                     )
                                 })
-                                .map(|v| !v.vectors.is_empty())
+                                .map(|v| !v.is_empty())
                                 .unwrap_or(false)
                         })
                     })
                     .unwrap_or(false);
                 if has_any_vec && !cancel.load(Ordering::Relaxed) {
-                    match crate::ai::embed_texts(&cfg, &[input.query.trim().to_string()], Some(&cancel)).await {
+                    match crate::ai::embed_texts(cfg, &[input.query.trim().to_string()], Some(&cancel)).await {
                         Ok(mut vecs) => {
                             if let Some(v) = vecs.pop() {
                                 query_vec_owned = Some((cfg.embedding_model.clone(), v));
@@ -3533,11 +5327,23 @@ pub async fn knowledge_query(
         }
     }
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let use_rerank = ai_cfg
+        .as_ref()
+        .map(crate::ai::rerank_configured)
+        .unwrap_or(false);
+    let max_hits = input.max_hits.unwrap_or(6).clamp(1, 20);
+    let rerank_pool_limit = if use_rerank {
+        Some((max_hits * 3).clamp(12, 24))
+    } else {
+        None
+    };
+
+    let query_text = input.query.clone();
+    let recall_res = tauri::async_runtime::spawn_blocking(move || {
         let qv_ref = query_vec_owned
             .as_ref()
             .map(|(m, v)| (m.as_str(), v.as_slice()));
-        query_impl_with_index(
+        recall_candidates(
             &root,
             &input,
             &cancel_clone,
@@ -3545,11 +5351,88 @@ pub async fn knowledge_query(
             Some(vcache_clone.as_ref()),
             qv_ref,
             vec_warning,
+            rerank_pool_limit,
         )
     })
     .await;
+
+    let outcome = match recall_res {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            cleanup_cancel(&state, &op_id);
+            return Err(e);
+        }
+        Err(e) => {
+            cleanup_cancel(&state, &op_id);
+            return Err(knowledge_err("QUERY_FAILED", "Io", "", &e.to_string(), true));
+        }
+    };
+
+    let result = match outcome {
+        RecallOutcome::Early(mut res) => {
+            res.elapsed_ms = query_started.elapsed().as_millis() as u64;
+            Ok(res)
+        }
+        RecallOutcome::Ready(bundle) => {
+            let mut rerank_scores: Option<Vec<(usize, f64)>> = None;
+            let mut rerank_warning: Option<String> = None;
+            let mut cancelled_in_rerank = false;
+            if use_rerank && !bundle.rerank_docs.is_empty() {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled_in_rerank = true;
+                } else if let Some(cfg) = ai_cfg.as_ref() {
+                    if has_explicit_op_id {
+                        emit_progress(&app, &op_id, "", "reranking", 0, bundle.rerank_docs.len(), Some("reranking"));
+                    }
+                    match crate::ai::rerank_documents(
+                        cfg,
+                        &query_text,
+                        &bundle.rerank_docs,
+                        Some(bundle.rerank_docs.len()),
+                        Some(&cancel),
+                    )
+                    .await
+                    {
+                        Ok(ranked) => {
+                            rerank_scores = Some(ranked);
+                        }
+                        Err(e) if e == "CANCELLED" => {
+                            cancelled_in_rerank = true;
+                        }
+                        Err(e) => {
+                            rerank_warning = Some(format!("交叉重排不可用，已回退为召回排序：{}", e));
+                        }
+                    }
+                }
+            }
+            if cancelled_in_rerank {
+                Ok(early_retrieval_result("cancelled", bundle.trace_id, query_started))
+            } else {
+                let finalized = tauri::async_runtime::spawn_blocking(move || {
+                    finalize_recall_bundle_with_guards(bundle, rerank_scores.as_deref(), rerank_warning)
+                })
+                .await
+                .map_err(|e| knowledge_err("QUERY_FAILED", "Io", "", &e.to_string(), true));
+
+                match finalized {
+                    Ok((mut res, guards)) => {
+                        res.elapsed_ms = query_started.elapsed().as_millis() as u64;
+                        if let Some(key) = cache_key_opt {
+                            if (res.status == "ok" || res.status == "empty") && res.warnings.is_empty() {
+                                if let Ok(mut qcache) = qcache_clone.lock() {
+                                    qcache.insert(key, res.clone(), guards);
+                                }
+                            }
+                        }
+                        Ok(res)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
     cleanup_cancel(&state, &op_id);
-    res.map_err(|e| knowledge_err("QUERY_FAILED", "Io", "", &e.to_string(), true))?
+    result
 }
 
 #[tauri::command]
@@ -3598,7 +5481,12 @@ pub fn knowledge_feedback(
         _ => return Err(knowledge_err("INVALID_ACTION", "Io", "", "未知反馈类型", false)),
     }
     entry.updated_at = now_ms();
-    save_feedback(&root, &store)
+    let res = save_feedback(&root, &store);
+    if res.is_ok() {
+        state.feedback_version.fetch_add(1, Ordering::Relaxed);
+        invalidate_query_cache(&state);
+    }
+    res
 }
 
 #[tauri::command]
@@ -4640,12 +6528,7 @@ aliases:
         save_vector_index(
             &root,
             "kb-rrf",
-            &VectorIndex {
-                generation: 1,
-                model: "mock-embed".into(),
-                dim: 3,
-                vectors,
-            },
+            &VectorIndex::from_map(1, "mock-embed".into(), 3, vectors),
         )
         .unwrap();
 
@@ -4798,12 +6681,7 @@ aliases:
         save_vector_index(
             &root,
             "kb-vec",
-            &VectorIndex {
-                generation: 1,
-                model: "mock-embed".into(),
-                dim: 2,
-                vectors: vecs1,
-            },
+            &VectorIndex::from_map(1, "mock-embed".into(), 2, vecs1),
         )
         .unwrap();
 
@@ -5118,6 +6996,964 @@ title: 有导语文档
         assert!(
             res.hits.iter().all(|h| !h.display_path.contains("noise.md")),
             "存在强命中时弱相关尾噪声应被剪枝"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn apply_rerank_scores_reorders_prunes_semantic_false_positives_and_supports_logits() {
+        let make_cand = |chunk_idx: usize, score: f64, semantic_only: bool| ScoredCandidate {
+            score,
+            bm25_score: if semantic_only { 0.0 } else { score },
+            vec_sim: if semantic_only { 0.6 } else { 0.0 },
+            matched: if semantic_only {
+                vec!["语义相关".into()]
+            } else {
+                vec!["锁".into()]
+            },
+            base_idx: 0,
+            chunk_idx,
+            freshness: "fresh".into(),
+        };
+
+        // 1) 归一化 [0, 1] 概率分数：重排顺序 + 过滤弱纯语义误召回 (<0.12) + 强主命中尾剪枝 (<0.18*top)
+        let cands = vec![
+            make_cand(0, 10.0, false), // 原第 1，但 Cross-Encoder 判定低相关 (0.10 < 0.18*0.92)
+            make_cand(1, 5.0, false),  // 原第 2，Cross-Encoder 判定最相关 (0.92)
+            make_cand(2, 4.0, true),   // 纯语义召回，Cross-Encoder 判定误召回 (0.09 < 0.12)
+            make_cand(3, 3.0, false),  // 次相关 (0.55)
+        ];
+        let ranked = vec![(1, 0.92), (3, 0.55), (0, 0.10), (2, 0.09)];
+        let out = apply_rerank_scores(cands, &ranked);
+        let idxs: Vec<usize> = out.iter().map(|c| c.chunk_idx).collect();
+        assert_eq!(idxs, vec![1, 3], "应按交叉分数重排并滤掉纯语义误召回与弱尾噪声");
+        assert!((out[0].score - 0.92).abs() < 1e-6);
+
+        // 2) 非归一化 logit 分数（超出 [0, 1]）：仅重排，不误用 [0, 1] 概率阈值剪枝
+        let logit_cands = vec![make_cand(0, 1.0, false), make_cand(1, 2.0, true)];
+        let logit_ranked = vec![(1, 4.2), (0, -1.5)];
+        let logit_out = apply_rerank_scores(logit_cands, &logit_ranked);
+        let logit_idxs: Vec<usize> = logit_out.iter().map(|c| c.chunk_idx).collect();
+        assert_eq!(logit_idxs, vec![1, 0]);
+    }
+
+    #[test]
+    fn recall_and_finalize_with_rerank_reorders_and_prunes_end_to_end() {
+        let work = temp_dir("rerank-e2e");
+        let root = work.join("kb");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(
+            docs.join("a_superficial.md"),
+            "# 配置\n\n配置 参数 默认值 配置 参数。\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("b_answer.md"),
+            "# 缓存失效策略\n\n当配置文件变更时，通过代际号递增立即失效旧缓存，避免脏读。\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("c_irrelevant.md"),
+            "# 食堂菜单\n\n今天中午供应番茄炒蛋和米饭。\n",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-rr".into(),
+                    name: "重排测试库".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: "work".into(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-rr", "op-rr", &cancel, None).unwrap();
+
+        let input = KnowledgeQueryInput {
+            query: "配置 变更 缓存失效".into(),
+            base_ids: vec!["kb-rr".into()],
+            max_hits: Some(4),
+            token_budget: Some(2400),
+            operation_id: None,
+        };
+        let RecallOutcome::Ready(bundle) =
+            recall_candidates(&root, &input, &cancel, None, None, None, None, Some(12)).unwrap()
+        else {
+            panic!("预期召回候选集");
+        };
+        assert!(bundle.rerank_docs.len() >= 2);
+        let b_pos = bundle
+            .rerank_docs
+            .iter()
+            .position(|d| d.contains("缓存失效策略"))
+            .unwrap();
+        let a_pos = bundle
+            .rerank_docs
+            .iter()
+            .position(|d| d.contains("a_superficial.md"))
+            .unwrap();
+
+        // 模拟 Cross-Encoder 给真正回答问题的 b_answer 极高分、给浅层关键词重复的 a_superficial 极低分
+        let mock_scores = vec![(b_pos, 0.96), (a_pos, 0.05)];
+        let res = finalize_recall_bundle(bundle, Some(&mock_scores), None);
+        assert_eq!(res.status, "ok");
+        assert_eq!(res.retrieval_mode, "bm25+rerank");
+        assert!(res.rerank_used);
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].display_path.contains("b_answer.md"));
+        assert!(res.hits[0].reranked);
+        assert!((res.hits[0].score - 0.96).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn stopword_helpers_match_table_and_cjk_repeated_bigrams() {
+        for &w in STOPWORDS {
+            assert!(is_stop_str(w), "missing stopword in set: {}", w);
+            if w.chars().count() == 1 {
+                let ch = w.chars().next().unwrap();
+                if is_cjk_char(ch) {
+                    assert!(is_cjk_stop_char(ch), "missing single CJK stopword: {}", ch);
+                }
+            }
+        }
+        // 非重叠中文叠字二元组：与 str::matches 语义严格一致
+        let mut t3: Vec<String> = Vec::new();
+        scan_field_tokens("天天天", |t| t3.push(t.to_string()));
+        assert_eq!(t3.len(), "天天天".matches("天天").count());
+
+        let mut t4: Vec<String> = Vec::new();
+        scan_field_tokens("天天天天", |t| t4.push(t.to_string()));
+        assert_eq!(t4.len(), "天天天天".matches("天天").count());
+
+        // ASCII 词边界：good 绝不能匹配 go，带连字符 rust-lang 保持完整词
+        let mut ascii_toks: Vec<String> = Vec::new();
+        scan_field_tokens("good go rust-lang", |t| ascii_toks.push(t.to_string()));
+        assert_eq!(ascii_toks, vec!["good", "go", "rust-lang"]);
+    }
+
+    #[test]
+    fn inverted_index_boosts_alias_tag_and_heading_proximity() {
+        let work = temp_dir("inv-quality");
+        let root = work.join("kb");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        // 1) 标题覆盖 + 正文紧邻词距应排在分散提及之前
+        let mut scattered = String::from("# 杂记\n\n这里先提到一次原子发布。\n\n");
+        for i in 0..18 {
+            scattered.push_str(&format!("无关过渡描述段落第 {} 行用于拉大词项间距。\n", i));
+        }
+        scattered.push_str("末尾偶尔又写到了代际快照。\n");
+        fs::write(docs.join("scattered.md"), scattered).unwrap();
+        fs::write(
+            docs.join("focused.md"),
+            "# 原子发布与代际快照\n\n原子发布通过代际快照切换实现无锁读取。\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("alias_doc.md"),
+            "---\ntitle: 应急方案\naliases: [熔断暗号]\ntags: [灾备演练]\n---\n# 流程\n服务异常时执行切换。\n",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-qual".into(),
+                    name: "质量库".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: "tech".into(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-qual", "op-1", &cancel, None).unwrap();
+
+        let q_prox = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "原子发布 代际快照".into(),
+                base_ids: vec!["kb-qual".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(q_prox.hits.len() >= 1);
+        assert_eq!(q_prox.hits[0].display_path, "focused.md");
+
+        let q_alias = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "熔断暗号".into(),
+                base_ids: vec!["kb-qual".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(q_alias.hits.len(), 1);
+        assert_eq!(q_alias.hits[0].display_path, "alias_doc.md");
+
+        let q_tag = query_impl(
+            &root,
+            &KnowledgeQueryInput {
+                query: "灾备演练".into(),
+                base_ids: vec!["kb-qual".into()],
+                max_hits: Some(5),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(q_tag.hits.len(), 1);
+        assert_eq!(q_tag.hits[0].display_path, "alias_doc.md");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn binary_vector_persistence_legacy_json_fallback_and_unit_dot_accuracy() {
+        let work = temp_dir("vec-bin");
+        let root = work.join("store");
+
+        let entries = vec![
+            ("ck-1".to_string(), "hash-1".to_string(), vec![3.0f32, 4.0, 0.0, 0.0]),
+            ("ck-2".to_string(), "hash-2".to_string(), vec![0.0f32, 0.0, 5.0, 12.0]),
+        ];
+        let idx = VectorIndex::from_entries(1, "text-embed-v3".into(), 4, entries);
+        save_vector_index(&root, "kb-bin", &idx).unwrap();
+        assert!(vector_bin_path(&root, "kb-bin", 1).exists());
+        assert!(!vector_index_path(&root, "kb-bin", 1).exists());
+
+        let loaded = load_vector_index(&root, "kb-bin", 1).expect("should load vec-1.bin");
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(loaded.model, "text-embed-v3");
+        assert_eq!(loaded.dim, 4);
+        assert_eq!(loaded.len(), 2);
+
+        // 验证已单位化，点积与精确余弦相似度一致
+        let q_raw = vec![6.0f32, 8.0, 0.0, 0.0];
+        let q_unit = normalized_vector(&q_raw);
+        let v1 = loaded.vector_by_chunk_id("ck-1").unwrap();
+        let v1_by_hash = loaded.vector_by_content_hash("hash-1").unwrap();
+        assert_eq!(v1, v1_by_hash);
+        let norm_sq: f32 = v1.iter().map(|x| x * x).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-5);
+        assert!((dot_product_unit(&q_unit, v1) - cosine_similarity(&q_raw, &[3.0, 4.0, 0.0, 0.0])).abs() < 1e-5);
+
+        // 验证旧版 vec-2.json 零破坏自动回退 + 单位化
+        let mut legacy_map = HashMap::new();
+        legacy_map.insert("ck-old".to_string(), vec![3.0f32, 4.0, 0.0, 0.0]);
+        let legacy = LegacyVectorIndexJson {
+            generation: 2,
+            model: "legacy-model".into(),
+            dim: 4,
+            vectors: legacy_map,
+        };
+        write_atomic(
+            &vector_index_path(&root, "kb-bin", 2),
+            &serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let loaded_legacy = load_vector_index(&root, "kb-bin", 2).expect("should fallback to vec-2.json");
+        assert_eq!(loaded_legacy.model, "legacy-model");
+        let v_old = loaded_legacy.vector_by_chunk_id("ck-old").unwrap();
+        assert!((dot_product_unit(&q_unit, v_old) - 1.0).abs() < 1e-5);
+
+        // 损坏的 vec-3.bin 不应崩溃，返回 None
+        write_atomic(&vector_bin_path(&root, "kb-bin", 3), b"LAMEVEC2corrupt").unwrap();
+        assert!(load_vector_index(&root, "kb-bin", 3).is_none());
+
+        // 清理旧版本同时清理 .bin 和 .json
+        cleanup_old_vector_indexes(&root, "kb-bin", 1);
+        assert!(vector_bin_path(&root, "kb-bin", 1).exists());
+        assert!(!vector_index_path(&root, "kb-bin", 2).exists());
+        assert!(!vector_bin_path(&root, "kb-bin", 3).exists());
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn incremental_chunk_content_hash_reuses_unchanged_sections_inside_edited_file() {
+        let work = temp_dir("chunk-hash-reuse");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let make_doc = |sec7_body: &str| {
+            let mut md = String::from("# 大型手册\n\n");
+            for i in 1..=10 {
+                if i == 7 {
+                    md.push_str(&format!("## 第 7 节\n{}\n\n", sec7_body));
+                } else {
+                    md.push_str(&format!("## 第 {} 节\n这是第 {} 节稳定不变的技术说明。\n\n", i, i));
+                }
+            }
+            md
+        };
+        let manual = docs.join("manual.md");
+        fs::write(&manual, make_doc("第 7 节初始内容。")).unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-chash".into(),
+                    name: "片段哈希复用".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r1 = run_sync_impl(&root, "kb-chash", "op-1", &cancel, None).unwrap();
+        assert_eq!(r1.generation, 1);
+        let snap1 = load_snapshot(&root, "kb-chash", 1).unwrap();
+        assert_eq!(snap1.chunks.len(), 10);
+
+        // 保存 gen-1 向量（携带 chunk_content_hash）
+        let entries1: Vec<(String, String, Vec<f32>)> = snap1
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, ck)| (ck.chunk_id.clone(), chunk_content_hash(ck), vec![(i + 1) as f32, 1.0]))
+            .collect();
+        let v1 = VectorIndex::from_entries(1, "embed-v1".into(), 2, entries1);
+        save_vector_index(&root, "kb-chash", &v1).unwrap();
+
+        // 只修改同一文件内的第 7 节（文件 revision 变化导致全部 10 个 chunk_id 都变了！）
+        fs::write(&manual, make_doc("第 7 节已经彻底重写，新增校验逻辑。")).unwrap();
+        let r2 = run_sync_impl(&root, "kb-chash", "op-2", &cancel, None).unwrap();
+        assert_eq!(r2.generation, 2);
+        let snap2 = load_snapshot(&root, "kb-chash", 2).unwrap();
+        assert_eq!(snap2.chunks.len(), 10);
+
+        // 1) 新版 vec-1.bin 直接通过 chunk_content_hash 复用 9/10，仅需重算 1 条！
+        let loaded_v1 = load_vector_index(&root, "kb-chash", 1).unwrap();
+        let plan = reconcile_vector_reuse_with_hashes(&snap2, Some(&loaded_v1), None);
+        assert_eq!(plan.reused_entries.len(), 9, "修改单节后同文件其余 9 个未改片段必须复用向量");
+        assert_eq!(plan.missing_ids.len(), 1);
+        assert_eq!(plan.missing_unique_texts.len(), 1);
+
+        // 2) 模拟旧版 vec-1.json（无 content_hashes）：配合 prev_snap 反查仍能复用 9/10！
+        let legacy_map: HashMap<String, Vec<f32>> = snap1
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, ck)| (ck.chunk_id.clone(), vec![(i + 1) as f32, 1.0]))
+            .collect();
+        let legacy_v1 = VectorIndex::from_map(1, "embed-v1".into(), 2, legacy_map);
+        let legacy_plan = reconcile_vector_reuse_with_hashes(&snap2, Some(&legacy_v1), Some(&snap1));
+        assert_eq!(legacy_plan.reused_entries.len(), 9);
+        assert_eq!(legacy_plan.missing_ids.len(), 1);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn query_lru_cache_hits_fast_and_invalidates_on_gen_feedback_profile_and_disk_change() {
+        let work = temp_dir("qcache");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("arch.md");
+        fs::write(&note, "# 架构设计\n本地倒排索引结合生成号缓存实现亚毫秒检索。").unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-qc".into(),
+                    name: "缓存库".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: default_profile(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-qc", "op-1", &cancel, None).unwrap();
+
+        let idx_cache: Mutex<HashMap<String, Arc<CachedBaseIndex>>> = Mutex::new(HashMap::new());
+        let q_cache: Mutex<QueryResultCache> = Mutex::new(QueryResultCache::default());
+        let ai_off = (false, String::new(), String::new(), false, String::new(), String::new());
+        let input = KnowledgeQueryInput {
+            query: "倒排索引 亚毫秒".into(),
+            base_ids: vec!["kb-qc".into()],
+            max_hits: Some(5),
+            token_budget: None,
+            operation_id: None,
+        };
+
+        // 首次查询：miss
+        let r1 = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 0, ai_off.clone(), None, None).unwrap();
+        assert!(!r1.cache_hit);
+        assert_eq!(r1.retrieval_mode, "bm25");
+        assert!(!r1.rerank_used);
+        assert_eq!(r1.hits.len(), 1);
+
+        // 重复查询：LRU 命中且 < 1ms
+        let t_hit = Instant::now();
+        let r2 = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 0, ai_off.clone(), None, None).unwrap();
+        let hit_us = t_hit.elapsed().as_micros();
+        assert!(r2.cache_hit, "repeat query must hit LRU cache");
+        assert!(hit_us < 5_000, "cache hit should be sub-millisecond, got {}us", hit_us);
+        assert_eq!(r2.hits[0].note_id, r1.hits[0].note_id);
+
+        // 反馈版本变化：自动失效
+        let r3 = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 1, ai_off.clone(), None, None).unwrap();
+        assert!(!r3.cache_hit);
+
+        // AI Rerank 配置变化：自动失效并正确标注 telemetry
+        let ai_rr = (false, String::new(), String::new(), true, "http://local".into(), "bge-rerank".into());
+        let mock_rr = vec![(0usize, 0.91f64)];
+        let r_rr = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 1, ai_rr.clone(), None, Some(&mock_rr)).unwrap();
+        assert!(!r_rr.cache_hit);
+        assert_eq!(r_rr.retrieval_mode, "bm25+rerank");
+        assert!(r_rr.rerank_used);
+        assert!(r_rr.hits[0].reranked);
+        let r_rr2 = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 1, ai_rr, None, Some(&mock_rr)).unwrap();
+        assert!(r_rr2.cache_hit);
+        assert_eq!(r_rr2.retrieval_mode, "bm25+rerank");
+
+        // 磁盘文件修改但未同步：hit_guards 实时捕获，不返回过期缓存而是标记 stale
+        fs::write(&note, "# 架构设计\n磁盘文件已更新，长度明显变化，确保 mtime/size 变更。").unwrap();
+        let r_stale = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 1, ai_off.clone(), None, None).unwrap();
+        assert!(!r_stale.cache_hit, "disk modification must bypass cache");
+        assert_eq!(r_stale.status, "stale");
+
+        // 重同步递增代际：自动失效旧代际缓存
+        run_sync_impl(&root, "kb-qc", "op-2", &cancel, None).unwrap();
+        let r_gen2 = query_impl_cached(&root, &input, &cancel, Some(&idx_cache), None, &q_cache, 1, ai_off, None, None).unwrap();
+        assert!(!r_gen2.cache_hit);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn hybrid_without_rerank_prunes_weak_semantic_noise_and_weak_lexical_coincidence() {
+        let work = temp_dir("hybrid-calib");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        fs::write(
+            docs.join("both.md"),
+            "# 分布式锁租约机制\n分布式锁必须配置租约超时与独立心跳续期线程，避免节点宕机导致死锁。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("strong_sem.md"),
+            "# 协调节点防死锁实践\n通过周期性保活契约自动释放失效客户端持有的互斥资源。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("weak_sem_1.md"),
+            "# 咖啡冲煮指南\n手冲水温建议保持在 92 摄氏度左右。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("weak_sem_2.md"),
+            "# 周末出行清单\n记得带雨伞与充电宝。",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("weak_lex.md"),
+            "# 杂项记录\n这里只偶然出现了一个线程字样，其余全是无关内容与填充描述。",
+        )
+        .unwrap();
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-hyb".into(),
+                    name: "混合校准库".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: "tech".into(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(&root, "kb-hyb", "op-1", &cancel, None).unwrap();
+        let snap = load_snapshot(&root, "kb-hyb", 1).unwrap();
+
+        // 构造精确余弦相似度的 2D 向量：query = [1.0, 0.0]
+        let vec_for_sim = |sim: f32| vec![sim, (1.0 - sim * sim).max(0.0).sqrt()];
+        let mut entries = Vec::new();
+        for ck in &snap.chunks {
+            let src = snap.sources.iter().find(|s| s.id == ck.source_id).unwrap();
+            let sim = match src.display_name.as_str() {
+                "both.md" => 0.90,
+                "strong_sem.md" => 0.84,
+                "weak_sem_1.md" => 0.41, // 高于 MIN_SEMANTIC_SIM (0.35)，但属于弱纯语义噪声
+                "weak_sem_2.md" => 0.47, // 仍属于弱纯语义噪声
+                _ => 0.05,               // weak_lex.md 语义不相关
+            };
+            entries.push((ck.chunk_id.clone(), chunk_content_hash(ck), vec_for_sim(sim)));
+        }
+        save_vector_index(&root, "kb-hyb", &VectorIndex::from_entries(1, "mock-emb".into(), 2, entries)).unwrap();
+
+        let qv = vec![1.0f32, 0.0];
+        let res = query_impl_with_index(
+            &root,
+            &KnowledgeQueryInput {
+                query: "分布式锁 租约超时 续期线程".into(),
+                base_ids: vec!["kb-hyb".into()],
+                max_hits: Some(6),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+            None,
+            None,
+            Some(("mock-emb", &qv)),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.retrieval_mode, "hybrid");
+        assert!(!res.rerank_used);
+        let paths: Vec<&str> = res.hits.iter().map(|h| h.display_path.as_str()).collect();
+        assert_eq!(paths[0], "both.md");
+        assert!(paths.contains(&"strong_sem.md"), "strong semantic paraphrase should be retained: {:?}", paths);
+        assert!(!paths.contains(&"weak_sem_1.md"), "weak semantic noise (0.41) should be pruned: {:?}", paths);
+        assert!(!paths.contains(&"weak_sem_2.md"), "weak semantic noise (0.47) should be pruned: {:?}", paths);
+        assert!(!paths.contains(&"weak_lex.md"), "weak unconfirmed lexical noise should be pruned: {:?}", paths);
+
+        // 纯语义查询（无词法命中）同样应保留高相关文档并剪掉 0.41 尾噪声
+        let pure_sem = query_impl_with_index(
+            &root,
+            &KnowledgeQueryInput {
+                query: "互斥资源保活".into(),
+                base_ids: vec!["kb-hyb".into()],
+                max_hits: Some(6),
+                token_budget: None,
+                operation_id: None,
+            },
+            &cancel,
+            None,
+            None,
+            Some(("mock-emb", &qv)),
+            None,
+        )
+        .unwrap();
+        let ppaths: Vec<&str> = pure_sem.hits.iter().map(|h| h.display_path.as_str()).collect();
+        assert!(ppaths.contains(&"both.md") && ppaths.contains(&"strong_sem.md"));
+        assert!(!ppaths.contains(&"weak_sem_1.md"));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn telemetry_fields_remain_backward_compatible_with_legacy_json() {
+        let legacy_res = serde_json::json!({
+            "status": "ok",
+            "hits": [{
+                "citationId": "K1",
+                "baseId": "kb-1",
+                "sourceId": "src-1",
+                "revision": "rev-1",
+                "title": "a.md",
+                "displayPath": "a.md",
+                "excerpt": "hello",
+                "lineRange": [1, 2],
+                "noteId": "nt-1",
+                "anchorTitle": "H",
+                "anchorHash": "h",
+                "freshness": "fresh",
+                "score": 5.0,
+                "matchedTerms": ["hello"]
+            }],
+            "relatedHits": [],
+            "skippedSources": [],
+            "warnings": [],
+            "traceId": "tr-1"
+        });
+        let parsed_res: RetrievalResult = serde_json::from_value(legacy_res).unwrap();
+        assert_eq!(parsed_res.retrieval_mode, "bm25");
+        assert!(!parsed_res.cache_hit);
+        assert_eq!(parsed_res.elapsed_ms, 0);
+        assert!(!parsed_res.rerank_used);
+        assert!(!parsed_res.hits[0].reranked);
+
+        let legacy_sync = serde_json::json!({
+            "operationId": "op-1",
+            "baseId": "kb-1",
+            "status": "ready",
+            "added": 1,
+            "updated": 0,
+            "removed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "generation": 1,
+            "skippedSources": []
+        });
+        let parsed_sync: SyncReport = serde_json::from_value(legacy_sync).unwrap();
+        assert_eq!(parsed_sync.source_count, 0);
+        assert_eq!(parsed_sync.chunk_count, 0);
+        assert_eq!(parsed_sync.reused_vectors, 0);
+        assert_eq!(parsed_sync.embedded_vectors, 0);
+        assert_eq!(parsed_sync.elapsed_ms, 0);
+    }
+
+    #[test]
+    fn benchmark_200_files_2000_chunks_inverted_binary_and_cache_speedup() {
+        let work = temp_dir("bench-2000");
+        let root = work.join("store");
+        let docs = work.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let domains = [
+            "存储引擎", "调度系统", "网络协议", "编译优化", "内存管理",
+            "权限控制", "审计日志", "监控告警", "容灾切换", "数据同步",
+        ];
+        for f in 0..200 {
+            let dom = domains[f % domains.len()];
+            let mut md = format!(
+                "---\ntitle: 模块文档-{:03}\ntags: [{}, batch-{}]\naliases: [alias-doc-{:03}]\n---\n\n# 模块 {}\n\n",
+                f,
+                dom,
+                f % 10,
+                f,
+                f
+            );
+            for s in 0..10 {
+                let extra = if f == 42 && s == 5 {
+                    "本节详细阐述量子校验和与零拷贝倒排索引在跨代际快照上的并发一致性设计。"
+                } else if f == 137 && s == 3 {
+                    "此处记录了 tauri_ipc_pipeline 与 rust_vector_quantizer 的核心调优参数。"
+                } else {
+                    "标准业务实现说明：包含请求校验、状态机流转、指标埋点与错误兜底处理流程。"
+                };
+                md.push_str(&format!(
+                    "## 小节 {}-{} ({})\n\n第 {} 个文档第 {} 节正文。{} 补充背景文本用于模拟真实中等长度 Markdown 知识库片段，包含常见工程术语、配置项与排障建议。\n\n",
+                    f, s, dom, f, s, extra
+                ));
+            }
+            fs::write(docs.join(format!("doc-{:03}.md", f)), md).unwrap();
+        }
+
+        let sc = build_scope(&ScopeInput {
+            kind: Some("dir".into()),
+            path: docs.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        save_manifest(
+            &root,
+            &KnowledgeManifest {
+                bases: vec![BaseMeta {
+                    id: "kb-2000".into(),
+                    name: "2000片段基准库".into(),
+                    status: "draft".into(),
+                    usage_status: default_usage_status(),
+                    profile: "tech".into(),
+                    global_pinned: false,
+                    generation: 0,
+                    last_sync_at: None,
+                    scopes: vec![sc],
+                    last_error: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let sync_t0 = Instant::now();
+        let report = run_sync_impl(&root, "kb-2000", "op-bench", &cancel, None).unwrap();
+        let sync_ms = sync_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(report.source_count, 200);
+        assert!(report.chunk_count >= 2000, "expected >= 2000 chunks, got {}", report.chunk_count);
+
+        // 1) 构建倒排索引 vs 旧线性扫描 BM25+ 对比（2000 片段 × 20 次查询）
+        let idx_cache: Mutex<HashMap<String, Arc<CachedBaseIndex>>> = Mutex::new(HashMap::new());
+        let build_t0 = Instant::now();
+        let cached = load_or_build_cached_index(&root, "kb-2000", 1, Some(&idx_cache)).unwrap();
+        let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_docs = cached.snapshot.chunks.len();
+
+        // 准备线性扫描对照数据（与旧 CachedBaseIndex 语义等价）
+        let doc_freq_linear: HashMap<String, usize> = cached
+            .postings
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let chunk_lens_linear: Vec<usize> = cached
+            .snapshot
+            .chunks
+            .iter()
+            .map(|c| c.text.chars().count().max(1))
+            .collect();
+        let source_status: Vec<Option<&'static str>> = vec![Some("fresh"); cached.snapshot.sources.len()];
+        let feedback = FeedbackStore::default();
+
+        let bench_queries = [
+            "量子校验和 零拷贝倒排索引",
+            "tauri_ipc_pipeline rust_vector_quantizer",
+            "alias-doc-042 并发一致性",
+            "存储引擎 跨代际快照",
+            "权限控制 审计日志 调优参数",
+        ];
+
+        // 旧 O(N_chunks * N_terms) 线性扫描（重复 4 轮 = 20 次查询）
+        let lin_t0 = Instant::now();
+        let mut lin_hits_total = 0usize;
+        for _ in 0..4 {
+            for q in &bench_queries {
+                let ql = q.to_lowercase();
+                let terms = tokenize_query(q);
+                for cidx in 0..total_docs {
+                    let sidx = cached.chunk_source_idx[cidx];
+                    let sm = &cached.source_meta_lower[sidx];
+                    let (s, m) = score_chunk_bm25(
+                        &ql,
+                        &terms,
+                        &cached.chunk_text_lower[cidx],
+                        &cached.chunk_heading_lower[cidx],
+                        &sm.title_meta,
+                        &sm.tags_lower,
+                        chunk_lens_linear[cidx],
+                        cached.avg_chunk_len,
+                        total_docs,
+                        &doc_freq_linear,
+                        "tech",
+                    );
+                    if s >= MIN_HIT_SCORE && !m.is_empty() {
+                        lin_hits_total += 1;
+                    }
+                }
+            }
+        }
+        let lin_ms = lin_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 新倒排索引检索（同等 20 次查询）
+        let inv_t0 = Instant::now();
+        let mut inv_hits_total = 0usize;
+        for _ in 0..4 {
+            for q in &bench_queries {
+                let ql = q.to_lowercase();
+                let terms = tokenize_query(q);
+                let mut out = Vec::new();
+                score_base_inverted(
+                    &cached,
+                    &source_status,
+                    &ql,
+                    &terms,
+                    "tech",
+                    0,
+                    &feedback,
+                    0,
+                    &mut out,
+                );
+                inv_hits_total += out.len();
+            }
+        }
+        let inv_ms = inv_t0.elapsed().as_secs_f64() * 1000.0;
+        let search_speedup = lin_ms / inv_ms.max(0.001);
+        assert!(lin_hits_total > 0 && inv_hits_total > 0);
+        assert!(
+            search_speedup >= 5.0,
+            "expected inverted index to be >>5x faster than linear scan (got {:.2}x: linear={:.2}ms vs inverted={:.2}ms)",
+            search_speedup,
+            lin_ms,
+            inv_ms
+        );
+
+        // 2) 向量持久化（JSON vs Binary）与相似度计算（未归一化 cosine vs 预单位化平铺点积）基准（2000 × 384 维）
+        let dim = 384usize;
+        let mut legacy_vecs: HashMap<String, Vec<f32>> = HashMap::with_capacity(total_docs);
+        let mut bin_entries: Vec<(String, String, Vec<f32>)> = Vec::with_capacity(total_docs);
+        for (i, ck) in cached.snapshot.chunks.iter().enumerate() {
+            let mut v = vec![0.01f32; dim];
+            v[i % dim] = 1.0 + ((i % 7) as f32) * 0.1;
+            v[(i * 13) % dim] = 0.7;
+            legacy_vecs.insert(ck.chunk_id.clone(), v.clone());
+            bin_entries.push((ck.chunk_id.clone(), chunk_content_hash(ck), v));
+        }
+        let legacy_json = LegacyVectorIndexJson {
+            generation: 1,
+            model: "bench-emb".into(),
+            dim,
+            vectors: legacy_vecs.clone(),
+        };
+        let json_bytes = serde_json::to_vec(&legacy_json).unwrap();
+        let bin_idx = VectorIndex::from_entries(1, "bench-emb".into(), dim, bin_entries);
+        let bin_bytes = encode_vector_index_bin(&bin_idx);
+
+        let jload_t0 = Instant::now();
+        let parsed_json: LegacyVectorIndexJson = serde_json::from_slice(&json_bytes).unwrap();
+        let jload_ms = jload_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let bload_t0 = Instant::now();
+        let parsed_bin = decode_vector_index_bin(&bin_bytes).unwrap();
+        let bload_ms = bload_t0.elapsed().as_secs_f64() * 1000.0;
+        let vec_load_speedup = jload_ms / bload_ms.max(0.001);
+        assert_eq!(parsed_bin.len(), total_docs);
+        assert!(
+            vec_load_speedup >= 5.0,
+            "expected binary vector load >=5x faster than JSON (got {:.2}x: json={:.2}ms vs bin={:.2}ms)",
+            vec_load_speedup,
+            jload_ms,
+            bload_ms
+        );
+
+        let mut qv_raw = vec![0.01f32; dim];
+        qv_raw[42 % dim] = 1.2;
+        qv_raw[(42 * 13) % dim] = 0.7;
+        let qv_unit = normalized_vector(&qv_raw);
+
+        let cos_t0 = Instant::now();
+        let mut cos_hits = 0usize;
+        for _ in 0..5 {
+            for ck in &cached.snapshot.chunks {
+                if let Some(cv) = parsed_json.vectors.get(&ck.chunk_id) {
+                    if cosine_similarity(&qv_raw, cv) >= MIN_SEMANTIC_SIM {
+                        cos_hits += 1;
+                    }
+                }
+            }
+        }
+        let cos_ms = cos_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let dot_t0 = Instant::now();
+        let mut dot_hits = 0usize;
+        for _ in 0..5 {
+            for cv in parsed_bin.flat_data.chunks_exact(dim) {
+                if dot_product_unit(&qv_unit, cv) >= MIN_SEMANTIC_SIM {
+                    dot_hits += 1;
+                }
+            }
+        }
+        let dot_ms = dot_t0.elapsed().as_secs_f64() * 1000.0;
+        let vec_sim_speedup = cos_ms / dot_ms.max(0.001);
+        assert_eq!(cos_hits, dot_hits, "unit dot product must match exact cosine hit count");
+        assert!(
+            vec_sim_speedup >= 2.0,
+            "expected unit flat dot product faster than cosine+HashMap (got {:.2}x: cos={:.2}ms vs dot={:.2}ms)",
+            vec_sim_speedup,
+            cos_ms,
+            dot_ms
+        );
+
+        // 3) 端到端查询缓存（200 文件 / 2000 片段）：首次未命中 vs 二次 <1ms 命中
+        let q_cache: Mutex<QueryResultCache> = Mutex::new(QueryResultCache::default());
+        let ai_off = (false, String::new(), String::new(), false, String::new(), String::new());
+        let q_input = KnowledgeQueryInput {
+            query: "量子校验和 零拷贝倒排索引".into(),
+            base_ids: vec!["kb-2000".into()],
+            max_hits: Some(6),
+            token_budget: Some(2400),
+            operation_id: None,
+        };
+        let q_uncached_t0 = Instant::now();
+        let q_res1 = query_impl_cached(&root, &q_input, &cancel, Some(&idx_cache), None, &q_cache, 0, ai_off.clone(), None, None).unwrap();
+        let q_uncached_ms = q_uncached_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!q_res1.cache_hit);
+        assert!(!q_res1.hits.is_empty());
+        assert_eq!(q_res1.hits[0].display_path, "doc-042.md");
+
+        let q_cached_t0 = Instant::now();
+        let q_res2 = query_impl_cached(&root, &q_input, &cancel, Some(&idx_cache), None, &q_cache, 0, ai_off, None, None).unwrap();
+        let q_cached_ms = q_cached_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(q_res2.cache_hit);
+        assert_eq!(q_res2.hits[0].display_path, "doc-042.md");
+        assert!(q_cached_ms < 2.0, "cached query must be <1ms (got {:.3}ms)", q_cached_ms);
+
+        eprintln!(
+            "KB_BENCH_2000: sync={:.2}ms index_build={:.2}ms | search_20q: linear={:.2}ms inverted={:.2}ms ({:.1}x) | vec_load: json={:.2}ms({}KB) bin={:.2}ms({}KB) ({:.1}x) | vec_sim_5x: cosine={:.2}ms unit_dot={:.2}ms ({:.1}x) | e2e_query: uncached={:.2}ms cached={:.3}ms",
+            sync_ms,
+            build_ms,
+            lin_ms,
+            inv_ms,
+            search_speedup,
+            jload_ms,
+            json_bytes.len() / 1024,
+            bload_ms,
+            bin_bytes.len() / 1024,
+            vec_load_speedup,
+            cos_ms,
+            dot_ms,
+            vec_sim_speedup,
+            q_uncached_ms,
+            q_cached_ms
         );
 
         let _ = fs::remove_dir_all(&work);

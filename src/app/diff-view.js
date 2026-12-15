@@ -1,6 +1,24 @@
-import { t as tr } from './i18n.js';
-// 可交互 diff 视图：把「原文 / 建议」按行聚成改动块，支持逐块接受。
+import { t as tr, locale as uiLocale } from './i18n.js';
+// 可交互 diff 视图：把「原文 / 建议」按行聚成改动块，支持逐块接受与上下文点击展开。
 // 从原 AI 编辑弹窗抽出，供 Agent 编辑模板流程复用。
+
+function trExpandContext(n) {
+  const out = typeof tr === 'function' ? tr('diff.expandContext', { n }) : '';
+  if (out && out !== 'diff.expandContext') return out;
+  const isEn = typeof uiLocale === 'function' && uiLocale() === 'en';
+  return isEn ? `Click to expand ${n} hidden context lines` : `点击展开隐藏的 ${n} 行上下文`;
+}
+
+function makeExpandIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'ico dl-expand-ico');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#i-chevron-down');
+  svg.appendChild(use);
+  return svg;
+}
 
 /* ------------------------------------------------------------------ diff */
 /** 行级 LCS。规模过大时返回 null，调用方退化成纯文本对照。 */
@@ -77,7 +95,7 @@ function splitCommon(oldText, newText) {
   };
 }
 
-function lineNode(text, kind, segments, onEdit) {
+function lineNode(text, kind, segments, onEdit, { editable = true } = {}) {
   const row = document.createElement('div');
   row.className = 'dl ' + (kind === 'del' ? 'del' : kind === 'add' ? 'add' : '');
   const sign = document.createElement('span');
@@ -85,8 +103,8 @@ function lineNode(text, kind, segments, onEdit) {
   sign.textContent = kind === 'del' ? '−' : kind === 'add' ? '+' : ' ';
   const body = document.createElement('span');
   body.className = 'dl-text';
-  // 建议的新增行可就地编辑：用户能在应用前微调 AI 的措辞。
-  if (kind === 'add') {
+  // 建议的新增行在可编辑模式下可就地微调；只读或历史对照模式下禁止编辑
+  if (kind === 'add' && editable) {
     body.contentEditable = 'true';
     body.spellcheck = false;
     body.title = tr('diff.editable');
@@ -122,16 +140,21 @@ function lineNode(text, kind, segments, onEdit) {
 }
 
 /**
- * 构建可交互的差异视图。
+ * 构建差异视图。
+ * options:
+ *   - readOnly: true 时隐藏勾选框与全选按钮，作为纯对比视图（同时禁用行内编辑）
+ *   - editable: 是否允许在 '+' 行上 contentEditable 就地编辑（默认 !readOnly）
  * compose() 按「各块是否勾选」重组最终文本：接受某块就取新增行、丢弃删除行；
  * 跳过某块则保留原行——所以「只应用其中几处」在文本层面是逐块拼接出来的。
  */
-export function buildDiffView(oldText, newText) {
+export function buildDiffView(oldText, newText, options = {}) {
+  const readOnly = Boolean(options && options.readOnly);
+  const editable = options && options.editable !== undefined ? Boolean(options.editable) : !readOnly;
   const a = String(oldText).split('\n');
   const b = String(newText).split('\n');
   const rows = diffLines(a, b);
 
-  const plainFallback = (message, text) => {
+  const plainFallback = (message, displayText, composedText = newText) => {
     const node = document.createElement('div');
     if (message) {
       const bar = document.createElement('div');
@@ -141,7 +164,7 @@ export function buildDiffView(oldText, newText) {
     }
     const plain = document.createElement('div');
     plain.className = 'ai-plain';
-    plain.textContent = text;
+    plain.textContent = displayText;
     node.appendChild(plain);
     return {
       node,
@@ -150,37 +173,52 @@ export function buildDiffView(oldText, newText) {
       allAccepted: () => true,
       setAll: () => {},
       onSelectionChange: () => {},
-      compose: () => text,
+      compose: () => String(composedText),
     };
   };
 
   // 改动规模过大（O(n·m) 表会太占内存）时退化为纯文本对照
-  if (!rows) return plainFallback(tr('diff.tooLarge'), newText);
+  if (!rows) return plainFallback(tr('diff.tooLarge'), String(newText), String(newText));
 
   const hunks = buildHunks(rows);
-  if (!hunks.length) return plainFallback(null, tr('diff.noChanges'));
+  if (!hunks.length) return plainFallback(null, tr('diff.noChanges'), String(newText));
+
+  const addLines = rows.filter((r) => r.type === 'add').length;
+  const delLines = rows.filter((r) => r.type === 'del').length;
 
   const hunkAt = new Map(hunks.map((h, i) => [h.start, { hunk: h, index: i }]));
   const node = document.createElement('div');
+  if (readOnly) node.className = 'diff-readonly';
 
   const bar = document.createElement('div');
   bar.className = 'ai-diff-bar';
   const barText = document.createElement('span');
   barText.className = 'ai-diff-count';
-  const barBtn = document.createElement('button');
-  barBtn.className = 'mini-btn';
   bar.appendChild(barText);
-  bar.appendChild(barBtn);
+  let barBtn = null;
+  if (!readOnly) {
+    barBtn = document.createElement('button');
+    barBtn.className = 'mini-btn';
+    bar.appendChild(barBtn);
+  }
   node.appendChild(bar);
 
   const itemNodes = []; // [{ hunk, head, check, rowNodes }]
 
   function paint() {
+    if (readOnly) {
+      const roText = tr('diff.readOnlySummary', { t: hunks.length, add: addLines, del: delLines });
+      barText.textContent =
+        roText && roText !== 'diff.readOnlySummary'
+          ? roText
+          : `${hunks.length} changes (+${addLines} / −${delLines})`;
+      return;
+    }
     const accepted = hunks.filter((h) => h.accepted).length;
     barText.textContent = tr('diff.summary', { t: hunks.length, a: accepted });
-    barBtn.textContent = accepted === hunks.length ? tr('diff.skipAll') : tr('diff.acceptAll');
+    if (barBtn) barBtn.textContent = accepted === hunks.length ? tr('diff.skipAll') : tr('diff.acceptAll');
     for (const item of itemNodes) {
-      item.check.checked = item.hunk.accepted;
+      if (item.check) item.check.checked = item.hunk.accepted;
       item.head.classList.toggle('off', !item.hunk.accepted);
       item.rowNodes.forEach((n) => n.classList.toggle('off', !item.hunk.accepted));
     }
@@ -195,18 +233,39 @@ export function buildDiffView(oldText, newText) {
     }
   }
 
-  let skipped = 0;
+  function makeGapRow(startIdx, endIdx) {
+    const count = endIdx - startIdx;
+    const label = trExpandContext(count);
+    const gap = document.createElement('button');
+    gap.type = 'button';
+    gap.className = 'dl-head dl-expand';
+    gap.title = label;
+    gap.setAttribute('aria-label', label);
+    const text = document.createElement('span');
+    text.className = 'dl-expand-label';
+    text.textContent = label;
+    gap.append(makeExpandIcon(), text);
+    gap.addEventListener('click', () => {
+      const frag = document.createDocumentFragment();
+      for (let k = startIdx; k < endIdx; k++) {
+        const lineEl = lineNode(rows[k].text, '', null, null);
+        lineEl.classList.add('dl-context-expanded');
+        frag.appendChild(lineEl);
+      }
+      gap.replaceWith(frag);
+    });
+    return gap;
+  }
+
+  let skippedStart = -1;
   for (let idx = 0; idx < rows.length; idx++) {
     if (!visible.has(idx)) {
-      skipped++;
+      if (skippedStart < 0) skippedStart = idx;
       continue;
     }
-    if (skipped) {
-      const gap = document.createElement('div');
-      gap.className = 'dl-head';
-      gap.textContent = tr('diff.skipped', { n: skipped });
-      node.appendChild(gap);
-      skipped = 0;
+    if (skippedStart >= 0) {
+      node.appendChild(makeGapRow(skippedStart, idx));
+      skippedStart = -1;
     }
 
     const at = hunkAt.get(idx);
@@ -214,22 +273,25 @@ export function buildDiffView(oldText, newText) {
     if (at) {
       const head = document.createElement('div');
       head.className = 'dh';
-      const label = document.createElement('label');
-      label.className = 'dh-check';
-      const check = document.createElement('input');
-      check.type = 'checkbox';
-      check.checked = at.hunk.accepted;
-      check.addEventListener('change', () => {
-        at.hunk.accepted = check.checked;
-        paint();
-        if (typeof onChange === 'function') onChange();
-      });
-      label.appendChild(check);
-      label.appendChild(document.createTextNode(tr('diff.accept')));
+      let check = null;
+      if (!readOnly) {
+        const label = document.createElement('label');
+        label.className = 'dh-check';
+        check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = at.hunk.accepted;
+        check.addEventListener('change', () => {
+          at.hunk.accepted = check.checked;
+          paint();
+          if (typeof onChange === 'function') onChange();
+        });
+        label.appendChild(check);
+        label.appendChild(document.createTextNode(tr('diff.accept')));
+        head.appendChild(label);
+      }
       const tag = document.createElement('span');
       tag.className = 'dh-tag';
       tag.textContent = tr('diff.changeNo', { n: at.index + 1 });
-      head.appendChild(label);
       head.appendChild(tag);
       node.appendChild(head);
       current = { hunk: at.hunk, head, check, rowNodes: [] };
@@ -241,10 +303,15 @@ export function buildDiffView(oldText, newText) {
     // 同一块内相邻的 删除+新增 → 字符级高亮
     if (row.type === 'del' && rows[idx + 1] && rows[idx + 1].type === 'add' && current && idx + 1 <= current.hunk.end) {
       const seg = splitCommon(row.text, rows[idx + 1].text);
-      const n1 = lineNode(row.text, 'del', { pre: seg.oldPre, mid: seg.oldMid, post: seg.oldPost });
+      const n1 = lineNode(row.text, 'del', { pre: seg.oldPre, mid: seg.oldMid, post: seg.oldPost }, null, { editable });
       const addIdx = idx + 1;
-      const n2 = lineNode(rows[addIdx].text, 'add', { pre: seg.newPre, mid: seg.newMid, post: seg.newPost },
-        (next) => { rows[addIdx].text = next; });
+      const n2 = lineNode(
+        rows[addIdx].text,
+        'add',
+        { pre: seg.newPre, mid: seg.newMid, post: seg.newPost },
+        editable ? (next) => { rows[addIdx].text = next; } : null,
+        { editable }
+      );
       node.appendChild(n1);
       node.appendChild(n2);
       current.rowNodes.push(n1, n2);
@@ -254,29 +321,33 @@ export function buildDiffView(oldText, newText) {
 
     const kind = row.type === 'same' ? '' : row.type;
     const thisIdx = idx;
-    const n = lineNode(row.text, kind, kind ? { pre: '', mid: row.text, post: '' } : null,
-      kind === 'add' ? (next) => { rows[thisIdx].text = next; } : null);
+    const n = lineNode(
+      row.text,
+      kind,
+      kind ? { pre: '', mid: row.text, post: '' } : null,
+      kind === 'add' && editable ? (next) => { rows[thisIdx].text = next; } : null,
+      { editable }
+    );
     node.appendChild(n);
     if (current) current.rowNodes.push(n);
   }
 
-  if (skipped) {
-    const gap = document.createElement('div');
-    gap.className = 'dl-head';
-    gap.textContent = tr('diff.skipped', { n: skipped });
-    node.appendChild(gap);
+  if (skippedStart >= 0) {
+    node.appendChild(makeGapRow(skippedStart, rows.length));
   }
 
   paint();
 
   // 勾选状态变化时通知外部（用于同步底部按钮文案）
   let onChange = null;
-  barBtn.addEventListener('click', () => {
-    const all = hunks.every((h) => h.accepted);
-    hunks.forEach((h) => (h.accepted = !all));
-    paint();
-    if (onChange) onChange();
-  });
+  if (barBtn) {
+    barBtn.addEventListener('click', () => {
+      const all = hunks.every((h) => h.accepted);
+      hunks.forEach((h) => (h.accepted = !all));
+      paint();
+      if (onChange) onChange();
+    });
+  }
 
   return {
     node,

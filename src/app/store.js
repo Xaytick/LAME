@@ -16,6 +16,8 @@ export const DEFAULT_PREFS = {
   language: 'zh', // 界面语言：zh | en（原生菜单栏随之切换）
   scheme: 'ink', // 兼容旧字段：自定义强调色 id（新主题模型下不再作为入口）
   theme: JSON.parse(JSON.stringify(DEFAULT_THEME)), // Theme Studio 配置
+  lastLightTheme: 'paper', // 标题栏明暗快捷切换记忆的浅色主题
+  lastDarkTheme: 'ink',    // 标题栏明暗快捷切换记忆的深色主题
   editorFont: '',
   editorSize: 15,
   previewFont: '',
@@ -28,9 +30,12 @@ export const DEFAULT_PREFS = {
   sidebarVisible: true,
   sidebarWidth: 248,
   sidebarPane: 'files',
+  showBreadcrumb: true, // 编辑区顶部文档路径与当前章节栏
   kbCopyAbsolutePath: false,
   chatVisible: false,
   chatWidth: 380,
+  chatEnterToSend: false, // false=⌘↵ 发送（默认），true=Enter 发送 / Shift+Enter 换行
+  chatSessionsCollapsed: true, // 会话抽屉默认收起，给消息区留出更多视野
   lineWrap: true,
   lineNumbers: false,
   autoSave: false,
@@ -38,11 +43,23 @@ export const DEFAULT_PREFS = {
   autoPairs: true,
   softBreaks: false,
   spellcheck: false,
+  typewriterMode: false,
+  showHiddenFiles: false,
 };
+
+function storage() {
+  try {
+    return typeof globalThis !== 'undefined' && globalThis.localStorage ? globalThis.localStorage : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 function read(key) {
   try {
-    return JSON.parse(localStorage.getItem(key) || 'null');
+    const ls = storage();
+    if (!ls) return null;
+    return JSON.parse(ls.getItem(key) || 'null');
   } catch (_) {
     return null;
   }
@@ -50,9 +67,87 @@ function read(key) {
 
 function write(key, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const ls = storage();
+    if (!ls) return false;
+    ls.setItem(key, JSON.stringify(value));
+    return true;
   } catch (_) {
-    /* 隐私模式等场景写不进去：忽略，不影响使用 */
+    /* 隐私模式或配额超限等场景：由调用方决定是否降级 */
+    return false;
+  }
+}
+
+function isQuotaError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const code = err.code;
+  return (
+    name === 'QuotaExceededError' ||
+    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    code === 22 ||
+    code === 1014 ||
+    /quota/i.test(String(err.message || ''))
+  );
+}
+
+/** 序列化会话并优雅处理 localStorage 配额超限：优先淘汰体积最大的未保存缓冲区，避免静默丢弃全部会话。 */
+export function writeSessionData(rawSession, key = SESSION_KEY) {
+  const ls = storage();
+  if (!ls) return false;
+  const { _timer, save, ...base } = rawSession || {};
+  const payload = {
+    ...base,
+    tabs: Array.isArray(base.tabs) ? base.tabs.map((t) => (t && typeof t === 'object' ? { ...t } : t)) : [],
+    expanded: Array.isArray(base.expanded) ? base.expanded.slice() : [],
+    recent: Array.isArray(base.recent) ? base.recent.slice() : [],
+    recentWorkspaces: Array.isArray(base.recentWorkspaces) ? base.recentWorkspaces.slice() : [],
+    closedTabs: Array.isArray(base.closedTabs) ? base.closedTabs.slice() : [],
+  };
+
+  const trySet = () => {
+    ls.setItem(key, JSON.stringify(payload));
+    return true;
+  };
+
+  try {
+    return trySet();
+  } catch (err) {
+    if (!isQuotaError(err)) return false;
+  }
+
+  // 按顺序淘汰体积最大的未保存文档缓冲区（优先非当前活动标签、再按最旧优先）
+  const activeIdx = Number.isInteger(payload.activeIndex) ? payload.activeIndex : -1;
+  const candidates = payload.tabs
+    .map((t, idx) => ({
+      idx,
+      isActive: idx === activeIdx,
+      len: t && typeof t.doc === 'string' ? t.doc.length : 0,
+    }))
+    .filter((c) => c.len > 0)
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? 1 : -1;
+      if (b.len !== a.len) return b.len - a.len;
+      return a.idx - b.idx;
+    });
+
+  for (const c of candidates) {
+    const tab = payload.tabs[c.idx];
+    if (!tab) continue;
+    delete tab.doc;
+    try {
+      return trySet();
+    } catch (err) {
+      if (!isQuotaError(err)) return false;
+    }
+  }
+
+  // 仍超限时裁剪非关键历史元数据，尽量保住打开标签与工作区
+  payload.closedTabs = [];
+  payload.expanded = payload.expanded.slice(0, 64);
+  try {
+    return trySet();
+  } catch (_) {
+    return false;
   }
 }
 
@@ -88,24 +183,46 @@ export function savePrefs() {
 }
 
 export function resetPrefs() {
-  Object.assign(prefs, DEFAULT_PREFS);
+  Object.assign(prefs, DEFAULT_PREFS, {
+    theme: JSON.parse(JSON.stringify(DEFAULT_THEME)),
+  });
   savePrefs();
 }
 
 /* ------------------------------------------------------------------ 会话 */
 export const session = Object.assign(
-  { tabs: [], activeIndex: 0, workspace: null, expanded: [], recent: [] },
+  { tabs: [], activeIndex: 0, workspace: null, expanded: [], recent: [], recentWorkspaces: [], closedTabs: [] },
   read(SESSION_KEY) || {}
 );
+if (!Array.isArray(session.tabs)) session.tabs = [];
+if (!Array.isArray(session.expanded)) session.expanded = [];
+if (!Array.isArray(session.recent)) session.recent = [];
+if (!Array.isArray(session.recentWorkspaces)) session.recentWorkspaces = [];
+if (!Array.isArray(session.closedTabs)) session.closedTabs = [];
+
+function normWsKey(p) {
+  const s = String(p || '').trim().replace(/\\/g, '/');
+  if (s === '/' || /^[A-Za-z]:\/?$/.test(s)) return s;
+  return s.replace(/\/+$/, '');
+}
+
+/** 立即同步落盘会话（用于窗口关闭 / 退出前防丢数据）。 */
+export function flushSession(patch) {
+  if (patch && typeof patch === 'object') Object.assign(session, patch);
+  if (session._timer) {
+    clearTimeout(session._timer);
+    session._timer = null;
+  }
+  return writeSessionData(session);
+}
 
 export function saveSession(patch) {
-  Object.assign(session, patch);
+  if (patch && typeof patch === 'object') Object.assign(session, patch);
   // 会话不需要实时落盘到每个字节，节流一下避免输入时频繁写 localStorage
   if (session._timer) return;
   session._timer = setTimeout(() => {
     session._timer = null;
-    const { _timer, ...rest } = session;
-    write(SESSION_KEY, rest);
+    writeSessionData(session);
   }, 400);
 }
 
@@ -115,4 +232,49 @@ export function pushRecent(path) {
   list.unshift(path);
   session.recent = list.slice(0, 8);
   saveSession({});
+}
+
+export function removeRecent(path) {
+  if (!path) return;
+  session.recent = (session.recent || []).filter((p) => p !== path);
+  saveSession({});
+}
+
+export function getRecentWorkspaces() {
+  return Array.isArray(session.recentWorkspaces) ? session.recentWorkspaces.slice() : [];
+}
+
+export function pushRecentWorkspace(path) {
+  if (!path || typeof path !== 'string') return getRecentWorkspaces();
+  const key = normWsKey(path);
+  if (!key) return getRecentWorkspaces();
+  const list = (session.recentWorkspaces || []).filter((p) => normWsKey(p) !== key);
+  list.unshift(path);
+  session.recentWorkspaces = list.slice(0, 8);
+  saveSession({});
+  return session.recentWorkspaces.slice();
+}
+
+export function removeRecentWorkspace(path) {
+  if (!path) return getRecentWorkspaces();
+  const key = normWsKey(path);
+  session.recentWorkspaces = (session.recentWorkspaces || []).filter((p) => normWsKey(p) !== key);
+  saveSession({});
+  return session.recentWorkspaces.slice();
+}
+
+export function pushClosedTab(entry) {
+  if (!entry || (!entry.path && !entry.name)) return;
+  const item = { path: entry.path || null, name: entry.name || '' };
+  const list = (session.closedTabs || []).filter((c) => !(item.path && c.path === item.path));
+  list.unshift(item);
+  session.closedTabs = list.slice(0, 15);
+  saveSession({});
+}
+
+export function popClosedTab() {
+  if (!Array.isArray(session.closedTabs) || !session.closedTabs.length) return null;
+  const item = session.closedTabs.shift();
+  saveSession({});
+  return item || null;
 }

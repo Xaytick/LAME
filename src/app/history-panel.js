@@ -6,6 +6,17 @@ import { toast } from './ui.js';
 import { buildDiffView } from './diff-view.js';
 import { t as tr } from './i18n.js';
 
+function svgIcon(id, cls = 'ico') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${id}`);
+  svg.appendChild(use);
+  return svg;
+}
+
 export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
   const $ = (id) => document.getElementById(id);
   const dialog = $('history-dialog');
@@ -20,9 +31,21 @@ export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
   const hintEl = $('history-hint');
 
   let versions = [];
+  let rowEls = [];
+  let selectedIndex = -1;
   let selected = null;
   let selectedDoc = null;
+  let currentDiffView = null;
+  let loadSeq = 0;
+  let selectSeq = 0;
   let lastError = '';
+
+  const trOr = (key, fallback, vars) => {
+    const out = tr(key, vars);
+    return out && out !== key ? out : fallback;
+  };
+
+  if (listEl) listEl.setAttribute('role', 'listbox');
 
   function invalidate() {
     if (!dialog.classList.contains('hidden')) load();
@@ -42,17 +65,38 @@ export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
 
   function updateEnabledUI() {
     const on = isEnabled();
-    btnRestore.disabled = !on || !selectedDoc;
+    const hasDoc = selected != null && selectedDoc != null;
+    const hasChanges = currentDiffView && currentDiffView.changeCount > 0;
+    const accepted = hasChanges ? currentDiffView.acceptedCount() : 0;
+    const noneAccepted = hasChanges && accepted === 0;
+
+    btnRestore.disabled = !on || !hasDoc || noneAccepted;
+    if (hasChanges && accepted < currentDiffView.changeCount) {
+      btnRestore.textContent = trOr('hist.restoreSelected', `恢复选中的 ${accepted} 处`, {
+        a: accepted,
+        t: currentDiffView.changeCount,
+      });
+    } else {
+      btnRestore.textContent = tr('hist.restore');
+    }
+    if (btnSaveAs) btnSaveAs.disabled = !hasDoc;
+    if (btnClear) btnClear.disabled = !getDocKey() || !versions.length;
     hintEl.textContent = on ? tr('hist.hint') : tr('hist.disabledHint');
     hintEl.classList.toggle('history-hint-off', !on);
   }
 
   async function load() {
+    const seq = ++loadSeq;
+    selectSeq++;
     const key = getDocKey();
-    listEl.innerHTML = '';
-    diffEl.innerHTML = '';
+    listEl.textContent = '';
+    diffEl.textContent = '';
+    versions = [];
+    rowEls = [];
+    selectedIndex = -1;
     selected = null;
     selectedDoc = null;
+    currentDiffView = null;
     updateEnabledUI();
     if (!key) {
       metaEl.textContent = tr('hist.noFile');
@@ -62,23 +106,37 @@ export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
     metaEl.textContent = tr('hist.loading');
     try {
       const p = await ipc.historyStoragePath();
+      if (seq !== loadSeq) return;
       scopeEl.title = tr('hist.storagePath') + ': ' + p;
     } catch (_) {}
+    let loaded = [];
     try {
-      versions = await ipc.historyList(key);
+      loaded = await ipc.historyList(key);
     } catch (e) {
+      if (seq !== loadSeq) return;
       metaEl.textContent = ipc.describeError(e);
+      updateEnabledUI();
       return;
     }
+    if (seq !== loadSeq) return;
+    versions = Array.isArray(loaded) ? loaded : [];
     if (!versions.length) {
       metaEl.textContent = lastError ? tr('hist.writeFailed') + lastError : tr('hist.empty');
-      listEl.innerHTML = '<div class="history-empty">' + tr('hist.emptyHint') + '</div>';
+      const empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.textContent = tr('hist.emptyHint');
+      listEl.appendChild(empty);
+      updateEnabledUI();
       return;
     }
     metaEl.textContent = tr('hist.count').replace('{n}', versions.length);
-    for (const v of versions) {
+    versions.forEach((v, idx) => {
       const row = document.createElement('div');
       row.className = 'history-item';
+      row.tabIndex = 0;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', 'false');
+      const icon = svgIcon('i-file', 'ico hi-ico');
       const label = document.createElement('span');
       label.className = 'hi-label';
       label.textContent = v.label || tr('hist.editLabel');
@@ -88,43 +146,86 @@ export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
       const id = document.createElement('span');
       id.className = 'hi-id';
       id.textContent = v.id;
-      row.append(label, time, id);
-      row.addEventListener('click', () => selectVersion(v, row));
+      const arrow = svgIcon('i-chevron-right', 'ico hi-arrow');
+      row.append(icon, label, time, id, arrow);
+      row.addEventListener('click', () => selectVersion(v, row, idx));
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectVersion(v, row, idx);
+        }
+      });
       listEl.appendChild(row);
-    }
-    selectVersion(versions[0], listEl.firstChild);
+      rowEls.push(row);
+    });
+    updateEnabledUI();
+    selectVersion(versions[0], rowEls[0], 0);
   }
 
-  async function selectVersion(v, row) {
-    for (const el of listEl.children) el.classList.remove('active');
-    if (row) row.classList.add('active');
+  async function selectVersion(v, row, idx = -1) {
+    const resolvedIdx = idx >= 0 ? idx : versions.indexOf(v);
+    selectedIndex = resolvedIdx;
+    rowEls.forEach((el, i) => {
+      const isCur = el === row || (resolvedIdx >= 0 && i === resolvedIdx);
+      el.classList.toggle('active', isCur);
+      el.setAttribute('aria-selected', String(isCur));
+    });
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' });
+    }
+    const seq = ++selectSeq;
     selected = v;
     selectedDoc = null;
+    currentDiffView = null;
+    updateEnabledUI();
     metaEl.textContent = tr('hist.loadingDoc');
     try {
-      selectedDoc = await ipc.historyDoc(v.full_id);
-      const view = buildDiffView(selectedDoc, getDoc());
-      diffEl.innerHTML = '';
+      const doc = await ipc.historyDoc(v.full_id);
+      if (seq !== selectSeq) return;
+      selectedDoc = doc;
+      // 正确方向：当前文档 (old, 红色 −) → 目标历史版本 (new, 绿色 +)，支持按块勾选选择性恢复且禁止改写历史内容
+      const view = buildDiffView(getDoc(), selectedDoc, { editable: false });
+      currentDiffView = view;
+      view.onSelectionChange(updateEnabledUI);
+      diffEl.textContent = '';
       diffEl.appendChild(view.node);
       metaEl.textContent = `${v.label} · ${v.id} · ${new Date(v.time * 1000).toLocaleString()}`;
     } catch (e) {
+      if (seq !== selectSeq) return;
       metaEl.textContent = ipc.describeError(e);
     }
     updateEnabledUI();
   }
 
+  function stepSelection(delta) {
+    if (!versions.length || !rowEls.length) return;
+    const base = selectedIndex < 0 ? 0 : selectedIndex;
+    const nextIdx = Math.max(0, Math.min(versions.length - 1, base + delta));
+    if (nextIdx === selectedIndex && selected) return;
+    const targetRow = rowEls[nextIdx];
+    selectVersion(versions[nextIdx], targetRow, nextIdx);
+    if (targetRow && typeof targetRow.focus === 'function') {
+      targetRow.focus({ preventScroll: true });
+    }
+  }
+
   async function restore() {
     if (!isEnabled() || !selected || selectedDoc == null) return;
+    if (currentDiffView && currentDiffView.changeCount > 0 && currentDiffView.acceptedCount() === 0) return;
     const ok = await ipc.confirmDialog(
       tr('hist.restoreConfirm').replace('{label}', selected.label),
       { title: tr('hist.restoreTitle') }
     );
     if (!ok) return;
+    const nextDoc =
+      currentDiffView && currentDiffView.changeCount > 0
+        ? currentDiffView.compose('accepted')
+        : selectedDoc;
     // 恢复前先把「当前状态」存成版本，双向可回溯
     try {
       await ipc.historyRecord(getDocKey(), getDoc(), tr('hist.restorePoint'), { source: 'restore-before' });
     } catch (_) {}
-    editor.cm.operation(() => editor.cm.replaceRange(selectedDoc, { line: 0, ch: 0 }, {
+    editor.cm.operation(() => editor.cm.replaceRange(nextDoc, { line: 0, ch: 0 }, {
       line: editor.cm.lineCount() - 1,
       ch: editor.cm.getLine(editor.cm.lineCount() - 1).length,
     }));
@@ -181,14 +282,42 @@ export function createHistoryPanel({ editor, getDocKey, getDoc, isEnabled }) {
   function close() { dialog.classList.add('hidden'); }
   function isOpen() { return !dialog.classList.contains('hidden'); }
 
-  $('history-close').addEventListener('click', close);
+  const closeBtn = $('history-close');
+  if (closeBtn) {
+    if (!closeBtn.querySelector('svg')) {
+      closeBtn.textContent = '';
+      closeBtn.appendChild(svgIcon('i-close'));
+    }
+    closeBtn.addEventListener('click', close);
+  }
   dialog.addEventListener('pointerdown', (e) => { if (e.target === dialog) close(); });
   btnRestore.addEventListener('click', restore);
   btnSaveAs.addEventListener('click', saveAs);
   btnClear.addEventListener('click', clear);
   if (btnClearAll) btnClearAll.addEventListener('click', clearAll);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isOpen()) { e.preventDefault(); close(); }
+    if (!isOpen()) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+      return;
+    }
+    const target = e.target;
+    const isEditable = target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+    if (isEditable) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      stepSelection(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      stepSelection(-1);
+    } else if (e.key === 'Enter' && selectedIndex >= 0 && versions[selectedIndex] && target === rowEls[selectedIndex]) {
+      e.preventDefault();
+      selectVersion(versions[selectedIndex], rowEls[selectedIndex], selectedIndex);
+    }
+  });
+  document.addEventListener('languagechange', () => {
+    if (isOpen()) load();
   });
 
   return { open, close, isOpen, invalidate, notifyError };

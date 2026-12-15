@@ -6,6 +6,7 @@ import { parseColors, listSchemes, saveScheme, deleteScheme, getScheme, renameSc
 import { PRESETS, CANVASES, getPreset, tokensFromColors, resolveParams, defaultParams, luminance } from './theme-presets.js';
 import { loadAndCompressImage } from './image-tools.js';
 import { locale, setLocale, t as tr } from './i18n.js';
+import { promptDialog, toast } from './ui.js';
 
 export function createSettings({ body, onApply, onClearKnowledge = null }) {
   let fonts = null; // 系统字体列表，首次打开时才枚举（要解析上百个字体文件头）
@@ -41,40 +42,153 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     return g;
   }
 
-  // 左侧导航分区：id / 标题 / 说明。各分组通过 group(title, section) 归入对应分区。
-  const SECTIONS = [
-    { id: 'appearance', label: tr('set.appearance'), hint: tr('set.theme') },
-    { id: 'editor', label: tr('set.editor'), hint: tr('set.editorHint') },
-    { id: 'ai', label: tr('set.ai'), hint: tr('set.ai') },
-    { id: 'about', label: tr('set.about'), hint: tr('set.aboutHint') },
-  ];
+  const trOr = (key, fallback, vars) => {
+    const out = tr(key, vars);
+    return out && out !== key ? out : fallback;
+  };
+
+  function svgIcon(id) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', 'ico');
+    svg.innerHTML = `<use href="#${id}" />`;
+    return svg;
+  }
+
+  // 左侧导航分区：按当前语言动态生成，修复切语言不刷新与 AI 副标题重复（QA #7 / B12）
+  function getSections() {
+    const isEn = locale() === 'en';
+    return [
+      { id: 'appearance', label: tr('set.appearance'), hint: tr('set.theme') },
+      { id: 'editor', label: tr('set.editor'), hint: tr('set.editorHint') },
+      { id: 'ai', label: tr('set.ai'), hint: trOr('set.aiNavHint', isEn ? 'Models · API' : '模型 · 接口') },
+      { id: 'about', label: tr('set.about'), hint: tr('set.aboutHint') },
+    ];
+  }
+
+  let filterQuery = '';
+
+  function applySettingsFilter() {
+    const q = filterQuery.trim().toLowerCase();
+    const groups = body.querySelectorAll('.set-group');
+    let anyVisible = false;
+    groups.forEach((g) => {
+      if (!q) {
+        g.style.display = '';
+        g.querySelectorAll('.set-row').forEach((r) => (r.style.display = ''));
+        anyVisible = true;
+        return;
+      }
+      const titleText = (g.querySelector('.set-group-title')?.textContent || '').toLowerCase();
+      const rows = Array.from(g.querySelectorAll('.set-row'));
+      if (!rows.length) {
+        const hit = (g.textContent || '').toLowerCase().includes(q);
+        g.style.display = hit ? '' : 'none';
+        if (hit) anyVisible = true;
+        return;
+      }
+      let groupHit = titleText.includes(q);
+      let rowHitCount = 0;
+      rows.forEach((r) => {
+        const match = groupHit || (r.textContent || '').toLowerCase().includes(q);
+        r.style.display = match ? '' : 'none';
+        if (match) rowHitCount++;
+      });
+      // 对包含复合工具区的分组（如 Theme Studio / AI 配置），若整块文字命中也保留展示
+      const fallbackHit = !rowHitCount && (g.textContent || '').toLowerCase().includes(q);
+      if (fallbackHit) rows.forEach((r) => (r.style.display = ''));
+      const showGroup = rowHitCount > 0 || fallbackHit;
+      g.style.display = showGroup ? '' : 'none';
+      if (showGroup) anyVisible = true;
+    });
+    let emptyEl = body.querySelector('.settings-filter-empty');
+    if (!anyVisible && q) {
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'tree-empty settings-filter-empty';
+        body.appendChild(emptyEl);
+      }
+      emptyEl.textContent = tr('quick.noMatch');
+    } else if (emptyEl) {
+      emptyEl.remove();
+    }
+  }
+
+  function scrollToSection(sectionId, smooth = true) {
+    const nav = document.getElementById('settings-nav');
+    const target = body.querySelector(`.set-group[data-section='${CSS.escape(sectionId)}']`);
+    if (!target) return;
+    if (nav) {
+      nav.querySelectorAll('.settings-nav-item').forEach((x) => {
+        x.classList.toggle('on', x.dataset.section === sectionId);
+      });
+    }
+    const y = target.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+    body.scrollTo({ top: Math.max(0, y - 48), behavior: smooth ? 'smooth' : 'auto' });
+  }
 
   function buildNav() {
     const nav = document.getElementById('settings-nav');
     if (!nav) return;
+    const sections = getSections();
     nav.innerHTML = '';
-    SECTIONS.forEach((s, i) => {
+
+    // 快捷筛选输入框置于左侧导航顶部
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'settings-search-wrap';
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'settings-search-input';
+    searchInput.placeholder = trOr('set.searchPlaceholder', locale() === 'en' ? 'Filter settings…' : '搜索设置…');
+    searchInput.value = filterQuery;
+    searchInput.spellcheck = false;
+    searchInput.addEventListener('input', () => {
+      filterQuery = searchInput.value || '';
+      applySettingsFilter();
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && searchInput.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInput.value = '';
+        filterQuery = '';
+        applySettingsFilter();
+      }
+    });
+    searchWrap.appendChild(searchInput);
+    nav.appendChild(searchWrap);
+
+    sections.forEach((s, i) => {
       const b = document.createElement('button');
+      b.type = 'button';
       b.className = 'settings-nav-item' + (i === 0 ? ' on' : '');
       b.dataset.section = s.id;
-      b.innerHTML = `<span class="sn-label">${s.label}</span><span class="sn-hint">${s.hint}</span>`;
+      const lbl = document.createElement('span');
+      lbl.className = 'sn-label';
+      lbl.textContent = s.label;
+      const hint = document.createElement('span');
+      hint.className = 'sn-hint';
+      hint.textContent = s.hint;
+      b.append(lbl, hint);
       b.addEventListener('click', () => {
-        const target = body.querySelector(`.set-group[data-section='${s.id}']`);
-        if (!target) return;
-        nav.querySelectorAll('.settings-nav-item').forEach((x) => x.classList.remove('on'));
-        b.classList.add('on');
-        const y = target.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
-        body.scrollTo({ top: y, behavior: 'smooth' });
+        if (filterQuery) {
+          filterQuery = '';
+          searchInput.value = '';
+          applySettingsFilter();
+        }
+        scrollToSection(s.id, true);
       });
       nav.appendChild(b);
     });
 
     // 滚动联动：根据滚动位置高亮当前分区
     body.onscroll = () => {
-      let current = SECTIONS[0].id;
+      let current = sections[0].id;
       const bodyTop = body.getBoundingClientRect().top;
       body.querySelectorAll('.set-group[data-section]').forEach((g) => {
-        if (g.getBoundingClientRect().top - bodyTop <= 24) current = g.dataset.section;
+        if (g.style.display !== 'none' && g.getBoundingClientRect().top - bodyTop <= 56) {
+          current = g.dataset.section;
+        }
       });
       nav.querySelectorAll('.settings-nav-item').forEach((x) => {
         x.classList.toggle('on', x.dataset.section === current);
@@ -405,14 +519,15 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     presetGrid.className = 'ts-presets';
 
     const builtins = PRESETS.map((p) => ({
-      id: p.id, name: p.name, desc: p.desc, tokens: p.tokens, custom: false,
+      id: p.id, name: p.name, desc: p.desc, tokens: p.tokens, tone: p.tone, custom: false,
     }));
     const customs = listSchemes()
       .filter((sc) => sc.colors && sc.colors.length)
       .map((sc) => {
         const tokens = tokensFromColors(sc.colors, sc.tone) || {};
+        const tone = sc.tone || (luminance(sc.colors[0].hex) < 128 ? 'dark' : 'light');
         return {
-          id: sc.id, name: sc.name, desc: tr('set.customTheme'), tokens, custom: true,
+          id: sc.id, name: sc.name, desc: tr('set.customTheme'), tokens, tone, custom: true,
         };
       });
     const allThemes = [...builtins, ...customs];
@@ -421,6 +536,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       const card = document.createElement('div');
       card.className = 'ts-preset-wrap';
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'ts-preset' + (activeId === t.id ? ' on' : '');
       btn.dataset.preset = t.id;
       const sw = document.createElement('div');
@@ -444,37 +560,45 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       btn.appendChild(sw); btn.appendChild(name); btn.appendChild(desc);
       btn.addEventListener('click', () => {
         theme.active = t.id;
+        if (t.tone === 'dark') prefs.lastDarkTheme = t.id;
+        else prefs.lastLightTheme = t.id;
         update();
         render();
       });
       card.appendChild(btn);
-      // 自定义主题带操作角标：重命名 / 导出 / 删除
+      // 自定义主题带操作角标：统一 SVG 图标（替换裸 Unicode 字符）
       if (t.custom) {
         const tools = document.createElement('div');
         tools.className = 'ts-preset-tools';
 
         const ren = document.createElement('button');
+        ren.type = 'button';
         ren.className = 'ts-preset-tool ts-preset-rename';
-        ren.textContent = '✎';
+        ren.appendChild(svgIcon('i-edit'));
         ren.title = tr('set.renameTheme');
-        ren.addEventListener('click', (e) => {
+        ren.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const next = window.prompt(tr('set.renameTheme') + '：', t.name);
+          const next = await promptDialog({
+            title: tr('set.renameTheme'),
+            value: t.name,
+            confirmText: tr('save'),
+          });
           if (next === null) return; // 取消
           const res = renameScheme(t.id, next);
-          if (!res.ok) { window.alert(res.error); return; }
+          if (!res.ok) { toast(res.error, { error: true }); return; }
           render();
         });
         tools.appendChild(ren);
 
         const exp = document.createElement('button');
+        exp.type = 'button';
         exp.className = 'ts-preset-tool ts-preset-export';
-        exp.textContent = '⇩';
+        exp.appendChild(svgIcon('i-download'));
         exp.title = tr('set.exportTheme');
         exp.addEventListener('click', (e) => {
           e.stopPropagation();
           const data = exportScheme(t.id);
-          if (!data) { window.alert(tr('set.delTheme')); return; }
+          if (!data) { toast(tr('set.delTheme'), { error: true }); return; }
           try {
             const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
@@ -486,14 +610,15 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
           } catch (err) {
-            window.alert(String(err));
+            toast(String(err), { error: true });
           }
         });
         tools.appendChild(exp);
 
         const del = document.createElement('button');
+        del.type = 'button';
         del.className = 'ts-preset-tool ts-preset-del';
-        del.textContent = '×';
+        del.appendChild(svgIcon('i-close'));
         del.title = tr('set.delTheme');
         del.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -523,7 +648,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     const paramsLabel = document.createElement('div');
     paramsLabel.className = 'set-desc';
     paramsLabel.style.marginTop = '14px';
-    paramsLabel.textContent = `「${activeId === 'ink' ? '墨夜' : (allThemes.find((t) => t.id === activeId) || {}).name || activeId}」的外观`;
+    const activeThemeName = (allThemes.find((t) => t.id === activeId) || {}).name || activeId;
+    paramsLabel.textContent = locale() === 'en'
+      ? `Appearance for "${activeThemeName}"`
+      : `「${activeThemeName}」的外观`;
     wrap.appendChild(paramsLabel);
 
     if (!theme.params) theme.params = {};
@@ -760,6 +888,21 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     embKeyInput.placeholder = tr('set.embKeyPlaceholder');
     embKeyInput.spellcheck = false;
 
+    // 可选交叉重排（Rerank）：兼容 Cohere / SiliconFlow / Jina / BGE / vLLM / TEI /rerank
+    const rerankToggle = toggle(false, () => {});
+    const rerankBaseInput = document.createElement('input');
+    rerankBaseInput.type = 'text';
+    rerankBaseInput.placeholder = tr('set.rerankBaseUrlPlaceholder');
+    rerankBaseInput.spellcheck = false;
+    const rerankModelInput = document.createElement('input');
+    rerankModelInput.type = 'text';
+    rerankModelInput.placeholder = tr('set.rerankModelPlaceholder');
+    rerankModelInput.spellcheck = false;
+    const rerankKeyInput = document.createElement('input');
+    rerankKeyInput.type = 'password';
+    rerankKeyInput.placeholder = tr('set.rerankKeyPlaceholder');
+    rerankKeyInput.spellcheck = false;
+
     const saveBtn = document.createElement('button');
     saveBtn.className = 'btn';
     saveBtn.textContent = tr('set.saveAndTest');
@@ -778,6 +921,166 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       return r;
     };
 
+    const subhead = (text) => {
+      const h = document.createElement('div');
+      h.className = 'ai-subhead';
+      h.textContent = text;
+      return h;
+    };
+
+    const createProfileBar = (kind, { getForm, clearKeyInput, onApplied } = {}) => {
+      const bar = document.createElement('div');
+      bar.className = 'ai-profile-bar';
+      const select = document.createElement('select');
+      select.className = 'ai-profile-select';
+      const saveProfBtn = document.createElement('button');
+      saveProfBtn.type = 'button';
+      saveProfBtn.className = 'mini-btn';
+      saveProfBtn.textContent = tr('set.profileSaveBtn');
+      saveProfBtn.title = tr('set.profileSaveTip');
+      const delProfBtn = document.createElement('button');
+      delProfBtn.type = 'button';
+      delProfBtn.className = 'mini-btn ai-profile-del';
+      delProfBtn.textContent = tr('delete');
+      delProfBtn.disabled = true;
+      bar.append(select, saveProfBtn, delProfBtn);
+
+      let currentList = [];
+
+      const renderBar = (list, activeId) => {
+        currentList = Array.isArray(list) ? list : [];
+        select.innerHTML = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = currentList.length
+          ? tr('set.profilePlaceholderCount', { n: currentList.length })
+          : tr('set.profileEmpty');
+        select.appendChild(placeholder);
+        for (const p of currentList) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          const suffix = p.has_key && p.key_hint ? ` (${p.key_hint})` : '';
+          opt.textContent = `${p.name} · ${p.model}${suffix}`;
+          opt.title = `${p.name}\n${p.base_url}\n${p.model}${suffix}`;
+          select.appendChild(opt);
+        }
+        const matched = currentList.some((p) => p.id === activeId);
+        select.value = matched ? activeId : '';
+        delProfBtn.disabled = !select.value;
+      };
+
+      select.addEventListener('change', async () => {
+        const id = select.value;
+        delProfBtn.disabled = !id;
+        if (!id) return;
+        select.disabled = true;
+        try {
+          const res = await ipc.aiProfileApply(kind, id);
+          if (res && res.config) applyConfigToForm(res.config);
+          if (clearKeyInput) clearKeyInput();
+          if (onApplied && res && res.profile) onApplied(res.profile);
+          const pname = res?.profile?.name || '';
+          result.style.color = 'var(--accent)';
+          result.textContent = tr('set.profileSwitched', { n: pname });
+          toast(tr('set.profileSwitched', { n: pname }));
+        } catch (e) {
+          result.style.color = '#e5484d';
+          result.textContent = ipc.describeError(e);
+          toast(ipc.describeError(e), { error: true });
+        } finally {
+          select.disabled = false;
+        }
+      });
+
+      saveProfBtn.addEventListener('click', async () => {
+        const form = getForm();
+        const modelVal = String(form.model || '').trim();
+        if (!modelVal) {
+          result.style.color = '#e5484d';
+          result.textContent = tr('set.profileNeedModel');
+          toast(tr('set.profileNeedModel'), { error: true });
+          return;
+        }
+        const selected = currentList.find((p) => p.id === select.value);
+        const defaultName = selected ? selected.name : (modelVal.split('/').pop() || modelVal);
+        const remark = await promptDialog({
+          title: tr('set.profileSaveTitle'),
+          label: tr('set.profileNameLabel'),
+          value: defaultName,
+          placeholder: tr('set.profileNamePlaceholder'),
+          confirmText: tr('save'),
+        });
+        if (!remark || !remark.trim()) return;
+        saveProfBtn.disabled = true;
+        try {
+          const res = await ipc.aiProfileSave({
+            kind,
+            name: remark.trim(),
+            baseUrl: String(form.baseUrl || ''),
+            model: modelVal,
+            apiKey: form.apiKey ? String(form.apiKey) : null,
+          });
+          if (res && res.config) applyConfigToForm(res.config);
+          if (clearKeyInput) clearKeyInput();
+          if (onApplied && res && res.profile) onApplied(res.profile);
+          const pname = res?.profile?.name || remark.trim();
+          result.style.color = 'var(--accent)';
+          result.textContent = tr('set.profileSaved', { n: pname });
+          toast(tr('set.profileSaved', { n: pname }));
+        } catch (e) {
+          result.style.color = '#e5484d';
+          result.textContent = ipc.describeError(e);
+          toast(ipc.describeError(e), { error: true });
+        } finally {
+          saveProfBtn.disabled = false;
+        }
+      });
+
+      delProfBtn.addEventListener('click', async () => {
+        const id = select.value;
+        const target = currentList.find((p) => p.id === id);
+        if (!id || !target) return;
+        const ok = await ipc.confirmDialog(tr('set.profileDeleteConfirm', { n: target.name }), {
+          title: tr('set.profileDeleteTitle'),
+          kind: 'warning',
+        });
+        if (!ok) return;
+        delProfBtn.disabled = true;
+        try {
+          const res = await ipc.aiProfileDelete(kind, id);
+          if (res && res.config) applyConfigToForm(res.config);
+          result.style.color = 'var(--text-faint)';
+          result.textContent = tr('set.profileDeleted', { n: target.name });
+          toast(tr('set.profileDeleted', { n: target.name }));
+        } catch (e) {
+          result.style.color = '#e5484d';
+          result.textContent = ipc.describeError(e);
+          toast(ipc.describeError(e), { error: true });
+        }
+      });
+
+      return { el: bar, render: renderBar };
+    };
+
+    const llmProfileBar = createProfileBar('llm', {
+      getForm: () => ({ baseUrl: baseInput.value, model: modelInput.value, apiKey: keyInput.value }),
+      clearKeyInput: () => { keyInput.value = ''; },
+      onApplied: (p) => {
+        if (p && p.model) addModel(p.model);
+        renderModelChips();
+      },
+    });
+    const embProfileBar = createProfileBar('embedding', {
+      getForm: () => ({ baseUrl: embBaseInput.value, model: embModelInput.value, apiKey: embKeyInput.value }),
+      clearKeyInput: () => { embKeyInput.value = ''; },
+    });
+    const rerankProfileBar = createProfileBar('reranker', {
+      getForm: () => ({ baseUrl: rerankBaseInput.value, model: rerankModelInput.value, apiKey: rerankKeyInput.value }),
+      clearKeyInput: () => { rerankKeyInput.value = ''; },
+    });
+
+    wrap.appendChild(subhead(tr('set.aiGroupLlm')));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileLlmDesc'), llmProfileBar.el));
     wrap.appendChild(wideRow(tr('set.baseUrl'), tr('set.baseUrlDesc'), baseInput));
 
     // 已添加模型清单：点名称选用，点 × 删除
@@ -805,10 +1108,20 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       wideRow(tr('set.extraBody'), tr('set.extraBodyDesc'), extraInput)
     );
     wrap.appendChild(wideRow(tr('set.skipTemp'), tr('set.skipTempDesc'), skipToggle));
+
+    wrap.appendChild(subhead(tr('set.aiGroupEmbedding')));
     wrap.appendChild(wideRow(tr('set.embEnable'), tr('set.embEnableDesc'), embToggle));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileEmbDesc'), embProfileBar.el));
     wrap.appendChild(wideRow(tr('set.embBaseUrl'), tr('set.embBaseUrlDesc'), embBaseInput));
     wrap.appendChild(wideRow(tr('set.embModel'), tr('set.embModelDesc'), embModelInput));
     wrap.appendChild(wideRow(tr('set.embKey'), tr('set.embKeyDesc'), embKeyInput));
+
+    wrap.appendChild(subhead(tr('set.aiGroupReranker')));
+    wrap.appendChild(wideRow(tr('set.rerankEnable'), tr('set.rerankEnableDesc'), rerankToggle));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileRerankDesc'), rerankProfileBar.el));
+    wrap.appendChild(wideRow(tr('set.rerankBaseUrl'), tr('set.rerankBaseUrlDesc'), rerankBaseInput));
+    wrap.appendChild(wideRow(tr('set.rerankModel'), tr('set.rerankModelDesc'), rerankModelInput));
+    wrap.appendChild(wideRow(tr('set.rerankKey'), tr('set.rerankKeyDesc'), rerankKeyInput));
     wrap.appendChild(result);
     wrap.appendChild(status);
 
@@ -882,26 +1195,41 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       }
     });
 
+    function applyConfigToForm(cfg) {
+      aiCfg = cfg || {};
+      baseInput.value = aiCfg.base_url || '';
+      modelInput.value = aiCfg.model || '';
+      keyInput.value = '';
+      keyInput.placeholder = aiCfg.has_key ? tr('set.keySaved', { k: aiCfg.key_hint }) : tr('set.keyPlaceholder2');
+      searchKeyInput.value = '';
+      searchKeyInput.placeholder = aiCfg.has_search_key
+        ? tr('set.keySaved', { k: aiCfg.search_key_hint }) : tr('set.searchKeyPlaceholder');
+      extraInput.value = aiCfg.extra_body || '{}';
+      skipToggle.classList.toggle('on', !!aiCfg.skip_temperature);
+      embToggle.classList.toggle('on', !!aiCfg.embedding_enabled);
+      embBaseInput.value = aiCfg.embedding_base_url || '';
+      embModelInput.value = aiCfg.embedding_model || '';
+      embKeyInput.value = '';
+      embKeyInput.placeholder = aiCfg.has_embedding_key
+        ? tr('set.keySaved', { k: aiCfg.embedding_key_hint }) : tr('set.embKeyPlaceholder');
+      rerankToggle.classList.toggle('on', !!aiCfg.rerank_enabled);
+      rerankBaseInput.value = aiCfg.rerank_base_url || '';
+      rerankModelInput.value = aiCfg.rerank_model || '';
+      rerankKeyInput.value = '';
+      rerankKeyInput.placeholder = aiCfg.has_rerank_key
+        ? tr('set.keySaved', { k: aiCfg.rerank_key_hint }) : tr('set.rerankKeyPlaceholder');
+      const profs = aiCfg.profiles || {};
+      const activeProfs = aiCfg.active_profiles || {};
+      llmProfileBar.render(profs.llm || [], activeProfs.llm || '');
+      embProfileBar.render(profs.embedding || [], activeProfs.embedding || '');
+      rerankProfileBar.render(profs.reranker || [], activeProfs.reranker || '');
+      syncModelsFromConfig(aiCfg.model);
+      renderModelChips();
+    }
+
     async function load() {
       try {
-        aiCfg = await ipc.aiConfigGet();
-        baseInput.value = aiCfg.base_url || '';
-        modelInput.value = aiCfg.model || '';
-        keyInput.value = '';
-        keyInput.placeholder = aiCfg.has_key ? tr('set.keySaved', { k: aiCfg.key_hint }) : tr('set.keyPlaceholder2');
-        searchKeyInput.value = '';
-        searchKeyInput.placeholder = aiCfg.has_search_key
-          ? tr('set.keySaved', { k: aiCfg.search_key_hint }) : tr('set.searchKeyPlaceholder');
-        extraInput.value = aiCfg.extra_body || '{}';
-        skipToggle.classList.toggle('on', !!aiCfg.skip_temperature);
-        embToggle.classList.toggle('on', !!aiCfg.embedding_enabled);
-        embBaseInput.value = aiCfg.embedding_base_url || '';
-        embModelInput.value = aiCfg.embedding_model || '';
-        embKeyInput.value = '';
-        embKeyInput.placeholder = aiCfg.has_embedding_key
-          ? tr('set.keySaved', { k: aiCfg.embedding_key_hint }) : tr('set.embKeyPlaceholder');
-        syncModelsFromConfig(aiCfg.model);
-        renderModelChips();
+        applyConfigToForm(await ipc.aiConfigGet());
         status.textContent = '';
       } catch (e) {
         status.textContent = tr('set.readConfigFail') + ipc.describeError(e);
@@ -929,6 +1257,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
           embeddingBaseUrl: embBaseInput.value,
           embeddingModel: embModelInput.value,
           embeddingApiKey: embKeyInput.value || null,
+          rerankEnabled: rerankToggle.classList.contains('on'),
+          rerankBaseUrl: rerankBaseInput.value,
+          rerankModel: rerankModelInput.value,
+          rerankApiKey: rerankKeyInput.value || null,
         });
         const list = await ipc.aiModels();
         modelList.innerHTML = '';
@@ -968,6 +1300,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
           embeddingBaseUrl: embBaseInput.value,
           embeddingModel: embModelInput.value,
           embeddingApiKey: embKeyInput.value || null,
+          rerankEnabled: rerankToggle.classList.contains('on'),
+          rerankBaseUrl: rerankBaseInput.value,
+          rerankModel: rerankModelInput.value,
+          rerankApiKey: rerankKeyInput.value || null,
         });
         addModel(modelInput.value.trim());
         const r = await ipc.aiTest();
@@ -981,10 +1317,19 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
             msg += tr('set.embTestFail', { e: ipc.describeError(embErr) });
           }
         }
+        if (rerankToggle.classList.contains('on')) {
+          try {
+            const rr = await ipc.aiRerankTest();
+            msg += tr('set.rerankTestOk', { m: rr.model, ms: rr.latency_ms });
+          } catch (rrErr) {
+            msg += tr('set.rerankTestFail', { e: ipc.describeError(rrErr) });
+          }
+        }
         result.textContent = msg;
         keyInput.value = '';
         searchKeyInput.value = '';
         embKeyInput.value = '';
+        rerankKeyInput.value = '';
         load();
       } catch (e) {
         result.style.color = '#e5484d';
@@ -1060,11 +1405,16 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
         tr('set.lineWrapDesc'),
         toggle(prefs.lineWrap, (v) => {
           apply('lineWrap', v);
-          document.getElementById('sb-wrap').classList.toggle('on', v);
+          document.getElementById('sb-wrap')?.classList.toggle('on', v);
         })
       )
     );
     g3.appendChild(row(tr('set.lineNumbers'), '', toggle(prefs.lineNumbers, (v) => apply('lineNumbers', v))));
+    g3.appendChild(row(
+      trOr('set.showBreadcrumb', '显示文档路径栏'),
+      trOr('set.showBreadcrumbDesc', '在编辑区顶部显示相对路径与当前章节'),
+      toggle(prefs.showBreadcrumb !== false, (v) => apply('showBreadcrumb', v))
+    ));
     g3.appendChild(row(
       tr('set.autoSave'),
       tr('set.autoSaveDesc'),
@@ -1086,11 +1436,30 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       )
     );
     g3.appendChild(row(tr('set.spellcheck'), tr('set.spellcheckDesc'), toggle(prefs.spellcheck, (v) => apply('spellcheck', v))));
+    g3.appendChild(
+      row(
+        tr('set.typewriterMode'),
+        tr('set.typewriterModeDesc'),
+        toggle(Boolean(prefs.typewriterMode), (v) => apply('typewriterMode', v))
+      )
+    );
+    g3.appendChild(
+      row(
+        tr('set.showHiddenFiles'),
+        tr('set.showHiddenFilesDesc'),
+        toggle(Boolean(prefs.showHiddenFiles), (v) => apply('showHiddenFiles', v))
+      )
+    );
     body.appendChild(g3);
 
     /* ---------------------------------------------------------- AI */
     const gAi = group(tr('set.aiGroup'), 'ai');
     gAi.appendChild(buildAiSection());
+    gAi.appendChild(row(
+      trOr('set.chatEnterToSend', '对话按 Enter 发送'),
+      trOr('set.chatEnterToSendDesc', '开启后 Enter 发送，Shift+Enter 换行'),
+      toggle(Boolean(prefs.chatEnterToSend), (v) => apply('chatEnterToSend', v))
+    ));
     gAi.appendChild(row(
       tr('set.kbCopyAbsTitle'),
       tr('set.kbCopyAbsDesc'),
@@ -1135,6 +1504,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     }
 
     buildNav();
+    if (filterQuery) applySettingsFilter();
   }
 
   async function loadFontsOnce() {
@@ -1150,8 +1520,13 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
   return {
     render,
     open(opts) {
+      filterQuery = '';
       render();
       loadFontsOnce();
+      // 跳到指定分区（如 帮助 → 快捷键 { section: 'about' }）
+      if (opts && opts.section) {
+        requestAnimationFrame(() => scrollToSection(opts.section, false));
+      }
       // 聊天输入框下拉选「添加模型…」时跳到这里，直接聚焦输入框
       if (opts && opts.focus === 'ai-add-model') {
         const input = body.querySelector('#ai-add-model-input');
@@ -1164,6 +1539,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       }
     },
     reset() {
+      filterQuery = '';
       resetPrefs();
       render();
       if (onApply) onApply('__reset__', null);

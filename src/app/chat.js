@@ -9,11 +9,11 @@ import { listen } from '@tauri-apps/api/event';
 import * as ipc from './ipc.js';
 import { prefs, savePrefs } from './store.js';
 import { showMenu, toast, promptDialog } from './ui.js';
-import { EDIT_TEMPLATES } from './edit-templates.js';
+import { getEditTemplates, getChatTemplates, chatTemplateById } from './edit-templates.js';
 import { createAgentEdit } from './agent-edit.js';
 import { buildDiffView } from './diff-view.js';
 import { getModels, onModelsChange } from './model-list.js';
-import { parseEdits, applyEdits, fencesBalanced, contentSignature } from './agent.js';
+import { parseEdits, applyEdits, attachEditAnchors, fencesBalanced, contentSignature } from './agent.js';
 import {
   extractCitations,
   linkCitationMarks,
@@ -23,6 +23,9 @@ import {
   annotateKnowledgeMarks,
   extractCitedKnowledgeIds,
   formatCitationLabel,
+  formatDurationShort,
+  extractRetrievalTelemetry,
+  formatRetrievalTelemetry,
 } from './citations.js';
 import { estimateTokens, outputBudget, DEFAULT_KB_BUDGET } from './token-budget.js';
 import {
@@ -33,7 +36,7 @@ import {
   shouldSkipKnowledgeQuery,
   shouldSkipWebSearch,
 } from './context-builder.js';
-import { t as tr } from './i18n.js';
+import { t as tr, locale as uiLocale } from './i18n.js';
 import { listSkills, getSkill, upsertSkill, deleteSkill, parseSkillMarkdown, toSkillMarkdown, skillVariables, fillSkillVariables, MAX_SKILLS } from './skills.js';
 
 const SESSION_KEY = 'lame.agent.sessions.v1';
@@ -75,12 +78,24 @@ const EDITOR_KNOWLEDGE = [
   '- 代码围栏必须成对（``` 开闭各一个），否则后续内容会被当成代码',
 ].join('\n');
 
-const TEMPLATES = [
-  { label: tr('tpl.explain'), prompt: '请解释当前代码块的作用、关键步骤和注意事项。如果有多段代码，优先解释光标附近的代码。' },
-  { label: tr('tpl.outline'), prompt: '请基于当前文档生成一份简洁的大纲，并标出各章节之间的关系。' },
-  { label: tr('tpl.findIssues'), prompt: '请检查当前文档，指出错别字、语病、逻辑跳跃、事实存疑和结构问题，按严重程度排序。' },
-  { label: tr('tpl.continue'), prompt: '请根据当前文档的风格和结构，续写下一节内容，不要重复已有结论。' },
-];
+function listEditTemplatesSafe() {
+  return typeof getEditTemplates === 'function' ? getEditTemplates() : [];
+}
+
+function listChatTemplatesSafe() {
+  return typeof getChatTemplates === 'function' ? getChatTemplates() : [];
+}
+
+function svgEl(id, cls = 'ico') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${id}`);
+  svg.appendChild(use);
+  return svg;
+}
 
 function load(key, fallback) {
   try {
@@ -107,13 +122,255 @@ const shortTime = (ts) => {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 };
 
+const LIVE_STAGE_FALLBACKS = {
+  'chat.stageKbSearching': '正在检索知识库…',
+  'chat.stageKbReranking': '命中 {n} 条 · 交叉精排中…',
+  'chat.stageKbRerankingPlain': '交叉精排中…',
+  'chat.stageWebSearching': '正在联网查证…',
+  'chat.stageThinking': '正在深度思考…',
+  'chat.stageGenerating': '正在生成回答…',
+  'chat.stageKbDoneSub': '知识库命中 {n} 条 · {ms}',
+  'chat.stageKbCacheSub': '知识库命中 {n} 条 · 缓存命中',
+  'chat.stageKbEmptySub': '知识库未命中 · {ms}',
+  'chat.kbRerankedTag': '精排',
+  'chat.patchRelocated': '已自动校准 {n} 处行号偏移（±3 行精确匹配）',
+  'chat.patchPartialWarn': '已安全应用 {applied}/{total} 处改动，跳过 {skipped} 处无效指令：{reason}。请核对差异后决定应用，或重新生成补全。',
+  'chat.patchFailedHint': '本次补丁未能安全定位到文档行号：{reason}。建议选中目标段落后用 ⌘J 局部编辑，或点击「重新生成」。',
+  'chat.insertCursor': '插入光标处',
+  'chat.replaceSelection': '替换选区',
+  'chat.inserted': '已插入编辑器',
+  'chat.replaced': '已替换选区',
+  'chat.sessionFilter': '筛选会话…',
+  'chat.enterToSend': 'Enter 直接发送',
+  'chat.jumpBottom': '回到底部',
+};
+
+const LIVE_STAGE_FALLBACKS_EN = {
+  'chat.insertCursor': 'Insert at Cursor',
+  'chat.replaceSelection': 'Replace Selection',
+  'chat.inserted': 'Inserted into editor',
+  'chat.replaced': 'Replaced selection',
+  'chat.sessionFilter': 'Filter sessions…',
+  'chat.enterToSend': 'Enter to send',
+  'chat.jumpBottom': 'Jump to bottom',
+};
+
+function trSafe(trFn, key, params = {}) {
+  const out = typeof trFn === 'function' ? trFn(key, params) : '';
+  if (out && out !== key) return out;
+  const isEn = typeof uiLocale === 'function' && uiLocale() === 'en';
+  let tpl = (isEn && LIVE_STAGE_FALLBACKS_EN[key]) || LIVE_STAGE_FALLBACKS[key] || key;
+  for (const [k, v] of Object.entries(params || {})) {
+    tpl = tpl.replaceAll(`{${k}}`, String(v));
+  }
+  return tpl;
+}
+
+/**
+ * 纯函数：把助手消息当前的流式前状态映射为可读、友好的管线阶段描述符。
+ * 一旦进入正文输出（content 非空）或终态，返回 null。
+ */
+export function describeLiveStage(msg, trFn = tr) {
+  if (!msg || msg.role !== 'assistant') return null;
+  if (String(msg.content || '').length > 0) return null;
+  const st = String(msg.status || '');
+  const meta = msg.liveStage || {};
+
+  let subLabel = '';
+  if (meta.kbDone && st !== 'searching_kb' && st !== 'reranking_kb') {
+    const msText = formatDurationShort(meta.kbElapsedMs);
+    if (meta.kbHitCount > 0) {
+      subLabel = meta.kbCacheHit
+        ? trSafe(trFn, 'chat.stageKbCacheSub', { n: meta.kbHitCount })
+        : trSafe(trFn, 'chat.stageKbDoneSub', { n: meta.kbHitCount, ms: msText || '<1ms' });
+    } else if (meta.kbState === 'empty') {
+      subLabel = trSafe(trFn, 'chat.stageKbEmptySub', { ms: msText || '<1ms' });
+    }
+  }
+
+  if (st === 'searching_kb') {
+    return {
+      phase: 'kb',
+      className: 'stage-kb',
+      label: trSafe(trFn, 'chat.stageKbSearching'),
+      subLabel: '',
+    };
+  }
+  if (st === 'reranking_kb') {
+    const n = Number(meta.rerankCandidates || meta.hitCount || 0);
+    return {
+      phase: 'rerank',
+      className: 'stage-rerank',
+      label: n > 0
+        ? trSafe(trFn, 'chat.stageKbReranking', { n })
+        : trSafe(trFn, 'chat.stageKbRerankingPlain'),
+      subLabel: '',
+    };
+  }
+  if (st === 'searching') {
+    return {
+      phase: 'web',
+      className: 'stage-web',
+      label: trSafe(trFn, 'chat.stageWebSearching'),
+      subLabel,
+    };
+  }
+  if (st === 'thinking') {
+    return {
+      phase: 'thinking',
+      className: 'stage-thinking',
+      label: trSafe(trFn, 'chat.stageThinking'),
+      subLabel,
+    };
+  }
+  if (st === 'sending' || st === 'streaming') {
+    return {
+      phase: 'gen',
+      className: 'stage-gen',
+      label: trSafe(trFn, 'chat.stageGenerating'),
+      subLabel,
+    };
+  }
+  return null;
+}
+
+/**
+ * 单气泡 rAF 合并节流器：
+ * - 在同一渲染帧内到来的多个流式 chunk 合并为 1 次局部更新，彻底消除 O(M × chunks) 全列表重绘；
+ * - 首帧零延迟（保持 TTFT 瞬时响应），长文流式自适应拉大最小重渲染间隔以稳住主线程帧率；
+ * - 纯逻辑可注入 rAF/timer/now，便于 Node 原生单测与基准压测。
+ */
+export function createStreamRenderer({
+  renderBubble,
+  requestFrame = (cb) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(cb) : setTimeout(cb, 16)),
+  cancelFrame = (id) => (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame(id) : clearTimeout(id)),
+  scheduleTimer = (cb, ms) => setTimeout(cb, ms),
+  clearTimer = (id) => clearTimeout(id),
+  now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()),
+  adaptiveThrottle = true,
+} = {}) {
+  let pendingMsg = null;
+  let rafId = null;
+  let timerId = null;
+  let lastRenderAt = 0;
+  let lastMsgId = null;
+  let scheduled = 0;
+  let rendered = 0;
+  let coalesced = 0;
+  let flushed = 0;
+
+  function minIntervalFor(msg) {
+    if (!adaptiveThrottle || !msg) return 0;
+    const len = String(msg.content || '').length;
+    if (len < 2500) return 0;
+    if (len < 8000) return 40;
+    return 75;
+  }
+
+  function runRender(msg) {
+    lastRenderAt = now();
+    lastMsgId = msg ? msg.id || null : null;
+    rendered++;
+    if (typeof renderBubble === 'function') renderBubble(msg);
+  }
+
+  function kickFrame() {
+    if (rafId != null) return;
+    rafId = requestFrame(() => {
+      rafId = null;
+      const msg = pendingMsg;
+      if (!msg) return;
+      const elapsed = now() - lastRenderAt;
+      const minGap = msg.id && msg.id === lastMsgId ? minIntervalFor(msg) : 0;
+      if (minGap > 0 && elapsed < minGap && lastRenderAt > 0) {
+        if (timerId == null) {
+          timerId = scheduleTimer(() => {
+            timerId = null;
+            if (pendingMsg) kickFrame();
+          }, Math.max(4, Math.ceil(minGap - elapsed)));
+        }
+        return;
+      }
+      pendingMsg = null;
+      runRender(msg);
+    });
+  }
+
+  function schedule(msg) {
+    if (!msg) return;
+    scheduled++;
+    if (pendingMsg !== null || rafId != null || timerId != null) {
+      coalesced++;
+    }
+    pendingMsg = msg;
+    if (timerId == null) kickFrame();
+  }
+
+  function flushNow(msg = null) {
+    if (rafId != null) {
+      cancelFrame(rafId);
+      rafId = null;
+    }
+    if (timerId != null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+    const target = msg || pendingMsg;
+    pendingMsg = null;
+    if (!target) return;
+    flushed++;
+    runRender(target);
+  }
+
+  function cancel() {
+    if (rafId != null) {
+      cancelFrame(rafId);
+      rafId = null;
+    }
+    if (timerId != null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+    pendingMsg = null;
+  }
+
+  function stats() {
+    return { scheduled, rendered, coalesced, flushed };
+  }
+
+  return { schedule, flushNow, cancel, stats };
+}
+
+/** 生成上下文 token 估算缓存键：纳入选区范围/长度、光标行、文档指纹与附件签名，避免切换选区返回陈旧估算。 */
+export function buildDocEstimateKey({
+  contextMode = 'doc',
+  docStr = '',
+  hasSel = false,
+  selFromLine = 0,
+  selToLine = 0,
+  selLen = 0,
+  cursorLine = 0,
+  attachments = [],
+} = {}) {
+  const s = String(docStr || '');
+  const mid = s.length >> 1;
+  const attSig = (Array.isArray(attachments) ? attachments : [])
+    .map((a) => `${a.id}:${a.mode || ''}:${(a.text || '').length}`)
+    .join(',');
+  const selSig = hasSel ? `sel:${selFromLine}-${selToLine}:${selLen}:${cursorLine}` : `cur:${cursorLine}`;
+  return `${contextMode}|${selSig}|${s.length}|${s.slice(0, 48)}|${s.slice(mid, mid + 32)}|${s.slice(-48)}|${attSig}`;
+}
+
 export function createChat({
   editor,
+  getEditor = null,
   getContext,
   getWorkspace,
   openSettings,
   onLayoutChange,
   onVersionRecorded,
+  onInsertAtCursor = null,
+  onReplaceSelection = null,
   knowledgeService = null,
   onOpenPath = null,
   isPathDirty = null,
@@ -123,6 +380,11 @@ export function createChat({
   const panel = $('chat-panel');
   const splitter = $('splitter-chat');
   const sessionsEl = $('chat-sessions');
+  const sessionPill = $('chat-session-pill');
+  const sessionFilterEl = $('chat-session-filter');
+  const sessionsToggleBtn = $('chat-sessions-toggle');
+  const searchSessionBtn = $('chat-search-session');
+  const jumpBottomBtn = $('chat-jump-bottom');
   const messagesEl = $('chat-messages');
   const emptyEl = $('chat-empty');
   const inputEl = $('chat-input');
@@ -141,6 +403,8 @@ export function createChat({
   const btnApplyAccept = $('apply-accept');
   const btnApplyAll = $('apply-all');
   const applyWarningEl = $('apply-warning');
+
+  const resolveEditor = () => (typeof getEditor === 'function' ? getEditor() : null) || editor;
 
   // Agent 编辑模板流程由 Agent 模块统一持有；状态栏、快捷键、菜单都通过本模块调用。
   const agentEdit = createAgentEdit({
@@ -164,6 +428,7 @@ export function createChat({
   const INPUT_HISTORY_KEY = 'lame.agent.input-history.v1';
   let inputHistory = load(INPUT_HISTORY_KEY, []) || [];
   let historyCursor = -1;
+  let inputDraft = '';
   function pushInputHistory(text) {
     const t = String(text || '').trim();
     if (!t || inputHistory[inputHistory.length - 1] === t) return;
@@ -171,14 +436,23 @@ export function createChat({
     if (inputHistory.length > 60) inputHistory = inputHistory.slice(-60);
     save(INPUT_HISTORY_KEY, inputHistory);
   }
-  function historyPrev() {
+  function historyPrev(currentVal = '') {
     if (!inputHistory.length) return null;
-    if (historyCursor < 0) historyCursor = inputHistory.length;
+    if (historyCursor < 0) {
+      inputDraft = String(currentVal || '');
+      historyCursor = inputHistory.length;
+    }
     if (historyCursor > 0) historyCursor--;
     return inputHistory[historyCursor] ?? null;
   }
   function historyNext() {
-    if (historyCursor < 0 || historyCursor >= inputHistory.length - 1) { historyCursor = -1; return null; }
+    if (historyCursor < 0) return null;
+    if (historyCursor >= inputHistory.length - 1) {
+      historyCursor = -1;
+      const draft = inputDraft;
+      inputDraft = '';
+      return draft;
+    }
     historyCursor++;
     return inputHistory[historyCursor] ?? null;
   }
@@ -188,12 +462,24 @@ export function createChat({
   let applyScope = null;
   let applyMsg = null;
   let applyErrors = [];
+  let applyAppliedCount = 0;
+  let applyPartial = false;
   let streamRequestId = null;
   let activeTurnId = null;
   let activeKbOpId = null;
+  let activeAssistantMsg = null;
   let turnCancelled = false;
   let lastLimitToast = 0;
   let activeModel = '';
+  const msgDomMap = new Map(); // msg.id -> { wrap, statusEl, bodyEl }
+  let renderedSessionId = null;
+  let sendHintTimer = null;
+  let cachedDocEstimate = { key: '', est: 0 };
+
+  function setBusyState(on) {
+    busy = !!on;
+    messagesEl.classList.toggle('is-busy', busy);
+  }
 
   // 持续启用的技能（chip 切换，可多个，持久化）与单次引用（斜杠命令）分开持有
   const PINNED_SKILLS_KEY = 'lame.agent.pinned-skills.v1';
@@ -291,7 +577,68 @@ export function createChat({
   }
 
   let sessionFilter = '';
+
+  function isSessionsCollapsed() {
+    return prefs.chatSessionsCollapsed !== false;
+  }
+
+  function setSessionsCollapsed(collapsed, { persistPref = true } = {}) {
+    const on = Boolean(collapsed);
+    if (sessionsEl) sessionsEl.classList.toggle('collapsed', on);
+    const drawer = $('chat-sessions-drawer') || sessionsEl?.closest('.chat-sessions-drawer, .chat-session-drawer');
+    if (drawer && drawer !== sessionsEl && drawer !== panel) {
+      drawer.classList.toggle('collapsed', on);
+    }
+    if (sessionFilterEl && (!sessionsEl || !sessionsEl.contains(sessionFilterEl)) && (!drawer || !drawer.contains(sessionFilterEl))) {
+      const wrap = sessionFilterEl.closest('.chat-session-filter-wrap, .chat-session-search');
+      const target = (wrap && wrap !== panel) ? wrap : sessionFilterEl;
+      target.classList.toggle('hidden', on);
+    }
+    if (sessionPill) {
+      sessionPill.classList.toggle('open', !on);
+      sessionPill.classList.toggle('active', !on);
+      sessionPill.setAttribute('aria-expanded', String(!on));
+    }
+    if (sessionsToggleBtn) {
+      sessionsToggleBtn.classList.toggle('collapsed', on);
+      sessionsToggleBtn.setAttribute('aria-expanded', String(!on));
+    }
+    if (persistPref) {
+      prefs.chatSessionsCollapsed = on;
+      savePrefs();
+    }
+    if (!on && sessionFilterEl) {
+      setTimeout(() => sessionFilterEl.focus(), 20);
+    }
+  }
+
+  function updateSessionPill() {
+    if (!sessionPill) return;
+    const s = active();
+    const count = sessions().length;
+    const titleText = s ? (s.title || tr('chat.newSession')) : tr('chat.newSession');
+    const titleSlot = sessionPill.querySelector('.csp-title, .chat-session-pill-title');
+    const countSlot = sessionPill.querySelector('.csp-count, .chat-session-pill-count');
+    if (titleSlot) {
+      titleSlot.textContent = titleText;
+      if (countSlot) countSlot.textContent = String(count);
+    } else {
+      sessionPill.innerHTML = '';
+      const tEl = document.createElement('span');
+      tEl.className = 'csp-title';
+      tEl.textContent = titleText;
+      const cEl = document.createElement('span');
+      cEl.className = 'csp-count';
+      cEl.textContent = String(count);
+      const chev = svgEl('i-chevron-down', 'ico csp-chevron');
+      sessionPill.append(tEl, cEl, chev);
+    }
+    sessionPill.title = `${titleText} (${count})`;
+  }
+
   function renderSessions() {
+    updateSessionPill();
+    if (!sessionsEl) return;
     sessionsEl.innerHTML = '';
     let list = sessions().slice();
     if (sessionFilter) {
@@ -310,14 +657,18 @@ export function createChat({
       row.title = s.title;
       const title = document.createElement('span');
       title.className = 'cs-title';
-      title.textContent = (s.pinned ? '📌 ' : '') + s.title;
+      if (s.pinned) {
+        title.appendChild(svgEl('i-pin', 'ico cs-pin-ico'));
+      }
+      title.appendChild(document.createTextNode(s.title));
       const time = document.createElement('span');
       time.className = 'cs-time';
       time.textContent = shortTime(s.updatedAt);
       const del = document.createElement('button');
       del.className = 'cs-del mini-btn';
       del.title = tr('chat.delSession');
-      del.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-trash" /></svg>';
+      del.setAttribute('aria-label', tr('chat.delSession'));
+      del.appendChild(svgEl('i-trash'));
       del.addEventListener('click', (e) => {
         e.stopPropagation();
         deleteSession(s.id);
@@ -358,13 +709,39 @@ function numberedLines(lines, startNo) {
   return lines.map((l, i) => `${startNo + i}|${l}`).join('\n');
 }
 
+  function isNearBottom(threshold = 110) {
+    if (!messagesEl) return true;
+    return (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) <= threshold;
+  }
+
+  function updateJumpBottomBtn() {
+    if (!jumpBottomBtn || !messagesEl) return;
+    const scrollable = messagesEl.scrollHeight > messagesEl.clientHeight + 80;
+    const near = isNearBottom(110);
+    jumpBottomBtn.classList.toggle('hidden', !scrollable || near);
+  }
+
+  function scrollMessagesToBottom({ smooth = false } = {}) {
+    if (!messagesEl) return;
+    if (smooth && typeof messagesEl.scrollTo === 'function') {
+      messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
+    } else {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    if (jumpBottomBtn) jumpBottomBtn.classList.add('hidden');
+  }
+
   function addCodeCopyButtons(container) {
     container.querySelectorAll('pre').forEach((pre) => {
       if (pre.querySelector('.code-copy')) return;
       const btn = document.createElement('button');
       btn.className = 'code-copy';
       btn.type = 'button';
-      btn.textContent = tr('copy');
+      const setCopyLabel = (done) => {
+        btn.innerHTML = '';
+        btn.append(svgEl(done ? 'i-check' : 'i-copy'), document.createTextNode(done ? tr('copied') : tr('copy')));
+      };
+      setCopyLabel(false);
       btn.addEventListener('click', async () => {
         const code = pre.querySelector('code');
         const clone = (code || pre).cloneNode(true);
@@ -374,7 +751,9 @@ function numberedLines(lines, startNo) {
         text = text.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, '');
         try {
           await navigator.clipboard.writeText(text);
+          setCopyLabel(true);
           toast(tr('chat.codeCopied'));
+          setTimeout(() => setCopyLabel(false), 1600);
         } catch (_) {
           toast(tr('copyFailed'), { error: true });
         }
@@ -383,9 +762,97 @@ function numberedLines(lines, startNo) {
     });
   }
 
+  function statusTextFor(msg) {
+    if (msg.status === 'searching_kb') return tr('chat.kbSearching');
+    if (msg.status === 'reranking_kb') return trSafe(tr, 'chat.kbModeHybridRerank');
+    if (msg.status === 'searching') return tr('chat.searching');
+    if (msg.status === 'thinking') return tr('chat.thinking');
+    if (msg.status === 'streaming') return tr('chat.streaming');
+    if (msg.status === 'stopped') return tr('chat.stopped');
+    if (msg.status === 'error') return tr('chat.failed');
+    if (msg.role === 'user' && msg.status === 'sent') return tr('chat.sent');
+    return '';
+  }
+
+  function renderLiveStageDom(body, stage) {
+    body.classList.remove('markdown-body');
+    let box = body.firstElementChild;
+    if (!box || !box.classList.contains('chat-live-stage')) {
+      body.innerHTML = '';
+      box = document.createElement('div');
+      const dots = document.createElement('span');
+      dots.className = 'chat-loading';
+      dots.innerHTML = '<i></i><i></i><i></i>';
+      const txt = document.createElement('span');
+      txt.className = 'chat-live-stage-text';
+      const sub = document.createElement('span');
+      sub.className = 'chat-live-stage-sub hidden';
+      box.append(dots, txt, sub);
+      body.appendChild(box);
+    }
+    box.className = `chat-live-stage ${stage.className}`;
+    const txt = box.querySelector('.chat-live-stage-text');
+    if (txt && txt.textContent !== stage.label) txt.textContent = stage.label;
+    const sub = box.querySelector('.chat-live-stage-sub');
+    if (sub) {
+      sub.textContent = stage.subLabel || '';
+      sub.classList.toggle('hidden', !stage.subLabel);
+    }
+  }
+
+  function updateStreamingBubble(msg) {
+    if (!msg || !msg.id) return;
+    const s = active();
+    if (!s || renderedSessionId !== s.id) return;
+    const entry = msgDomMap.get(msg.id);
+    if (!entry || !entry.wrap.isConnected) return;
+
+    if (msg.status === 'sending') {
+      if (!entry.statusEl.querySelector('.chat-loading')) {
+        entry.statusEl.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span>';
+      }
+    } else {
+      const label = statusTextFor(msg);
+      if (entry.statusEl.textContent !== label) entry.statusEl.textContent = label;
+    }
+
+    const wasNearBottom = isNearBottom(110);
+    const body = entry.bodyEl;
+    const stage = describeLiveStage(msg, tr);
+    if (stage) {
+      renderLiveStageDom(body, stage);
+    } else if (msg.status === 'streaming') {
+      if (msg.role === 'assistant' && window.UnifiedRenderer) {
+        try {
+          body.classList.add('markdown-body');
+          body.innerHTML = window.UnifiedRenderer.renderMarkdown(msg.content || '', { softBreaks: false });
+          const cursor = document.createElement('span');
+          cursor.className = 'stream-cursor';
+          cursor.textContent = '▌';
+          body.appendChild(cursor);
+        } catch (_) {
+          body.classList.remove('markdown-body');
+          body.textContent = (msg.content || '') + ' ▌';
+        }
+      } else {
+        body.textContent = (msg.content || '') + ' ▌';
+      }
+    }
+    if (wasNearBottom) {
+      scrollMessagesToBottom();
+    } else {
+      updateJumpBottomBtn();
+    }
+  }
+
+  const streamRenderer = createStreamRenderer({
+    renderBubble: updateStreamingBubble,
+  });
+
   function messageNode(msg) {
     const wrap = document.createElement('div');
     wrap.className = `chat-msg ${msg.role}` + (msg.status === 'error' ? ' error' : '');
+    if (msg.id) wrap.dataset.msgId = msg.id;
 
     const head = document.createElement('div');
     head.className = 'chat-msg-head';
@@ -397,13 +864,7 @@ function numberedLines(lines, startNo) {
     const status = document.createElement('span');
     status.className = 'status' + (msg.status === 'error' ? ' error' : '');
     if (msg.status === 'sending') status.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span>';
-    else if (msg.status === 'searching_kb') status.textContent = tr('chat.kbSearching');
-    else if (msg.status === 'searching') status.textContent = tr('chat.searching');
-    else if (msg.status === 'thinking') status.textContent = tr('chat.thinking');
-    else if (msg.status === 'streaming') status.textContent = tr('chat.streaming');
-    else if (msg.status === 'stopped') status.textContent = tr('chat.stopped');
-    else if (msg.status === 'error') status.textContent = tr('chat.failed');
-    else if (msg.role === 'user' && msg.status === 'sent') status.textContent = tr('chat.sent');
+    else status.textContent = statusTextFor(msg);
     head.append(who, time, status);
     if (msg.role === 'assistant' && msg.searchState === 'failed') {
       const tag = document.createElement('span');
@@ -417,32 +878,33 @@ function numberedLines(lines, startNo) {
       tag.textContent = tr('chat.searchedTag', { n: msg.citations.length });
       head.appendChild(tag);
     }
-    if (msg.role === 'assistant' && msg.kbState === 'failed') {
-      const tag = document.createElement('span');
-      tag.className = 'chat-search-tag failed';
-      tag.textContent = tr('chat.kbFailedTag');
-      tag.title = msg.kbError || '';
-      head.appendChild(tag);
-    } else if (msg.role === 'assistant' && msg.kbState === 'empty') {
-      const tag = document.createElement('span');
-      tag.className = 'chat-search-tag';
-      tag.textContent = tr('chat.kbEmptyTag');
-      head.appendChild(tag);
-    } else if (msg.role === 'assistant' && msg.kbCitations && msg.kbCitations.length) {
-      const tag = document.createElement('span');
-      tag.className = 'chat-search-tag';
-      tag.textContent = tr('chat.kbUsedTag', { n: msg.kbCitations.length });
-      head.appendChild(tag);
+    if (msg.role === 'assistant' && (msg.kbState || (msg.kbCitations && msg.kbCitations.length))) {
+      const tel = formatRetrievalTelemetry({
+        kbState: msg.kbState || (msg.kbCitations && msg.kbCitations.length ? 'ok' : 'off'),
+        usedCount: msg.kbCitations ? msg.kbCitations.length : (msg.kbTelemetry?.usedCount || 0),
+        hitCount: msg.kbTelemetry?.hitCount || (msg.kbCitations ? msg.kbCitations.length : 0),
+        retrievalMode: msg.kbTelemetry?.retrievalMode || '',
+        cacheHit: Boolean(msg.kbTelemetry?.cacheHit),
+        elapsedMs: msg.kbTelemetry?.elapsedMs ?? null,
+        rerankUsed: Boolean(msg.kbTelemetry?.rerankUsed),
+        query: msg.kbTelemetry?.query || msg.knowledgeTrace?.query || '',
+        kbError: msg.kbError || '',
+      }, tr);
+      if (tel) {
+        const chip = document.createElement('span');
+        const variantCls = tel.variant && tel.variant !== 'normal' ? ` is-${tel.variant}` : '';
+        chip.className = `chat-telemetry-chip${variantCls}`;
+        chip.textContent = tel.label;
+        if (tel.tooltip) chip.title = tel.tooltip;
+        head.appendChild(chip);
+      }
     }
 
     const body = document.createElement('div');
     body.className = 'chat-msg-body';
-    if (msg.status === 'searching_kb') {
-      body.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span> ' + tr('chat.kbSearchingEllipsis');
-    } else if (msg.status === 'searching') {
-      body.innerHTML = '<span class="chat-loading"><i></i><i></i><i></i></span> ' + tr('chat.searchingEllipsis');
-    } else if (msg.status === 'thinking') {
-      body.textContent = tr('chat.thinkingEllipsis');
+    const liveStage = describeLiveStage(msg, tr);
+    if (liveStage) {
+      renderLiveStageDom(body, liveStage);
     } else if (msg.status === 'streaming') {
       // 流式也走 markdown（同步部分），让代码块/列表在生成过程中可读；
       // 异步的公式/Mermaid 留到终态再渲染，避免每个 chunk 重跑。
@@ -495,7 +957,7 @@ function numberedLines(lines, startNo) {
         } else {
           const icon = document.createElement('span');
           icon.className = 'ca-icon';
-          icon.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-file" /></svg>';
+          icon.appendChild(svgEl('i-file'));
           item.appendChild(icon);
         }
         const name = document.createElement('span');
@@ -558,12 +1020,14 @@ function numberedLines(lines, startNo) {
 
       const renderKbSourceCard = (c, isCited) => {
         const card = document.createElement('div');
-        card.className = 'kb-source-card' + (isCited ? ' cited' : '');
+        card.className = 'kb-source-card chat-cite-card' + (isCited ? ' cited' : '');
         const { primary, secondary } = formatCitationLabel(c);
+        const rangeText = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
+
+        // Row 1: [K1] badge + full-width readable title + concise filename
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'chat-kb-source';
-        const rangeText = Array.isArray(c.lineRange) ? `L${c.lineRange[0]}–${c.lineRange[1]}` : '';
+        btn.className = 'chat-kb-source chat-cite-head';
         btn.title = [c.title || c.displayPath, c.displayPath, rangeText, c.updatedDate || ''].filter(Boolean).join(' · ');
         const idx = document.createElement('span');
         idx.className = 'cs-idx';
@@ -578,51 +1042,73 @@ function numberedLines(lines, startNo) {
           fileSpan.textContent = secondary;
           btn.appendChild(fileSpan);
         }
+        btn.addEventListener('click', () => openKbCitation(c));
+        card.appendChild(btn);
+
+        // Row 2: metadata/score badges + quiet non-orphaning action buttons
+        const foot = document.createElement('div');
+        foot.className = 'chat-cite-foot';
+
+        const meta = document.createElement('div');
+        meta.className = 'chat-cite-meta';
         if (rangeText) {
           const line = document.createElement('span');
           line.className = 'cs-line';
           line.textContent = rangeText;
-          btn.appendChild(line);
+          meta.appendChild(line);
+        }
+        if (typeof c.score === 'number' && Number.isFinite(c.score) && c.score > 0) {
+          const sc = document.createElement('span');
+          sc.className = 'cs-score';
+          sc.textContent = c.score <= 1 ? `${Math.round(c.score * 100)}%` : c.score.toFixed(2);
+          meta.appendChild(sc);
         }
         if (c.profile && c.profile !== 'general') {
           const pf = document.createElement('span');
           pf.className = `kb-profile-tag pf-${c.profile}`;
           pf.textContent = tr(`kb.profile.${c.profile}`);
-          btn.appendChild(pf);
+          meta.appendChild(pf);
         }
         if (c.updatedDate) {
           const dt = document.createElement('span');
           dt.className = 'kb-source-date';
           dt.textContent = c.updatedDate;
-          btn.appendChild(dt);
+          meta.appendChild(dt);
         }
         if (isCited) {
           const cb = document.createElement('span');
           cb.className = 'kb-cited-badge';
           cb.textContent = tr('chat.kbCitedBadge');
-          btn.appendChild(cb);
+          meta.appendChild(cb);
+        }
+        if (c.reranked) {
+          const rb = document.createElement('span');
+          rb.className = 'kb-reranked-badge';
+          rb.textContent = trSafe(tr, 'chat.kbRerankedTag');
+          meta.appendChild(rb);
         }
         if (Array.isArray(c.matchedTerms) && c.matchedTerms.length) {
           const mt = document.createElement('span');
           mt.className = 'cs-match';
           mt.textContent = tr('chat.kbMatched', { terms: c.matchedTerms.slice(0, 3).join('、') });
-          btn.appendChild(mt);
+          meta.appendChild(mt);
         }
         if (c.freshness === 'stale') {
           const st = document.createElement('span');
           st.className = 'cs-stale';
           st.textContent = tr('chat.kbStaleShort');
-          btn.appendChild(st);
+          meta.appendChild(st);
         }
-        btn.addEventListener('click', () => openKbCitation(c));
-        card.appendChild(btn);
+        if (meta.childNodes.length) foot.appendChild(meta);
 
         const actionBar = document.createElement('div');
-        actionBar.className = 'kb-source-actions';
+        actionBar.className = 'kb-source-actions chat-cite-actions';
         const openSide = document.createElement('button');
         openSide.type = 'button';
         openSide.className = 'mini-btn kb-source-act';
-        openSide.textContent = tr('chat.kbOpenToSide');
+        openSide.title = tr('chat.kbOpenToSide');
+        openSide.setAttribute('aria-label', tr('chat.kbOpenToSide'));
+        openSide.appendChild(svgEl('i-split'));
         openSide.addEventListener('click', (e) => {
           e.stopPropagation();
           openKbCitation(c, { viewMode: 'split' });
@@ -630,7 +1116,9 @@ function numberedLines(lines, startNo) {
         const openEd = document.createElement('button');
         openEd.type = 'button';
         openEd.className = 'mini-btn kb-source-act';
-        openEd.textContent = tr('chat.kbOpenInEditor');
+        openEd.title = tr('chat.kbOpenInEditor');
+        openEd.setAttribute('aria-label', tr('chat.kbOpenInEditor'));
+        openEd.appendChild(svgEl('i-edit'));
         openEd.addEventListener('click', (e) => {
           e.stopPropagation();
           openKbCitation(c, { viewMode: 'editor' });
@@ -638,7 +1126,8 @@ function numberedLines(lines, startNo) {
         const copy = document.createElement('button');
         copy.type = 'button';
         copy.className = 'mini-btn kb-copy-cite';
-        copy.textContent = tr('chat.kbCopyCitation');
+        copy.title = tr('chat.kbCopyCitation');
+        copy.append(svgEl('i-copy'), document.createTextNode(tr('chat.kbCopyCitation')));
         copy.addEventListener('click', (e) => {
           e.stopPropagation();
           copyKbCitation(c);
@@ -646,6 +1135,7 @@ function numberedLines(lines, startNo) {
         const copyHit = document.createElement('button');
         copyHit.type = 'button';
         copyHit.className = 'mini-btn kb-copy-cite';
+        copyHit.title = tr('chat.kbCopyHit');
         copyHit.textContent = tr('chat.kbCopyHit');
         copyHit.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -653,6 +1143,8 @@ function numberedLines(lines, startNo) {
         });
         actionBar.append(openSide, openEd, copy, copyHit);
         if (knowledgeService && c.noteId) {
+          const fbGroup = document.createElement('span');
+          fbGroup.className = 'kb-feedback-group';
           const useful = document.createElement('button');
           useful.type = 'button';
           useful.className = 'mini-btn kb-feedback' + (c.feedback === 'useful' ? ' active' : '');
@@ -679,9 +1171,11 @@ function numberedLines(lines, startNo) {
               toast(tr('chat.kbFeedbackSaved'));
             }).catch(() => {});
           });
-          actionBar.append(useful, irrelevant);
+          fbGroup.append(useful, irrelevant);
+          actionBar.appendChild(fbGroup);
         }
-        card.appendChild(actionBar);
+        foot.appendChild(actionBar);
+        card.appendChild(foot);
         return card;
       };
 
@@ -738,20 +1232,22 @@ function numberedLines(lines, startNo) {
 
     wrap.append(head, body);
 
-    if (msg.role === 'user' && !busy && msg.status !== 'error') {
+    if (msg.role === 'user' && msg.status !== 'error') {
       const actions = document.createElement('div');
       actions.className = 'chat-msg-actions';
       const edit = document.createElement('button');
-      edit.textContent = tr('chat.editMessage');
+      edit.type = 'button';
+      edit.append(svgEl('i-edit'), document.createTextNode(tr('chat.editMessage')));
       edit.title = tr('chat.editMessageHint');
       edit.addEventListener('click', () => {
         const s = active();
-        if (!s) return;
+        if (!s || busy) return;
         const idx = s.messages.indexOf(msg);
         const atts = (msg.attachments || []).map((a) => ({ ...a, status: 'ready' }));
         // 把这条及之后的消息移除，内容回填输入框供用户修改后重发
         s.messages = s.messages.slice(0, idx);
         inputEl.value = msg.content;
+        autoGrowInput();
         attachments = atts;
         renderAttachments();
         persist();
@@ -763,29 +1259,57 @@ function numberedLines(lines, startNo) {
       wrap.appendChild(actions);
     }
 
-    if (msg.role === 'assistant' && !busy) {
+    const isTerminalAssistant = msg.role === 'assistant'
+      && !['sending', 'searching_kb', 'reranking_kb', 'searching', 'thinking', 'streaming'].includes(msg.status);
+    if (isTerminalAssistant) {
       const actions = document.createElement('div');
       actions.className = 'chat-msg-actions';
       if (msg.patch && msg.patch.length) {
         const diffBtn = document.createElement('button');
-        diffBtn.textContent = tr('chat.viewDiff');
+        diffBtn.type = 'button';
+        diffBtn.append(svgEl('i-sparkles'), document.createTextNode(tr('chat.viewDiff')));
         diffBtn.title = tr('chat.viewDiffHint');
-        diffBtn.addEventListener('click', () => openApply(msg));
+        diffBtn.addEventListener('click', () => { if (!busy) openApply(msg); });
         actions.appendChild(diffBtn);
       }
+      if (msg.content && msg.status !== 'error') {
+        const insertBtn = document.createElement('button');
+        insertBtn.type = 'button';
+        insertBtn.className = 'chat-act-insert';
+        insertBtn.append(svgEl('i-plus'), document.createTextNode(trSafe(tr, 'chat.insertCursor')));
+        insertBtn.title = trSafe(tr, 'chat.insertCursor');
+        insertBtn.addEventListener('click', () => insertReplyAtCursor(msg.content));
+        actions.appendChild(insertBtn);
+
+        const replaceBtn = document.createElement('button');
+        replaceBtn.type = 'button';
+        replaceBtn.className = 'chat-act-replace-sel';
+        replaceBtn.append(svgEl('i-edit'), document.createTextNode(trSafe(tr, 'chat.replaceSelection')));
+        replaceBtn.title = trSafe(tr, 'chat.replaceSelection');
+        replaceBtn.addEventListener('click', () => replaceReplySelection(msg.content));
+        actions.appendChild(replaceBtn);
+      }
       const copy = document.createElement('button');
-      copy.textContent = tr('copy');
+      copy.type = 'button';
+      const setCopyBtn = (done) => {
+        copy.innerHTML = '';
+        copy.append(svgEl(done ? 'i-check' : 'i-copy'), document.createTextNode(done ? tr('copied') : tr('copy')));
+      };
+      setCopyBtn(false);
       copy.addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(msg.content);
+          setCopyBtn(true);
           toast(tr('copied'));
+          setTimeout(() => setCopyBtn(false), 1600);
         } catch (_) {
           toast(tr('copyFailed'), { error: true });
         }
       });
       actions.appendChild(copy);
       const regen = document.createElement('button');
-      regen.textContent = tr('chat.regenerate');
+      regen.type = 'button';
+      regen.append(svgEl('i-refresh'), document.createTextNode(tr('chat.regenerate')));
       regen.title = tr('chat.regenerateHint');
       regen.addEventListener('click', () => {
         const s = active();
@@ -808,10 +1332,11 @@ function numberedLines(lines, startNo) {
       const retry = document.createElement('div');
       retry.className = 'chat-msg-actions';
       const btn = document.createElement('button');
-      btn.textContent = tr('chat.retry');
+      btn.type = 'button';
+      btn.append(svgEl('i-refresh'), document.createTextNode(tr('chat.retry')));
       btn.addEventListener('click', () => {
         const s = active();
-        if (!s) return;
+        if (!s || busy) return;
         const idx = s.messages.indexOf(msg);
         const last = idx > 0 ? s.messages[idx - 1] : null;
         if (!last || last.role !== 'user') return;
@@ -825,6 +1350,10 @@ function numberedLines(lines, startNo) {
       retry.appendChild(btn);
       wrap.appendChild(retry);
     }
+
+    if (msg.id) {
+      msgDomMap.set(msg.id, { wrap, statusEl: status, bodyEl: body });
+    }
     return wrap;
   }
 
@@ -836,25 +1365,37 @@ function numberedLines(lines, startNo) {
     btnApplyAccept.textContent = total ? tr('chat.acceptChanges', { a: accepted, t: total }) : tr('chat.noApply');
     const needsConfirm = !applyWarningEl.classList.contains('hidden') && !!document.getElementById('apply-confirm');
     const confirmed = !needsConfirm || !!document.getElementById('apply-confirm')?.checked;
-    btnApplyAccept.disabled = accepted === 0 || !confirmed || applyErrors.length > 0;
-    btnApplyAll.classList.toggle('hidden', !partial || applyErrors.length > 0);
+    const hardBlocked = applyErrors.length > 0 && applyAppliedCount === 0;
+    btnApplyAccept.disabled = accepted === 0 || !confirmed || hardBlocked;
+    btnApplyAll.classList.toggle('hidden', !partial || hardBlocked || !confirmed);
     applyMetaEl.textContent = total ? tr('chat.selectedChanges', { a: accepted, t: total }) : tr('chat.noChanges');
   }
 
-  function showApplyWarnings(warnings) {
-    if (!warnings.length) {
+  function showApplyWarnings(warnings, { infoHints = [], requireConfirm = false } = {}) {
+    if (!warnings.length && !infoHints.length) {
       applyWarningEl.classList.add('hidden');
       applyWarningEl.innerHTML = '';
       return;
     }
     applyWarningEl.classList.remove('hidden');
     applyWarningEl.innerHTML = '';
-    const title = document.createElement('div');
-    title.innerHTML = '<strong>' + tr('chat.attention') + '</strong>';
-    const detail = document.createElement('div');
-    detail.textContent = warnings.join('；') + '。';
-    applyWarningEl.append(title, detail);
-    if (warnings.some((w) => /截断|不完整|长度上限|围栏不成对|改动了正文文字/.test(w))) {
+    if (infoHints.length) {
+      const info = document.createElement('div');
+      info.className = 'chat-patch-hint is-info';
+      info.textContent = infoHints.join('；');
+      applyWarningEl.appendChild(info);
+    }
+    if (warnings.length) {
+      const title = document.createElement('div');
+      title.innerHTML = '<strong>' + tr('chat.attention') + '</strong>';
+      const detail = document.createElement('div');
+      detail.className = 'chat-patch-hint is-partial';
+      detail.textContent = warnings.join('；') + '。';
+      applyWarningEl.append(title, detail);
+    }
+    const mustConfirm = requireConfirm
+      || warnings.some((w) => /截断|不完整|长度上限|围栏不成对|改动了正文文字|跳过/.test(w));
+    if (mustConfirm && applyAppliedCount > 0) {
       const confirm = document.createElement('label');
       confirm.className = 'apply-confirm';
       const box = document.createElement('input');
@@ -882,6 +1423,8 @@ function numberedLines(lines, startNo) {
     const docLines = docText.split('\n');
     const applied = applyEdits(docLines, parsed.edits, 1);
     applyErrors = applied.errors || [];
+    applyAppliedCount = applied.appliedCount || 0;
+    applyPartial = Boolean(applied.partial);
     applyMsg = msg;
     applyScope = {
       snapshot: docText,
@@ -892,17 +1435,32 @@ function numberedLines(lines, startNo) {
 
     const newText = applied.lines.join('\n');
     const warnings = [];
+    const infoHints = [];
+    if (Array.isArray(applied.relocated) && applied.relocated.length) {
+      infoHints.push(trSafe(tr, 'chat.patchRelocated', { n: applied.relocated.length }));
+    }
     if (applyMsg.finishReason === 'length') warnings.push('模型输出达到长度上限，补丁可能不完整');
-    if (applyErrors.length) warnings.push(`补丁有 ${applyErrors.length} 处指令无效：${applyErrors[0]}`);
+    if (applyErrors.length) {
+      if (applyPartial) {
+        warnings.push(trSafe(tr, 'chat.patchPartialWarn', {
+          applied: applyAppliedCount,
+          total: parsed.edits.length,
+          skipped: applied.skippedCount || applyErrors.length,
+          reason: applyErrors[0],
+        }));
+      } else {
+        warnings.push(trSafe(tr, 'chat.patchFailedHint', { reason: applyErrors[0] }));
+      }
+    }
     if (!fencesBalanced(newText)) warnings.push('补丁应用后代码围栏不成对，预览可能显示异常');
     // 若用户意图是「排版/整理格式」，复用 agent.js 的内容不变式，防止模型偷偷改文字
     if (/(排版|整理格式|统一格式|规范标题)/.test(String(msg.content || '')) &&
         contentSignature(docText) !== contentSignature(newText)) {
       warnings.push('这次是排版整理，但补丁改动了正文文字，请仔细核对');
     }
-    showApplyWarnings(warnings);
+    showApplyWarnings(warnings, { infoHints, requireConfirm: applyPartial });
 
-    applyView = buildDiffView(docText, applied.lines.join('\n'));
+    applyView = buildDiffView(docText, newText);
     if (applyView.onSelectionChange) applyView.onSelectionChange(updateApplyState);
     applyDiffEl.className = 'ai-diff';
     applyDiffEl.innerHTML = '';
@@ -918,11 +1476,13 @@ function numberedLines(lines, startNo) {
     applyScope = null;
     applyMsg = null;
     applyErrors = [];
+    applyAppliedCount = 0;
+    applyPartial = false;
   }
 
   function acceptApply(mode) {
     if (!applyView || !applyScope) return;
-    if (applyErrors.length) {
+    if (applyErrors.length && applyAppliedCount === 0) {
       applyMetaEl.textContent = tr('chat.invalidPatch');
       applyMetaEl.classList.add('error');
       return;
@@ -932,7 +1492,8 @@ function numberedLines(lines, startNo) {
       applyMetaEl.classList.add('error');
       return;
     }
-    if (!applyWarningEl.classList.contains('hidden') && !document.getElementById('apply-confirm')?.checked) {
+    const confirmBox = document.getElementById('apply-confirm');
+    if (!applyWarningEl.classList.contains('hidden') && confirmBox && !confirmBox.checked) {
       toast(tr('chat.needConfirm'), { error: true });
       return;
     }
@@ -962,23 +1523,125 @@ function numberedLines(lines, startNo) {
 
   function pushSystemNote(text) {
     const s = ensureSession();
-    s.messages.push({ id: uid(), role: 'system', content: text, ts: Date.now(), status: 'sent' });
+    const note = { id: uid(), role: 'system', content: text, ts: Date.now(), status: 'sent' };
+    s.messages.push(note);
     s.updatedAt = Date.now();
     persist();
-    renderMessages();
+    if (renderedSessionId === s.id) appendMessageNode(note);
+    else renderMessages();
     renderSessions();
   }
 
+  function pruneStaleMessageNodes(session) {
+    if (!session) return;
+    const validIds = new Set((session.messages || []).map((m) => m.id).filter(Boolean));
+    for (const [id, entry] of msgDomMap.entries()) {
+      if (!validIds.has(id)) {
+        if (entry.wrap && entry.wrap.parentNode === messagesEl) entry.wrap.remove();
+        msgDomMap.delete(id);
+      }
+    }
+  }
+
+  function insertReplyAtCursor(text) {
+    const content = String(text || '');
+    if (!content) return;
+    if (typeof onInsertAtCursor === 'function') {
+      onInsertAtCursor(content);
+      return;
+    }
+    const ed = resolveEditor();
+    if (!ed || !ed.cm) return;
+    const cm = ed.cm;
+    if (typeof cm.somethingSelected === 'function' && cm.somethingSelected()
+        && typeof cm.getCursor === 'function' && typeof cm.replaceRange === 'function') {
+      const to = cm.getCursor('to');
+      cm.replaceRange(content, to, to);
+    } else if (typeof cm.replaceSelection === 'function') {
+      cm.replaceSelection(content);
+    } else if (typeof cm.replaceRange === 'function') {
+      const cur = typeof cm.getCursor === 'function' ? cm.getCursor() : { line: 0, ch: 0 };
+      cm.replaceRange(content, cur, cur);
+    }
+    if (typeof cm.focus === 'function') cm.focus();
+    toast(trSafe(tr, 'chat.inserted'));
+  }
+
+  function replaceReplySelection(text) {
+    const content = String(text || '');
+    if (!content) return;
+    if (typeof onReplaceSelection === 'function') {
+      onReplaceSelection(content);
+      return;
+    }
+    const ed = resolveEditor();
+    if (!ed || !ed.cm) return;
+    const cm = ed.cm;
+    const hadSel = typeof cm.somethingSelected === 'function' && cm.somethingSelected();
+    if (typeof cm.replaceSelection === 'function') {
+      cm.replaceSelection(content);
+    }
+    if (typeof cm.focus === 'function') cm.focus();
+    toast(trSafe(tr, hadSel ? 'chat.replaced' : 'chat.inserted'));
+  }
+
+  function autoGrowInput() {
+    if (!inputEl) return;
+    const maxH = 160;
+    inputEl.style.height = 'auto';
+    const next = Math.min(maxH, Math.max(38, inputEl.scrollHeight || 38));
+    inputEl.style.height = `${next}px`;
+    inputEl.style.overflowY = (inputEl.scrollHeight || 0) > maxH ? 'auto' : 'hidden';
+  }
+
+  function appendMessageNode(msg) {
+    const s = active();
+    if (!s || renderedSessionId !== s.id) {
+      renderMessages();
+      return;
+    }
+    emptyEl.classList.add('hidden');
+    if (emptyEl.parentNode === messagesEl) emptyEl.remove();
+    const node = messageNode(msg);
+    messagesEl.appendChild(node);
+    pruneStaleMessageNodes(s);
+    requestAnimationFrame(() => scrollMessagesToBottom());
+  }
+
+  function replaceMessageNode(msg) {
+    if (!msg || !msg.id) return false;
+    const s = active();
+    if (!s || renderedSessionId !== s.id) return false;
+    const existing = msgDomMap.get(msg.id);
+    if (!existing || !existing.wrap.isConnected) return false;
+    const wasNearBottom = isNearBottom(110);
+    const next = messageNode(msg);
+    existing.wrap.replaceWith(next);
+    if (wasNearBottom) {
+      requestAnimationFrame(() => scrollMessagesToBottom());
+    } else {
+      updateJumpBottomBtn();
+    }
+    return true;
+  }
+
   function renderMessages() {
+    streamRenderer.cancel();
+    msgDomMap.clear();
     messagesEl.innerHTML = '';
     const s = active();
+    renderedSessionId = s ? s.id : null;
+    messagesEl.classList.toggle('is-busy', busy);
     emptyEl.classList.toggle('hidden', !!(s && s.messages.length));
     if (!s || !s.messages.length) {
       messagesEl.appendChild(emptyEl);
+      updateJumpBottomBtn();
       return;
     }
-    for (const msg of s.messages) messagesEl.appendChild(messageNode(msg));
-    requestAnimationFrame(() => (messagesEl.scrollTop = messagesEl.scrollHeight));
+    const frag = document.createDocumentFragment();
+    for (const msg of s.messages) frag.appendChild(messageNode(msg));
+    messagesEl.appendChild(frag);
+    requestAnimationFrame(() => scrollMessagesToBottom());
   }
 
   function renderAttachments() {
@@ -994,7 +1657,7 @@ function numberedLines(lines, startNo) {
       } else {
         const icon = document.createElement('span');
         icon.className = 'ca-icon';
-        icon.innerHTML = '<svg viewBox="0 0 24 24"><use href="#i-file" /></svg>';
+        icon.appendChild(svgEl('i-file'));
         item.appendChild(icon);
       }
       const name = document.createElement('span');
@@ -1028,9 +1691,11 @@ function numberedLines(lines, startNo) {
         item.appendChild(modeBtn);
       }
       const del = document.createElement('button');
+      del.type = 'button';
       del.className = 'ca-del mini-btn';
       del.title = tr('chat.removeAttach');
-      del.textContent = '✕';
+      del.setAttribute('aria-label', tr('chat.removeAttach'));
+      del.appendChild(svgEl('i-close'));
       del.addEventListener('click', () => {
         attachments = attachments.filter((x) => x.id !== a.id);
         renderAttachments();
@@ -1178,7 +1843,7 @@ function numberedLines(lines, startNo) {
     }
   }
 
-  function buildContextMessage(attList = attachments, knowledgeHits = [], rawHistory = []) {
+  function buildContextMessage(attList = attachments, knowledgeHits = [], rawHistory = [], userQuery = '') {
     const ctx = contextMode === 'off' ? null : getContext();
     let currentDoc = null;
     let selection = null;
@@ -1189,12 +1854,22 @@ function numberedLines(lines, startNo) {
       const onlySel = contextMode === 'selection' && hasSel;
       const a = cm.getCursor('from');
       const b = cm.getCursor('to');
-      currentDoc = { path: ctx.path, name: ctx.name, doc: docStr };
+      const headCursor = cm.getCursor('head') || a;
+      const cursorLine = Math.max(1, (headCursor ? headCursor.line : 0) + 1);
+      currentDoc = { path: ctx.path, name: ctx.name, doc: docStr, cursorLine };
       if (onlySel) {
         selection = {
           onlySelection: true,
           fromLine: Math.min(a.line, b.line) + 1,
           toLine: Math.max(a.line, b.line) + 1,
+          cursorLine,
+        };
+      } else if (hasSel) {
+        selection = {
+          onlySelection: false,
+          fromLine: Math.min(a.line, b.line) + 1,
+          toLine: Math.max(a.line, b.line) + 1,
+          cursorLine,
         };
       }
     }
@@ -1206,6 +1881,7 @@ function numberedLines(lines, startNo) {
       history: rawHistory,
       knowledgeHits,
       viewModeName,
+      query: userQuery,
     });
   }
 
@@ -1291,19 +1967,27 @@ function numberedLines(lines, startNo) {
       attachments: usedAttachments.map((a) => ({ ...a, status: 'sending' })),
     };
     s.messages.push(userMsg);
-    const assistantMsg = { id: uid(), role: 'assistant', content: '', ts: Date.now(), status: 'sending' };
+    const assistantMsg = { id: uid(), role: 'assistant', content: '', ts: Date.now(), status: 'sending', liveStage: {} };
     s.messages.push(assistantMsg);
-    busy = true;
+    activeAssistantMsg = assistantMsg;
+    setBusyState(true);
     inputEl.value = '';
+    autoGrowInput();
     attachments = [];
     renderAttachments();
-    renderMessages();
+    if (renderedSessionId === s.id) {
+      appendMessageNode(userMsg);
+      appendMessageNode(assistantMsg);
+    } else {
+      renderMessages();
+    }
     persist();
     updateSendState();
 
     const turnId = uid();
     activeTurnId = turnId;
     turnCancelled = false;
+    const turnDocSnapshot = editor && editor.cm ? String(editor.cm.getValue() || '').split('\n') : [];
 
     try {
       const prevHistory = s.messages
@@ -1315,15 +1999,20 @@ function numberedLines(lines, startNo) {
       let kbState = 'off';
       let kbError = '';
       let kbTrace = null;
+      let kbRawRes = null;
+      let kbQueryUsed = '';
+      let kbWallMs = null;
 
       const runKbQuery = selectedKbIds.length > 0 && knowledgeService && !shouldSkipKnowledgeQuery(content);
       if (runKbQuery) {
         const kbOpId = `kbq-${turnId}`;
         activeKbOpId = kbOpId;
         assistantMsg.status = 'searching_kb';
-        renderMessages();
+        streamRenderer.flushNow(assistantMsg);
         updateSendState();
         const kbQuery = resolveRetrievalQuery(content, prevHistory) || content;
+        kbQueryUsed = kbQuery;
+        const kbStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
         try {
           const kbRes = await knowledgeService.query({
             query: kbQuery,
@@ -1332,12 +2021,14 @@ function numberedLines(lines, startNo) {
             tokenBudget: DEFAULT_KB_BUDGET,
             operationId: kbOpId,
           });
+          kbWallMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - kbStart;
           if (activeTurnId !== turnId || activeId !== s.id || turnCancelled || kbRes.status === 'cancelled') {
             assistantMsg.status = 'stopped';
             userMsg.status = 'stopped';
             userMsg.attachments.forEach((a) => (a.status = 'ready'));
             return;
           }
+          kbRawRes = kbRes;
           kbHits = Array.isArray(kbRes.hits) ? kbRes.hits : [];
           kbRelated = normalizeRelatedHits(kbRes.relatedHits);
           kbState = kbRes.status || (kbHits.length ? 'ok' : 'empty');
@@ -1348,6 +2039,7 @@ function numberedLines(lines, startNo) {
             createdAt: Date.now(),
           };
         } catch (err) {
+          kbWallMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - kbStart;
           if (activeTurnId !== turnId || activeId !== s.id || turnCancelled) {
             assistantMsg.status = 'stopped';
             userMsg.status = 'stopped';
@@ -1388,7 +2080,24 @@ function numberedLines(lines, startNo) {
       const hasSelection = contextMode === 'selection'
         || Boolean(editor && editor.cm && typeof editor.cm.somethingSelected === 'function' && editor.cm.somethingSelected());
       const effectiveWebSearch = webSearch && !shouldSkipWebSearch(content, { hasSelection });
-      const ctxBuilt = buildContextMessage(usedAttachments, kbHits, rawHistory);
+      const ctxBuilt = buildContextMessage(usedAttachments, kbHits, rawHistory, content);
+      const kbTelemetry = kbState !== 'off'
+        ? extractRetrievalTelemetry(kbRawRes, {
+          usedCount: (ctxBuilt.usedSources || []).length,
+          fallbackElapsedMs: kbWallMs,
+          query: kbQueryUsed,
+        })
+        : null;
+      if (kbState !== 'off') {
+        assistantMsg.liveStage = {
+          ...(assistantMsg.liveStage || {}),
+          kbDone: true,
+          kbState,
+          kbHitCount: (ctxBuilt.usedSources || []).length,
+          kbCacheHit: Boolean(kbTelemetry?.cacheHit),
+          kbElapsedMs: kbTelemetry?.elapsedMs ?? kbWallMs,
+        };
+      }
       const sourceProtocol = buildSourceSystemPrompt({
         webSearch: effectiveWebSearch,
         kbState,
@@ -1441,7 +2150,8 @@ function numberedLines(lines, startNo) {
       const requestId = uid();
       streamRequestId = requestId;
       assistantMsg.status = effectiveWebSearch ? 'searching' : 'streaming';
-      renderMessages();
+      streamRenderer.flushNow(assistantMsg);
+      updateSendState();
       let searchState = effectiveWebSearch ? 'pending' : 'off';
       let searchError = '';
       const unlisten = await listen('ai-chat-stream', (event) => {
@@ -1451,7 +2161,7 @@ function numberedLines(lines, startNo) {
         if (p.type === 'searching') {
           if (!assistantMsg.content) {
             assistantMsg.status = 'searching';
-            renderMessages();
+            streamRenderer.flushNow(assistantMsg);
           }
         } else if (p.type === 'search_error') {
           searchState = 'failed';
@@ -1459,15 +2169,23 @@ function numberedLines(lines, startNo) {
           toast(tr('chat.searchFail') + ' ' + searchError, { error: true, duration: 5000 });
         } else if (p.type === 'search_done') {
           searchState = 'ok';
+          if (!assistantMsg.content) {
+            assistantMsg.status = 'streaming';
+            streamRenderer.flushNow(assistantMsg);
+          }
         } else if (p.type === 'thinking') {
           if (!assistantMsg.content) {
             assistantMsg.status = 'thinking';
-            renderMessages();
+            streamRenderer.flushNow(assistantMsg);
           }
         } else if (p.type === 'chunk') {
-          assistantMsg.content += String(payload.delta || '');
+          const delta = String(payload.delta || '');
+          if (!delta) return;
+          const isFirstChunk = assistantMsg.content.length === 0;
+          assistantMsg.content += delta;
           assistantMsg.status = 'streaming';
-          renderMessages();
+          if (isFirstChunk) streamRenderer.flushNow(assistantMsg);
+          else streamRenderer.schedule(assistantMsg);
         } else if (p.type === 'cancelled') {
           assistantMsg.status = 'stopped';
         }
@@ -1482,12 +2200,15 @@ function numberedLines(lines, startNo) {
         });
       } finally {
         unlisten();
+        streamRenderer.cancel();
         streamRequestId = null;
       }
 
       assistantMsg.content = String(res.content || assistantMsg.content || '').trim();
       const detected = parseEdits(assistantMsg.content);
-      if (detected.edits.length) assistantMsg.patch = detected.edits;
+      if (detected.edits.length) {
+        assistantMsg.patch = attachEditAnchors(detected.edits, turnDocSnapshot, 1);
+      }
       assistantMsg.status = res.cancelled || res.finish_reason === 'cancelled' ? 'stopped' : 'sent';
       assistantMsg.model = res.model;
       assistantMsg.latency = res.latency_ms;
@@ -1504,10 +2225,11 @@ function numberedLines(lines, startNo) {
         assistantMsg.searchState = searchState;
         if (searchState === 'failed') assistantMsg.searchError = searchError;
       }
-      // 固化知识库审计与实际注入的来源（被预算裁掉的命中不写入 kbCitations）
+      // 固化知识库审计、检索遥测与实际注入的来源（被预算裁掉的命中不写入 kbCitations）
       if (kbState !== 'off') {
         assistantMsg.kbState = kbState;
         if (kbError) assistantMsg.kbError = kbError;
+        if (kbTelemetry) assistantMsg.kbTelemetry = kbTelemetry;
         if (kbTrace) {
           assistantMsg.knowledgeTrace = {
             ...kbTrace,
@@ -1531,27 +2253,75 @@ function numberedLines(lines, startNo) {
         assistantMsg.content = `${msg}\n\n` + tr('chat.configureAI');
       }
     } finally {
+      streamRenderer.cancel();
+      delete assistantMsg.liveStage;
       if (activeTurnId === turnId) activeTurnId = null;
+      if (activeAssistantMsg === assistantMsg) activeAssistantMsg = null;
       activeKbOpId = null;
       turnCancelled = false;
-      busy = false;
+      setBusyState(false);
       onceSkillId = null; // 斜杠命令只作用于本次请求
       updateSkillChip();
       s.updatedAt = Date.now();
       persist();
-      renderMessages();
+      const replacedUser = replaceMessageNode(userMsg);
+      const replacedAsst = replaceMessageNode(assistantMsg);
+      if (!replacedUser || !replacedAsst) {
+        renderMessages();
+      } else {
+        pruneStaleMessageNodes(s);
+      }
       renderSessions();
       updateSendState();
     }
   }
 
   function sendIcon(name) {
-    return `<svg viewBox="0 0 24 24"><use href="#${name}" /></svg>`;
+    return `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#${name}" /></svg>`;
   }
 
-  function updateSendState() {
+  function refreshTokenHintNow() {
+    if (busy) return;
+    const ctx = contextMode === 'off' ? null : getContext();
+    const cm = editor && editor.cm ? editor.cm : null;
+    const docStr = ctx ? String(ctx.doc || (cm ? cm.getValue() : '')) : '';
+    const hasSel = Boolean(ctx && cm && typeof cm.somethingSelected === 'function' && cm.somethingSelected());
+    const a = hasSel && typeof cm.getCursor === 'function' ? cm.getCursor('from') : null;
+    const b = hasSel && typeof cm.getCursor === 'function' ? cm.getCursor('to') : null;
+    const headCur = ctx && cm && typeof cm.getCursor === 'function' ? (cm.getCursor('head') || a) : null;
+    const selFromLine = a && b ? Math.min(a.line, b.line) + 1 : 0;
+    const selToLine = a && b ? Math.max(a.line, b.line) + 1 : 0;
+    const selLen = hasSel && typeof cm.getSelection === 'function' ? String(cm.getSelection() || '').length : 0;
+    const cursorLine = headCur ? headCur.line + 1 : 0;
+    const docKey = buildDocEstimateKey({
+      contextMode,
+      docStr,
+      hasSel,
+      selFromLine,
+      selToLine,
+      selLen,
+      cursorLine,
+      attachments,
+    });
+    let baseEst = cachedDocEstimate.est;
+    if (cachedDocEstimate.key !== docKey) {
+      const built = buildContextMessage(attachments);
+      baseEst = built.ctxText ? estimateTokens(built.ctxText) : 0;
+      cachedDocEstimate = { key: docKey, est: baseEst };
+    }
+    const inputVal = inputEl.value || '';
+    const inputEst = inputVal ? estimateTokens(inputVal) : 0;
+    let hintText = tr('chat.sendHint', { est: baseEst + inputEst });
+    if (prefs.chatEnterToSend) {
+      hintText = hintText.replace('⌘↵', '↵');
+    }
+    hintEl.textContent = hintText;
+  }
+
+  function updateSendState({ deferHint = false } = {}) {
     const hasText = !!inputEl.value.trim();
     if (busy) {
+      clearTimeout(sendHintTimer);
       sendBtn.disabled = false;
       sendBtn.innerHTML = `${sendIcon('i-close')} ` + tr('stop');
       hintEl.textContent = streamRequestId ? tr('chat.generatingStop') : tr('chat.waiting');
@@ -1559,20 +2329,66 @@ function numberedLines(lines, startNo) {
     }
     sendBtn.disabled = !hasText;
     sendBtn.innerHTML = `${sendIcon('i-send')} ` + tr('send');
-    const built = buildContextMessage(attachments);
-    const est = estimateTokens(`${inputEl.value || ''}\n${built.ctxText || ''}`);
-    hintEl.textContent = tr('chat.sendHint', { est: est });
+    if (deferHint) {
+      clearTimeout(sendHintTimer);
+      sendHintTimer = setTimeout(refreshTokenHintNow, 100);
+    } else {
+      clearTimeout(sendHintTimer);
+      refreshTokenHintNow();
+    }
   }
 
   function fillPrompt(text) {
     inputEl.value = text || '';
+    autoGrowInput();
     inputEl.focus();
     updateSendState();
   }
 
+  function askWithSelection(optsOrPrompt = {}, maybeOpts = {}) {
+    let text = '';
+    let prompt = '';
+    let autoSend = false;
+    if (typeof optsOrPrompt === 'string') {
+      prompt = optsOrPrompt;
+      text = String(maybeOpts?.text || '');
+      autoSend = Boolean(maybeOpts?.autoSend);
+    } else if (optsOrPrompt && typeof optsOrPrompt === 'object') {
+      text = String(optsOrPrompt.text || '');
+      prompt = String(optsOrPrompt.prompt || '');
+      autoSend = Boolean(optsOrPrompt.autoSend);
+    }
+    setOpen(true);
+    ensureSession();
+    const ed = resolveEditor();
+    const hasLiveSel = Boolean(ed && ed.cm && typeof ed.cm.somethingSelected === 'function' && ed.cm.somethingSelected());
+    if (hasLiveSel) {
+      setContextMode('selection');
+    }
+    let composed = prompt.trim();
+    if (text.trim() && !hasLiveSel) {
+      const quoted = text.trim().split('\n').map((l) => `> ${l}`).join('\n');
+      composed = composed ? `${composed}\n\n${quoted}` : `${quoted}\n\n`;
+    }
+    if (composed) {
+      inputEl.value = composed;
+      autoGrowInput();
+      updateSendState();
+    }
+    if (autoSend && inputEl.value.trim() && !busy) {
+      send();
+    } else {
+      setTimeout(() => {
+        inputEl.focus();
+        const end = inputEl.value.length;
+        inputEl.setSelectionRange(end, end);
+      }, 40);
+    }
+  }
+
   function showEditTemplates(anchor) {
     showMenu(anchor, [
-      ...EDIT_TEMPLATES.map((t) => ({
+      ...listEditTemplatesSafe().map((t) => ({
         label: `${t.label} · ${t.hint}`,
         onClick: () => agentEdit.open(t.id, { source: 'agent' }),
       })),
@@ -1583,7 +2399,7 @@ function numberedLines(lines, startNo) {
 
   function showTemplates(anchor) {
     showMenu(anchor, [
-      ...TEMPLATES.map((t) => ({
+      ...listChatTemplatesSafe().map((t) => ({
         label: t.label,
         onClick: () => fillPrompt(t.prompt),
       })),
@@ -1604,9 +2420,10 @@ function numberedLines(lines, startNo) {
     items.push({ title: tr('chat.skillsHint') });
     for (const skill of all) {
       const pinned = pinnedSkillIds.includes(skill.id);
-      items.push({ title: `${pinned ? '● ' : '○ '}${skill.name} — ${skill.description || tr('noDesc')}` });
+      items.push({ title: `${skill.name} — ${skill.description || tr('noDesc')}` });
       items.push({
         label: pinned ? tr('chat.skillUnpin', { n: skill.name }) : tr('chat.skillPin', { n: skill.name }),
+        checked: pinned,
         onClick: () => {
           if (pinned) pinnedSkillIds = pinnedSkillIds.filter((id) => id !== skill.id);
           else if (pinnedSkillIds.length < 5) pinnedSkillIds.push(skill.id); // 最多 5 个，防止 prompt 膨胀
@@ -1661,21 +2478,38 @@ function numberedLines(lines, startNo) {
     skillChip.classList.toggle('on', names.length > 0);
   }
 
-  // 输入框里敲 "/" 弹出技能列表，选中后带走输入框里的 "/xxx"，技能只作用于本次请求
+  // 输入框里敲 "/" 弹出技能列表，支持输入 "/关键词" 过滤，选中后带走 "/xxx"，技能只作用于本次请求
+  let lastSlashSig = '';
   function handleSlash() {
     const all = listSkills();
     if (!all.length) return false;
     const val = inputEl.value;
     const pos = inputEl.selectionStart;
-    // 只在当前光标位于行首 "/" 后、且后面没有空格时才视为斜杠命令
     const before = val.slice(0, pos);
-    if (!/\/(^\s*)$/.test(before)) return false;
-    const items = all.map((skill) => ({
+    const match = /(?:^|\s)\/([^\s]*)$/.exec(before);
+    if (!match) {
+      lastSlashSig = '';
+      return false;
+    }
+    const query = (match[1] || '').toLowerCase();
+    const slashStart = before.length - match[1].length - 1;
+    const sig = `${slashStart}:${query}`;
+    if (sig === lastSlashSig) return false;
+    const filtered = query
+      ? all.filter((sk) => `${sk.name} ${sk.description || ''}`.toLowerCase().includes(query))
+      : all;
+    if (!filtered.length) return false;
+    lastSlashSig = sig;
+    const items = filtered.map((skill) => ({
       label: `/${skill.name}`,
       hint: skill.description,
       onClick: () => {
-        inputEl.value = val.slice(pos) .trimStart();
-        inputEl.setSelectionRange(0, 0);
+        const tail = inputEl.value.slice(pos).trimStart();
+        const head = inputEl.value.slice(0, slashStart);
+        inputEl.value = head + tail;
+        inputEl.setSelectionRange(head.length, head.length);
+        lastSlashSig = '';
+        autoGrowInput();
         useSkill(skill.id, true);
         updateSendState();
       },
@@ -1719,12 +2553,14 @@ function numberedLines(lines, startNo) {
       return;
     }
     all.forEach((sk) => {
+      const isPinned = pinnedSkillIds.includes(sk.id);
       const item = document.createElement('button');
+      item.type = 'button';
       item.className = 'skills-list-item' + (editingSkillId === sk.id ? ' on' : '');
       const pin = document.createElement('span');
-      pin.className = 'skills-list-pin';
-      pin.textContent = pinnedSkillIds.includes(sk.id) ? '●' : '○';
-      pin.title = pinnedSkillIds.includes(sk.id) ? tr('chat.skillEnabled') : tr('chat.skillNotEnabled');
+      pin.className = 'skills-list-pin' + (isPinned ? ' pinned' : '');
+      if (isPinned) pin.appendChild(svgEl('i-pin', 'ico'));
+      pin.title = isPinned ? tr('chat.skillEnabled') : tr('chat.skillNotEnabled');
       const name = document.createElement('span');
       name.className = 'skills-list-name';
       name.textContent = sk.name;
@@ -1738,17 +2574,20 @@ function numberedLines(lines, startNo) {
   }
 
   function showSkillEditor(skill) {
-    editingSkillId = skill ? skill.id : null;
-    skillsEmptyEl.classList.toggle('hidden', !!skill);
-    skillsFormEl.classList.toggle('hidden', !skill);
+    const hasDraft = Boolean(skill);
+    editingSkillId = skill && skill.id ? skill.id : null;
+    skillsEmptyEl.classList.toggle('hidden', hasDraft);
+    skillsFormEl.classList.toggle('hidden', !hasDraft);
     skillMsgEl.textContent = '';
-    if (!skill) { renderSkillsList(); return; }
-    skillNameEl.value = skill.name;
+    if (!hasDraft) { renderSkillsList(); return; }
+    skillNameEl.value = skill.name || '';
     skillDescEl.value = skill.description || '';
-    skillPromptEl.value = skill.prompt;
-    $('skill-delete').classList.toggle('hidden', false);
-    $('skill-export').classList.toggle('hidden', false);
+    skillPromptEl.value = skill.prompt || '';
+    const isSaved = Boolean(editingSkillId);
+    $('skill-delete').classList.toggle('hidden', !isSaved);
+    $('skill-export').classList.toggle('hidden', !isSaved);
     renderSkillsList();
+    if (!isSaved) setTimeout(() => skillNameEl.focus(), 0);
   }
 
   function formMessage(text, error = false) {
@@ -1766,6 +2605,8 @@ function numberedLines(lines, startNo) {
     savePinnedSkills();
     if (onceSkillId === editingSkillId) onceSkillId = r.skill.id;
     editingSkillId = r.skill.id;
+    $('skill-delete').classList.toggle('hidden', false);
+    $('skill-export').classList.toggle('hidden', false);
     updateSkillChip();
     renderSkillsList();
     formMessage(tr('saved'));
@@ -1808,6 +2649,8 @@ function numberedLines(lines, startNo) {
           editingSkillId = null;
           skillsEmptyEl.classList.add('hidden');
           skillsFormEl.classList.remove('hidden');
+          $('skill-delete').classList.add('hidden');
+          $('skill-export').classList.add('hidden');
           formMessage(tr('chat.skillParsed'));
           renderSkillsList();
         } catch (e) {
@@ -1844,8 +2687,10 @@ function numberedLines(lines, startNo) {
   }
 
   function updateWebChip() {
+    if (!webBtn) return;
     webBtn.classList.toggle('on', webSearch);
-    webBtn.textContent = (webSearch ? '🌐 ' : '') + tr('chat.webSearch');
+    webBtn.innerHTML = '';
+    webBtn.append(svgEl('i-globe'), document.createTextNode(tr('chat.webSearch')));
     webBtn.setAttribute('aria-pressed', String(webSearch));
     webBtn.title = tr('chat.webSearchHint');
   }
@@ -1907,9 +2752,11 @@ function numberedLines(lines, startNo) {
 
   function setOpen(open) {
     panel.classList.toggle('hidden', !open);
-    splitter.classList.toggle('hidden', !open);
-    $('btn-chat').classList.toggle('active', open);
-    $('sb-chat').classList.toggle('on', open);
+    if (splitter) splitter.classList.toggle('hidden', !open);
+    const btnChat = $('btn-chat');
+    if (btnChat) btnChat.classList.toggle('active', open);
+    const sbChat = $('sb-chat');
+    if (sbChat) sbChat.classList.toggle('on', open);
     prefs.chatVisible = open;
     savePrefs();
     if (onLayoutChange) onLayoutChange();
@@ -1924,18 +2771,68 @@ function numberedLines(lines, startNo) {
     editorRefresh = fn;
   }
 
-  // 事件绑定
-  $('chat-new').addEventListener('click', () => newSession());
-  $('chat-search-session').addEventListener('click', async () => {
-    const q = await promptDialog({ title: tr('chat.searchSession'), label: tr('chat.searchSessionHint'), value: sessionFilter });
-    sessionFilter = String(q || '').trim();
-    renderSessions();
+  // 拦截聊天消息/来源卡内的外链，避免 Tauri WebView 整页跳转
+  messagesEl.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href]');
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('#')) return;
+    if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      ipc.openPath(href).catch((err) => toast(ipc.describeError(err), { error: true }));
+    }
   });
-  $('chat-close').addEventListener('click', () => setOpen(false));
-  $('chat-templates').addEventListener('click', (e) => showTemplates(e.currentTarget));
-  $('chat-edit').addEventListener('click', (e) => showEditTemplates(e.currentTarget));
-  $('chat-skills').addEventListener('click', (e) => showSkills(e.currentTarget));
-  $('chat-attach').addEventListener('click', () => pickAttachments());
+  messagesEl.addEventListener('scroll', updateJumpBottomBtn, { passive: true });
+  if (jumpBottomBtn) {
+    if (!jumpBottomBtn.querySelector('svg')) {
+      jumpBottomBtn.innerHTML = '';
+      jumpBottomBtn.append(svgEl('i-arrow-down'), document.createTextNode(trSafe(tr, 'chat.jumpBottom')));
+    }
+    jumpBottomBtn.addEventListener('click', () => scrollMessagesToBottom({ smooth: true }));
+  }
+
+  // 事件绑定
+  if ($('chat-new')) $('chat-new').addEventListener('click', () => newSession());
+  if (sessionPill) {
+    sessionPill.addEventListener('click', () => setSessionsCollapsed(!isSessionsCollapsed()));
+  }
+  if (sessionFilterEl) {
+    sessionFilterEl.addEventListener('input', () => {
+      sessionFilter = String(sessionFilterEl.value || '').trim();
+      renderSessions();
+    });
+    sessionFilterEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (sessionFilterEl.value) {
+          sessionFilterEl.value = '';
+          sessionFilter = '';
+          renderSessions();
+        } else {
+          setSessionsCollapsed(true);
+          inputEl.focus();
+        }
+      }
+    });
+  }
+  if (searchSessionBtn) {
+    searchSessionBtn.addEventListener('click', async () => {
+      if (sessionFilterEl) {
+        setSessionsCollapsed(false);
+        sessionFilterEl.focus();
+        return;
+      }
+      const q = await promptDialog({ title: tr('chat.searchSession'), label: tr('chat.searchSessionHint'), value: sessionFilter });
+      sessionFilter = String(q || '').trim();
+      renderSessions();
+    });
+  }
+  if ($('chat-close')) $('chat-close').addEventListener('click', () => setOpen(false));
+  if ($('chat-templates')) $('chat-templates').addEventListener('click', (e) => showTemplates(e.currentTarget));
+  if ($('chat-edit')) $('chat-edit').addEventListener('click', (e) => showEditTemplates(e.currentTarget));
+  if ($('chat-skills')) $('chat-skills').addEventListener('click', (e) => showSkills(e.currentTarget));
+  if ($('chat-attach')) $('chat-attach').addEventListener('click', () => pickAttachments());
   modelSel.addEventListener('change', async () => {
     if (modelSel.value === '__add__') {
       modelSel.value = activeModel || (getModels()[0] || '');
@@ -1946,14 +2843,19 @@ function numberedLines(lines, startNo) {
     await applyModel(modelSel.value);
   });
   onModelsChange(() => renderModels());
-  $('apply-close').addEventListener('click', closeApply);
-  $('apply-cancel').addEventListener('click', closeApply);
-  $('apply-accept').addEventListener('click', () => acceptApply('accepted'));
-  $('apply-all').addEventListener('click', () => acceptApply('all'));
+  if ($('apply-close')) $('apply-close').addEventListener('click', closeApply);
+  if ($('apply-cancel')) $('apply-cancel').addEventListener('click', closeApply);
+  if ($('apply-accept')) $('apply-accept').addEventListener('click', () => acceptApply('accepted'));
+  if ($('apply-all')) $('apply-all').addEventListener('click', () => acceptApply('all'));
   applyDialog.addEventListener('pointerdown', (e) => {
     if (e.target === applyDialog) closeApply();
   });
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && skillsDialog && !skillsDialog.classList.contains('hidden')) {
+      e.preventDefault();
+      closeSkillsManager();
+      return;
+    }
     if (applyDialog.classList.contains('hidden')) return;
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -1965,74 +2867,109 @@ function numberedLines(lines, startNo) {
       if (!btnApplyAccept.disabled) acceptApply('accepted');
     }
   });
-  $('chat-export').addEventListener('click', () => {
-    const s = active();
-    if (!s || !s.messages.length) {
-      toast(tr('chat.sessionEmpty'), { error: true });
-      return;
+  if ($('chat-export')) {
+    $('chat-export').addEventListener('click', () => {
+      const s = active();
+      if (!s || !s.messages.length) {
+        toast(tr('chat.sessionEmpty'), { error: true });
+        return;
+      }
+      const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `lame-chat-${Date.now()}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+  }
+  if ($('chat-clear')) {
+    $('chat-clear').addEventListener('click', async () => {
+      const s = active();
+      if (!s || !s.messages.length) return;
+      const ok = await ipc.confirmDialog(tr('chat.clearSessionConfirm'));
+      if (!ok) return;
+      s.messages = [];
+      s.title = tr('chat.newSession');
+      s.updatedAt = Date.now();
+      persist();
+      renderSessions();
+      renderMessages();
+    });
+  }
+  if (sessionsToggleBtn) {
+    if (!sessionsToggleBtn.querySelector('svg')) {
+      sessionsToggleBtn.textContent = '';
+      sessionsToggleBtn.appendChild(svgEl('i-chevron-down'));
     }
-    const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `lame-chat-${Date.now()}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
-  $('chat-clear').addEventListener('click', async () => {
-    const s = active();
-    if (!s || !s.messages.length) return;
-    const ok = await ipc.confirmDialog(tr('chat.clearSessionConfirm'));
-    if (!ok) return;
-    s.messages = [];
-    s.title = tr('chat.newSession');
-    s.updatedAt = Date.now();
-    persist();
-    renderSessions();
-    renderMessages();
-  });
-  $('chat-sessions-toggle').addEventListener('click', (e) => {
-    sessionsEl.classList.toggle('collapsed');
-    e.currentTarget.classList.toggle('collapsed');
-  });
-  $('chat-skill-chip').addEventListener('click', (e) => showSkills(e.currentTarget));
+    sessionsToggleBtn.addEventListener('click', () => {
+      setSessionsCollapsed(!isSessionsCollapsed());
+    });
+  }
+  if (skillChip) skillChip.addEventListener('click', (e) => showSkills(e.currentTarget));
   if (kbBtn) kbBtn.addEventListener('click', (e) => showKbMenu(e.currentTarget));
-  if (knowledgeService) knowledgeService.subscribe(() => updateKbChip());
-  webBtn.addEventListener('click', toggleWebSearch);
-  contextBtn.addEventListener('click', (e) => {
-    showMenu(e.currentTarget, [
-      { label: tr('chat.ctxDoc'), hint: contextMode === 'doc' ? '✓' : '', onClick: () => setContextMode('doc') },
-      { label: tr('chat.ctxSel'), hint: contextMode === 'selection' ? '✓' : '', onClick: () => setContextMode('selection') },
-      { sep: true },
-      { label: tr('chat.ctxOffFull'), hint: contextMode === 'off' ? '✓' : '', onClick: () => setContextMode('off') },
-    ]);
-  });
+  if (knowledgeService) {
+    knowledgeService.subscribe(() => updateKbChip());
+    if (typeof knowledgeService.subscribeProgress === 'function') {
+      knowledgeService.subscribeProgress((p) => {
+        if (!p || !activeKbOpId || p.operationId !== activeKbOpId || !activeAssistantMsg) return;
+        if (p.type === 'reranking' || p.messageCode === 'reranking') {
+          activeAssistantMsg.status = 'reranking_kb';
+          activeAssistantMsg.liveStage = {
+            ...(activeAssistantMsg.liveStage || {}),
+            rerankCandidates: Number(p.total || p.done || 0),
+          };
+          streamRenderer.flushNow(activeAssistantMsg);
+        }
+      });
+    }
+  }
+  if (webBtn) webBtn.addEventListener('click', toggleWebSearch);
+  if (contextBtn) {
+    contextBtn.addEventListener('click', (e) => {
+      showMenu(e.currentTarget, [
+        { label: tr('chat.ctxDoc'), hint: contextMode === 'doc' ? '✓' : '', onClick: () => setContextMode('doc') },
+        { label: tr('chat.ctxSel'), hint: contextMode === 'selection' ? '✓' : '', onClick: () => setContextMode('selection') },
+        { sep: true },
+        { label: tr('chat.ctxOffFull'), hint: contextMode === 'off' ? '✓' : '', onClick: () => setContextMode('off') },
+      ]);
+    });
+  }
   // 技能管理弹窗事件
-  $('skills-close').addEventListener('click', closeSkillsManager);
-  skillsDialog.addEventListener('pointerdown', (e) => { if (e.target === skillsDialog) closeSkillsManager(); });
-  $('skill-new').addEventListener('click', () => showSkillEditor(null));
-  $('skill-import').addEventListener('click', importSkillFiles);
-  $('skill-paste').addEventListener('click', pasteSkill);
-  $('skill-save').addEventListener('click', saveCurrentSkill);
-  $('skill-cancel').addEventListener('click', () => showSkillEditor(null));
-  $('skill-delete').addEventListener('click', () => {
-    const sk = getSkill(editingSkillId);
-    if (!sk) return;
-    showMenu($('skill-delete'), [
-      { title: tr('chat.skillDeleteConfirm', { n: sk.name }) },
-      { label: tr('delete'), onClick: () => {
-        deleteSkill(sk.id);
-        pinnedSkillIds = pinnedSkillIds.filter((id) => id !== sk.id);
-        savePinnedSkills();
-        if (onceSkillId === sk.id) onceSkillId = null;
-        updateSkillChip();
-        showSkillEditor(null);
-        formMessage(tr('deleted'));
-      } },
-    ]);
-  });
-  $('skill-export').addEventListener('click', exportCurrentSkill);
+  if ($('skills-close')) $('skills-close').addEventListener('click', closeSkillsManager);
+  if (skillsDialog) {
+    skillsDialog.addEventListener('pointerdown', (e) => { if (e.target === skillsDialog) closeSkillsManager(); });
+  }
+  if ($('skill-new')) {
+    $('skill-new').addEventListener('click', () => showSkillEditor({ id: null, name: '', description: '', prompt: '', isNew: true }));
+  }
+  if ($('skill-import')) $('skill-import').addEventListener('click', importSkillFiles);
+  if ($('skill-paste')) $('skill-paste').addEventListener('click', pasteSkill);
+  if ($('skill-save')) $('skill-save').addEventListener('click', saveCurrentSkill);
+  if ($('skill-cancel')) $('skill-cancel').addEventListener('click', () => showSkillEditor(null));
+  if ($('skill-delete')) {
+    $('skill-delete').addEventListener('click', () => {
+      const sk = getSkill(editingSkillId);
+      if (!sk) return;
+      showMenu($('skill-delete'), [
+        { title: tr('chat.skillDeleteConfirm', { n: sk.name }) },
+        { label: tr('delete'), onClick: () => {
+          deleteSkill(sk.id);
+          pinnedSkillIds = pinnedSkillIds.filter((id) => id !== sk.id);
+          savePinnedSkills();
+          if (onceSkillId === sk.id) onceSkillId = null;
+          updateSkillChip();
+          showSkillEditor(null);
+          formMessage(tr('deleted'));
+        } },
+      ]);
+    });
+  }
+  if ($('skill-export')) $('skill-export').addEventListener('click', exportCurrentSkill);
 
-  inputEl.addEventListener('input', updateSendState);
+  inputEl.addEventListener('input', () => {
+    autoGrowInput();
+    updateSendState({ deferHint: true });
+  });
   /** 根据用户输入与技能 name/description 的关键词重合度推荐技能（不自动启用，只提示）。 */
   function recommendSkill(text) {
     const q = String(text || '').toLowerCase();
@@ -2065,6 +3002,7 @@ function numberedLines(lines, startNo) {
           const pos = inputEl.selectionStart;
           const before = inputEl.value.slice(0, pos).replace(/@[^@\s]*$/, '');
           inputEl.value = before + '@' + f.name + ' ' + inputEl.value.slice(pos);
+          autoGrowInput();
           inputEl.focus();
           addPaths([f.path]);
         },
@@ -2086,28 +3024,53 @@ function numberedLines(lines, startNo) {
     } else if (at < 0 || /\s/.test(before.slice(at + 1))) {
       lastAtPos = -1;
     }
+    if (/(?:^|\s)\/([^\s]*)$/.test(before)) {
+      handleSlash();
+    } else {
+      lastSlashSig = '';
+    }
   });
 
   inputEl.addEventListener('keydown', (e) => {
-    if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      // 让字符先落到输入框，再判断是否弹技能菜单
-      setTimeout(() => { if (handleSlash()) e.preventDefault(); }, 0);
-    }
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      send();
-    }
-    // ↑ 在光标位于首行时召回上一条输入历史（不干扰正常编辑）
-    if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const pos = inputEl.selectionStart;
-      if (pos === 0 || inputEl.value.indexOf('\n', 0, pos) < 0) {
-        const next = historyPrev();
-        if (next != null) { e.preventDefault(); inputEl.value = next; inputEl.setSelectionRange(next.length, next.length); }
+    if (e.key === 'Enter' && !e.isComposing) {
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        send();
+        return;
+      }
+      if (prefs.chatEnterToSend && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        send();
+        return;
       }
     }
-    if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const next = historyNext();
-      if (next != null) { e.preventDefault(); inputEl.value = next; inputEl.setSelectionRange(next.length, next.length); }
+    // ↑ 在光标位于首行且无选区时召回上一条输入历史（不干扰多行正常编辑）
+    if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const pos = inputEl.selectionStart;
+      if (pos === inputEl.selectionEnd && (pos === 0 || inputEl.value.lastIndexOf('\n', pos - 1) < 0)) {
+        const next = historyPrev(inputEl.value);
+        if (next != null) {
+          e.preventDefault();
+          inputEl.value = next;
+          inputEl.setSelectionRange(next.length, next.length);
+          autoGrowInput();
+          updateSendState({ deferHint: true });
+        }
+      }
+    }
+    // ↓ 仅在光标位于末行且处于历史翻阅态时切换下一条历史（不干扰多行正常编辑）
+    if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const pos = inputEl.selectionStart;
+      if (historyCursor >= 0 && pos === inputEl.selectionEnd && inputEl.value.indexOf('\n', pos) < 0) {
+        const next = historyNext();
+        if (next != null) {
+          e.preventDefault();
+          inputEl.value = next;
+          inputEl.setSelectionRange(next.length, next.length);
+          autoGrowInput();
+          updateSendState({ deferHint: true });
+        }
+      }
     }
   });
   sendBtn.addEventListener('click', () => {
@@ -2126,8 +3089,9 @@ function numberedLines(lines, startNo) {
     }
     const btn = e.target.closest('[data-template]');
     if (!btn) return;
-    const t = TEMPLATES.find((x) => x.label === btn.textContent);
-    if (t) fillPrompt(t.prompt);
+    const tpl = (typeof chatTemplateById === 'function' ? chatTemplateById(btn.dataset.template) : null)
+      || listChatTemplatesSafe().find((x) => x.id === btn.dataset.template || x.label === btn.textContent.trim());
+    if (tpl) fillPrompt(tpl.prompt);
   });
 
   // 拖放事件由 Tauri 的全局路径事件转发进来；这里只维护视觉反馈
@@ -2152,12 +3116,17 @@ function numberedLines(lines, startNo) {
     const files = Array.from(e.dataTransfer?.files || []);
     if (files.length) return;
     const text = e.dataTransfer?.getData?.('text/plain') || '';
-    if (text.trim()) inputEl.value = (inputEl.value ? inputEl.value + '\n' : '') + text;
+    if (text.trim()) {
+      inputEl.value = (inputEl.value ? inputEl.value + '\n' : '') + text;
+      autoGrowInput();
+      updateSendState({ deferHint: true });
+    }
   });
 
   function init() {
     setOpen(!!prefs.chatVisible);
     ensureSession();
+    setSessionsCollapsed(isSessionsCollapsed(), { persistPref: false });
     renderSessions();
     renderMessages();
     renderAttachments();
@@ -2165,10 +3134,15 @@ function numberedLines(lines, startNo) {
     updateKbChip();
     updateSkillChip();
     updateWebChip();
+    autoGrowInput();
     updateSendState();
     renderModels();
     // 切换界面语言后重绘动态文案（会话/消息/上下文/技能/发送状态）
     document.addEventListener('languagechange', () => {
+      if (jumpBottomBtn) {
+        jumpBottomBtn.innerHTML = '';
+        jumpBottomBtn.append(svgEl('i-arrow-down'), document.createTextNode(trSafe(tr, 'chat.jumpBottom')));
+      }
       renderSessions();
       renderMessages();
       renderAttachments();
@@ -2194,6 +3168,7 @@ function numberedLines(lines, startNo) {
     addPaths,
     attachFiles: pickAttachments,
     fillPrompt,
+    askWithSelection,
     openEditor: (id = null, opts = {}) =>
       agentEdit.open(id, {
         source: opts.source || 'agent',

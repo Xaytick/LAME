@@ -1,40 +1,107 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>LAME Logo</title>
   <defs>
-    <linearGradient id="lame-canvas" x1="0" y1="0" x2="1" y2="1">
+    <!-- Native macOS G2-smoothed squircle (flat sides + continuous corner curves) -->
+    <clipPath id="lame-squircle">
+      <path d="M 166 24 L 346 24 C 437 24 488 75 488 166 L 488 346 C 488 437 437 488 346 488 L 166 488 C 75 488 24 437 24 346 L 24 166 C 24 75 75 24 166 24 Z"/>
+    </clipPath>
+
+    <!-- Obsidian-midnight surface + studio cobalt aura -->
+    <linearGradient id="lame-bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#172036"/>
+      <stop offset="52%" stop-color="#0f1526"/>
+      <stop offset="100%" stop-color="#090d18"/>
+    </linearGradient>
+    <radialGradient id="lame-glow-top" cx="0.5" cy="0.18" r="0.65">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.38"/>
+      <stop offset="55%" stop-color="#2563eb" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="lame-glow-spark" cx="0.5" cy="0.58" r="0.28">
+      <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#93c5fd" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lame-rim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="35%" stop-color="#93c5fd" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <!-- Sculpted dual-facet M-nib metallic surfaces -->
+    <linearGradient id="lame-nib-l" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#f1f5f9"/>
+      <stop offset="58%" stop-color="#e8f1ff"/>
+      <stop offset="100%" stop-color="#c3d9ff"/>
     </linearGradient>
-    <linearGradient id="lame-blue" x1="120" y1="140" x2="392" y2="380" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2563eb"/>
-      <stop offset="100%" stop-color="#4f46e5"/>
+    <linearGradient id="lame-nib-r" x1="0.1" y1="0.08" x2="0.9" y2="0.95">
+      <stop offset="0%" stop-color="#dbeafe"/>
+      <stop offset="55%" stop-color="#93c5fd"/>
+      <stop offset="100%" stop-color="#5b8ef5"/>
     </linearGradient>
-    <linearGradient id="lame-coral" x1="256" y1="270" x2="256" y2="396" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ff6b4a"/>
-      <stop offset="100%" stop-color="#ff4d2e"/>
+    <linearGradient id="lame-crown-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#bfdbfe" stop-opacity="0.18"/>
     </linearGradient>
+
+    <!-- Luminous silver-white AI breather spark -->
+    <linearGradient id="lame-spark" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="52%" stop-color="#edf3fc"/>
+      <stop offset="100%" stop-color="#b8cae4"/>
+    </linearGradient>
+
+    <filter id="lame-drop" x="-15%" y="-12%" width="130%" height="132%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#030712" flood-opacity="0.58"/>
+    </filter>
+    <filter id="lame-spark-glow" x="-45%" y="-45%" width="190%" height="190%">
+      <feDropShadow dx="0" dy="0" stdDeviation="4.5" flood-color="#e6f0ff" flood-opacity="0.6"/>
+    </filter>
+
+    <!-- Sculpted M-crown fountain pen nib silhouette -->
+    <clipPath id="lame-nib-shape">
+      <path d="M 256 216 L 148 124 C 136 114 122 122 120 140 C 110 226 174 328 251 412 Q 256 418 261 412 C 338 328 402 226 392 140 C 390 122 376 114 364 124 Z"/>
+    </clipPath>
+
+    <!-- Breather aperture + precision slit cutout -->
+    <mask id="lame-nib-cut">
+      <rect width="512" height="512" fill="#ffffff"/>
+      <circle cx="256" cy="294" r="27" fill="#000000"/>
+      <path d="M 256 314 L 256 420" stroke="#000000" stroke-width="7.5" stroke-linecap="round"/>
+    </mask>
   </defs>
 
-  <!-- Crisp light squircle badge with subtle hairline rim -->
-  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#lame-canvas)"/>
-  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" fill="none" stroke="#e2e8f0" stroke-width="3"/>
-
-  <!-- Single abstract continuous stroke: letter M + curved fountain pen nib silhouette -->
+  <!-- Obsidian squircle tile -->
+  <g clip-path="url(#lame-squircle)">
+    <rect x="24" y="24" width="464" height="464" fill="url(#lame-bg)"/>
+    <rect x="24" y="24" width="464" height="464" fill="url(#lame-glow-top)"/>
+    <rect x="24" y="24" width="464" height="464" fill="url(#lame-glow-spark)"/>
+  </g>
   <path
-    d="M 206 374 Q 126 276 144 150 L 256 234 L 368 150 Q 386 276 306 374"
+    d="M 166.5 25.5 L 345.5 25.5 C 436 25.5 486.5 76 486.5 166.5 L 486.5 345.5 C 486.5 436 436 486.5 345.5 486.5 L 166.5 486.5 C 76 486.5 25.5 436 25.5 345.5 L 25.5 166.5 C 25.5 76 76 25.5 166.5 25.5 Z"
     fill="none"
-    stroke="url(#lame-blue)"
-    stroke-width="34"
-    stroke-linecap="round"
-    stroke-linejoin="round"
+    stroke="url(#lame-rim)"
+    stroke-width="3"
   />
 
-  <!-- Vibrant coral pen-nib breather dot + precision slit line -->
-  <circle cx="256" cy="298" r="20" fill="#ff5a36"/>
+  <!-- Dual-facet M-shaped fountain pen nib -->
+  <g filter="url(#lame-drop)">
+    <g mask="url(#lame-nib-cut)" clip-path="url(#lame-nib-shape)">
+      <rect x="100" y="100" width="156" height="330" fill="url(#lame-nib-l)"/>
+      <rect x="256" y="100" width="156" height="330" fill="url(#lame-nib-r)"/>
+      <!-- Continuous M-crown bevel facets aligned cleanly to top edge -->
+      <path d="M 116 97 L 256 216 L 256 256 L 116 137 Z" fill="url(#lame-crown-l)" opacity="0.5"/>
+      <path d="M 396 97 L 256 216 L 256 256 L 396 137 Z" fill="#1e3a8a" opacity="0.16"/>
+      <path d="M 148 124 L 256 216 L 364 124" fill="none" stroke="#ffffff" stroke-opacity="0.78" stroke-width="3" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <!-- Clean breather recess + gleaming silver-white 4-point AI spark -->
+  <circle cx="256" cy="294" r="26.5" fill="#0b1020" opacity="0.72"/>
   <path
-    d="M 256 308 L 256 390"
-    fill="none"
-    stroke="url(#lame-coral)"
-    stroke-width="20"
-    stroke-linecap="round"
+    filter="url(#lame-spark-glow)"
+    d="M 256 270 C 258.3 285.6 264.4 291.7 280 294 C 264.4 296.3 258.3 302.4 256 318 C 253.7 302.4 247.6 296.3 232 294 C 247.6 291.7 253.7 285.6 256 270 Z"
+    fill="url(#lame-spark)"
   />
+  <circle cx="256" cy="294" r="3.4" fill="#ffffff"/>
 </svg>

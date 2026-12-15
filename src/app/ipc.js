@@ -4,6 +4,7 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openDialog, save as saveDialog, message as showMessage, ask as showAsk } from '@tauri-apps/plugin-dialog';
+import { t as tr, locale as uiLocale } from './i18n.js';
 
 export { convertFileSrc, getCurrentWindow };
 
@@ -13,15 +14,35 @@ const call = (cmd, args) => invoke(cmd, args);
 export const readFile = (path) => call('read_file', { path });
 export const readBundledFile = (filename) => call('read_bundled_file', { filename });
 export const writeFile = (path, content) => call('write_file', { path, content });
+export const createFileExclusive = (path, content = '') => call('create_file_exclusive', { path, content });
 export const saveBase64File = (path, base64Data) => call('save_base64_file', { path, base64Data });
 export const ensureDir = (path) => call('ensure_dir', { path });
 export const fileMeta = (path) => call('file_meta', { path });
 export const isDirectory = (path) => call('is_directory', { path });
-export const listDir = (path) => call('list_dir', { path });
-export const renamePath = (from, to) => call('rename_path', { from, to });
+export const listDir = (path, opts = {}) =>
+  call('list_dir', {
+    path,
+    showHidden: opts && opts.showHidden !== undefined ? Boolean(opts.showHidden) : null,
+  });
+export const renamePath = (from, to, opts = {}) =>
+  call('rename_path', {
+    from,
+    to,
+    overwrite: opts && opts.overwrite !== undefined ? Boolean(opts.overwrite) : null,
+  });
 export const removePath = (path) => call('remove_path', { path });
-export const copyPath = (from, to) => call('copy_path', { from, to });
-export const movePath = (from, to) => call('move_path', { from, to });
+export const copyPath = (from, to, opts = {}) =>
+  call('copy_path', {
+    from,
+    to,
+    overwrite: opts && opts.overwrite !== undefined ? Boolean(opts.overwrite) : null,
+  });
+export const movePath = (from, to, opts = {}) =>
+  call('move_path', {
+    from,
+    to,
+    overwrite: opts && opts.overwrite !== undefined ? Boolean(opts.overwrite) : null,
+  });
 export const revealInFolder = (path, isDir) => call('reveal_in_folder', { path, isDir });
 export const openPath = (target) => call('open_path', { target });
 
@@ -35,16 +56,31 @@ export const saveImageToAssets = (bytes, ext, assetsDir) =>
 export const fetchImageAsBase64 = (url) => call('fetch_image_as_base64', { url });
 
 /* ------------------------------------------------------------------ 搜索 */
-export const searchInFiles = (dir, pattern, caseSensitive, useRegex, extensions = []) =>
-  call('search_in_files', { dir, pattern, caseSensitive, useRegex, extensions });
-export const searchFiles = (path, extensions = null, maxResults = 20000) =>
-  call('search_files', { path, extensions, maxResults });
+export const searchInFiles = (dir, pattern, caseSensitive, useRegex, extensions = [], opts = {}) =>
+  call('search_in_files', {
+    dir,
+    pattern,
+    caseSensitive,
+    useRegex,
+    extensions,
+    operationId: opts && opts.operationId ? String(opts.operationId) : null,
+  });
+export const searchCancel = (operationId) => call('search_cancel', { operationId });
+export const searchFiles = (path, extensions = null, maxResults = 20000, opts = {}) =>
+  call('search_files', {
+    path,
+    extensions,
+    maxResults,
+    showHidden: opts && opts.showHidden !== undefined ? Boolean(opts.showHidden) : null,
+  });
 
 /* ------------------------------------------------------------------ 编辑历史（应用私有 git 仓库） */
 export const historyRecord = (docKey, doc, label, meta) =>
   call('history_record', { docKey, doc, label, meta: meta || null });
 export const historyList = (docKey) => call('history_list', { docKey });
 export const historyDoc = (commitId) => call('history_doc', { commitId });
+export const historyRename = (oldDocKey, newDocKey) =>
+  call('history_rename', { oldDocKey, newDocKey });
 export const historyClear = (docKey) => call('history_clear', { docKey });
 export const historyClearAll = () => call('history_clear_all');
 export const historyStoragePath = () => call('history_storage_path');
@@ -105,6 +141,10 @@ export const getLanguage = () => call('get_language');
 export const aiConfigGet = () => call('ai_config_get');
 export const aiConfigSet = (cfg) => call('ai_config_set', cfg);
 export const aiConfigClearKey = () => call('ai_config_clear_key');
+export const aiProfileSave = ({ kind, name, baseUrl, model, apiKey = null, profileId = null }) =>
+  call('ai_profile_save', { kind, name, baseUrl, model, apiKey, profileId });
+export const aiProfileApply = (kind, id) => call('ai_profile_apply', { kind, id });
+export const aiProfileDelete = (kind, id) => call('ai_profile_delete', { kind, id });
 // maxTokens / temperature 可按次覆盖：补丁式编辑输出很短，把上限压小既省 token 也更快
 export const aiChat = (messages, opts = {}) =>
   call('ai_chat', {
@@ -123,16 +163,19 @@ export const aiChatStream = (requestId, messages, opts = {}) =>
 export const aiChatStreamCancel = (requestId) => call('ai_chat_stream_cancel', { requestId });
 export const aiTest = () => call('ai_test');
 export const aiEmbeddingTest = () => call('ai_embedding_test');
+export const aiRerankTest = () => call('ai_rerank_test');
 export const aiModels = () => call('ai_models');
 
 /* ------------------------------------------------------------------ 对话框 */
-const MD_FILTERS = [
-  { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'] },
-  { name: '所有文件', extensions: ['*'] },
-];
+function getMdFilters() {
+  return [
+    { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'] },
+    { name: tr('ipc.filterAllFiles'), extensions: ['*'] },
+  ];
+}
 
 export async function pickFiles({ multiple = true } = {}) {
-  const res = await openDialog({ multiple, directory: false, filters: MD_FILTERS });
+  const res = await openDialog({ multiple, directory: false, filters: getMdFilters() });
   if (!res) return [];
   return Array.isArray(res) ? res : [res];
 }
@@ -142,8 +185,11 @@ export async function pickAnyFiles() {
     multiple: true,
     directory: false,
     filters: [
-      { name: '文件与图片', extensions: ['md', 'markdown', 'txt', 'json', 'yaml', 'yml', 'js', 'ts', 'css', 'html', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'pdf'] },
-      { name: '所有文件', extensions: ['*'] },
+      {
+        name: tr('ipc.filterFilesImages'),
+        extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt', 'json', 'yaml', 'yml', 'js', 'ts', 'css', 'html', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'pdf'],
+      },
+      { name: tr('ipc.filterAllFiles'), extensions: ['*'] },
     ],
   });
   if (!res) return [];
@@ -155,8 +201,8 @@ export async function pickFolder() {
   return res || null;
 }
 
-export async function pickSavePath(defaultPath, filters = MD_FILTERS) {
-  return saveDialog({ defaultPath, filters });
+export async function pickSavePath(defaultPath, filters = null) {
+  return saveDialog({ defaultPath, filters: filters || getMdFilters() });
 }
 
 export async function pickExportPath(defaultPath, filters) {
@@ -172,14 +218,27 @@ export async function alertDialog(text, { title = 'LAME', kind = 'info' } = {}) 
 }
 
 /* ------------------------------------------------------------------ 错误映射 */
-const ERROR_TEXT = {
-  E_NOT_FOUND: '文件不存在或已被移动',
-  E_PERMISSION: '没有访问权限',
-  E_LOCKED: '文件被其他程序占用',
-  E_IO: '读写失败',
+const ERROR_KEY_BY_KIND = {
+  NotFound: 'ipc.errNotFound',
+  PermissionDenied: 'ipc.errPermission',
+  Locked: 'ipc.errLocked',
+  Io: 'ipc.errIo',
+  Binary: 'ipc.errBinary',
+  TooLarge: 'ipc.errTooLarge',
+  AlreadyExists: 'ipc.errExists',
 };
 
-/** 把 Rust 侧的结构化错误（JSON 字符串）翻译成一句人话。 */
+const ERROR_KEY_BY_CODE = {
+  E_NOT_FOUND: 'ipc.errNotFound',
+  E_PERMISSION: 'ipc.errPermission',
+  E_LOCKED: 'ipc.errLocked',
+  E_IO: 'ipc.errIo',
+  E_BINARY: 'ipc.errBinary',
+  E_TOO_LARGE: 'ipc.errTooLarge',
+  E_ALREADY_EXISTS: 'ipc.errExists',
+};
+
+/** 把 Rust 侧的结构化错误（JSON 字符串）翻译成一句人话（跟随当前界面语言）。 */
 export function describeError(err) {
   const raw = typeof err === 'string' ? err : err && err.message ? err.message : String(err);
   try {
@@ -187,15 +246,13 @@ export function describeError(err) {
     if (parsed && parsed.domain === 'knowledge') {
       return parsed.message || raw;
     }
-    const code = {
-      NotFound: 'E_NOT_FOUND',
-      PermissionDenied: 'E_PERMISSION',
-      Locked: 'E_LOCKED',
-      Io: 'E_IO',
-    }[parsed.kind];
-    if (code) {
-      const base = ERROR_TEXT[code];
-      return parsed.path ? `${base}：${parsed.path}` : base;
+    const key =
+      (parsed.kind && ERROR_KEY_BY_KIND[parsed.kind]) ||
+      (parsed.code && ERROR_KEY_BY_CODE[parsed.code]);
+    if (key) {
+      const base = tr(key);
+      const sep = uiLocale() === 'en' ? ': ' : '：';
+      return parsed.path ? `${base}${sep}${parsed.path}` : base;
     }
     return parsed.message || raw;
   } catch (_) {

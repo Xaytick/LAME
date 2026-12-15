@@ -113,23 +113,132 @@ export function formatScopePath(rootPath) {
 function svgIcon(id, cls = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
-  if (cls) svg.setAttribute('class', cls);
+  svg.setAttribute('class', cls ? `ico ${cls}` : 'ico');
+  svg.setAttribute('aria-hidden', 'true');
   const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
   use.setAttribute('href', `#${id}`);
   svg.appendChild(use);
   return svg;
 }
 
-function progressText(p) {
-  if (!p) return tr('kb.syncing');
+function formatDurationMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1) return '<1ms';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** 将进度事件转为带百分比/不确定态的结构，供进度条与文字共同消费。 */
+export function formatProgressState(p, translate = tr) {
+  if (!p) {
+    return {
+      label: translate('kb.syncing'),
+      detail: '',
+      text: translate('kb.syncing'),
+      percent: null,
+      indeterminate: true,
+    };
+  }
   const labels = {
-    discovering: tr('kb.progress.discovering'),
-    reading: tr('kb.progress.reading'),
-    publishing: tr('kb.progress.publishing'),
-    embedding: tr('kb.progress.embedding'),
+    discovering: translate('kb.progress.discovering'),
+    reading: translate('kb.progress.reading'),
+    publishing: translate('kb.progress.publishing'),
+    embedding: translate('kb.progress.embedding'),
+    reranking: translate('kb.progress.reranking'),
   };
-  const label = labels[p.type] || p.type;
-  return p.total > 0 ? `${label} ${p.done}/${p.total}` : label;
+  const label = labels[p.type] || p.type || translate('kb.syncing');
+  const total = Number(p.total || 0);
+  const done = Math.max(0, Number(p.done || 0));
+  if (total > 0) {
+    const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+    const detail = `${done}/${total} (${pct}%)`;
+    return {
+      label,
+      detail,
+      text: `${label} ${detail}`,
+      percent: pct,
+      indeterminate: false,
+    };
+  }
+  return {
+    label,
+    detail: '',
+    text: label,
+    percent: null,
+    indeterminate: true,
+  };
+}
+
+/**
+ * 将 SyncReport 格式化为可读的同步摘要：
+ * 例如：`已同步 · 12 文件 · 86 片段（复用 82 向量 / 新算 4）· 140ms`
+ * 当后端未提供可选字段（reusedVectors / embeddedVectors / elapsedMs / sourceCount / chunkCount）时优雅降级。
+ */
+export function formatSyncSummary(report, base = null, translate = tr) {
+  if (!report || typeof report !== 'object') return '';
+  const statusPrefixMap = {
+    ready: translate('kb.syncSummaryReady'),
+    partial: translate('kb.statusPartial'),
+    cancelled: translate('kb.statusCancelled'),
+    failed: translate('kb.statusFailed'),
+  };
+  const prefix = statusPrefixMap[report.status] || translate('kb.syncSummaryReady');
+  const files = typeof report.sourceCount === 'number'
+    ? report.sourceCount
+    : Number(base?.sourceCount || 0);
+  const chunks = typeof report.chunkCount === 'number'
+    ? report.chunkCount
+    : Number(base?.chunkCount || 0);
+
+  const reused = typeof report.reusedVectors === 'number' ? report.reusedVectors : null;
+  const embedded = typeof report.embeddedVectors === 'number' ? report.embeddedVectors : null;
+  let vectorNote = '';
+  if (reused !== null || embedded !== null) {
+    const r = Math.max(0, reused || 0);
+    const e = Math.max(0, embedded || 0);
+    if (r > 0 && e > 0) {
+      vectorNote = translate('kb.vectorBoth', { reused: r, embedded: e });
+    } else if (r > 0) {
+      vectorNote = translate('kb.vectorReusedOnly', { reused: r });
+    } else if (e > 0) {
+      vectorNote = translate('kb.vectorNewOnly', { embedded: e });
+    }
+  }
+
+  const statsPart = `${translate('kb.statsCompact', { files, chunks })}${vectorNote}`;
+  const duration = formatDurationMs(report.elapsedMs);
+  let out = `${prefix} · ${statsPart}`;
+  if (duration) {
+    out += statsPart.endsWith('）') ? `· ${duration}` : ` · ${duration}`;
+  }
+  return out;
+}
+
+/** 收集需要温和提示「立即同步」的知识库（磁盘已变更或已加来源尚未首次同步）。 */
+export function collectStaleBases(bases, staleMap, activeOps) {
+  const out = [];
+  const list = Array.isArray(bases) ? bases : [];
+  for (const base of list) {
+    if (!base || (base.usageStatus && base.usageStatus !== 'enabled')) continue;
+    if (activeOps && typeof activeOps.has === 'function' && activeOps.has(base.id)) continue;
+    const staleInfo = staleMap && typeof staleMap.get === 'function' ? staleMap.get(base.id) : null;
+    if (staleInfo) {
+      out.push({
+        base,
+        count: Math.max(1, Number(staleInfo.count || 1)),
+        reason: staleInfo.reason || 'disk',
+        isDraft: false,
+      });
+    } else if (base.status === 'draft' && Array.isArray(base.scopes) && base.scopes.length > 0) {
+      out.push({
+        base,
+        count: base.scopes.length,
+        reason: 'draft',
+        isDraft: true,
+      });
+    }
+  }
+  return out;
 }
 
 export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace, onBrowseBase }) {
@@ -201,7 +310,8 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
   }
 
   async function createNewBase(initialSources = []) {
-    const name = await promptDialog(tr('kb.newPromptTitle'), {
+    const name = await promptDialog({
+      title: tr('kb.newPromptTitle'),
       placeholder: tr('kb.newPromptPlaceholder'),
       value: initialSources.length && initialSources[0].kind === 'workspace'
         ? (getWorkspace()?.split(/[/\\]/).pop() || tr('kb.defaultName'))
@@ -221,7 +331,11 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
   async function runSync(baseId) {
     try {
       const report = await knowledgeService.sync(baseId);
-      reportMap.set(baseId, report);
+      const enriched = typeof knowledgeService.getLastReport === 'function'
+        ? (knowledgeService.getLastReport(baseId) || report)
+        : report;
+      reportMap.set(baseId, enriched);
+      const base = (knowledgeService.getState().bases || []).find((b) => b.id === baseId) || null;
       if (report.status === 'cancelled') {
         toast(tr('kb.syncCancelled'));
       } else if (report.status === 'failed') {
@@ -229,12 +343,43 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       } else if (report.status === 'partial') {
         toast(tr('kb.syncPartial', { s: report.skipped, f: report.failed }), { duration: 4000 });
       } else {
-        toast(tr('kb.syncDone', { a: report.added, u: report.updated, r: report.removed }));
+        const summary = formatSyncSummary(enriched, base, tr);
+        toast(summary || tr('kb.syncDone', { a: report.added, u: report.updated, r: report.removed }));
       }
       render();
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
     }
+  }
+
+  async function runSyncStale(baseIds) {
+    const ids = Array.from(new Set((Array.isArray(baseIds) ? baseIds : []).filter(Boolean)));
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      await runSync(ids[0]);
+      return;
+    }
+    let okCount = 0;
+    let errCount = 0;
+    for (const id of ids) {
+      try {
+        const report = await knowledgeService.sync(id);
+        const enriched = typeof knowledgeService.getLastReport === 'function'
+          ? (knowledgeService.getLastReport(id) || report)
+          : report;
+        reportMap.set(id, enriched);
+        if (report.status === 'ready' || report.status === 'partial') okCount++;
+        else if (report.status === 'failed') errCount++;
+      } catch (_) {
+        errCount++;
+      }
+    }
+    if (errCount > 0) {
+      toast(tr('kb.syncBatchPartial', { ok: okCount, err: errCount }), { error: okCount === 0 });
+    } else if (okCount > 0) {
+      toast(tr('kb.syncBatchDone', { n: okCount }));
+    }
+    render();
   }
 
   async function addFilesTo(baseId) {
@@ -382,7 +527,7 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
 
   function render() {
     if (!container) return;
-    const { bases, selectedIds, activeOps, loaded } = knowledgeService.getState();
+    const { bases, selectedIds, activeOps, lastReports, staleMap, loaded } = knowledgeService.getState();
     if (loaded !== false) collapse.prune(bases.map((b) => b.id));
     container.innerHTML = '';
 
@@ -411,6 +556,38 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       noteWrap.appendChild(noteBody);
     }
     container.appendChild(noteWrap);
+
+    const staleItems = collectStaleBases(bases, staleMap, activeOps);
+    if (staleItems.length > 0) {
+      const diskStale = staleItems.filter((it) => !it.isDraft);
+      const banner = document.createElement('div');
+      banner.className = 'kb-stale-banner';
+      const dot = document.createElement('span');
+      dot.className = 'kb-stale-dot';
+      const msg = document.createElement('span');
+      msg.className = 'kb-stale-text';
+      if (diskStale.length === 1) {
+        msg.textContent = tr('kb.staleBannerOne', {
+          name: diskStale[0].base.name,
+          n: diskStale[0].count,
+        });
+      } else if (diskStale.length > 1) {
+        msg.textContent = tr('kb.staleBannerMany', { n: diskStale.length });
+      } else if (staleItems.length === 1) {
+        msg.textContent = tr('kb.draftBannerOne', { name: staleItems[0].base.name });
+      } else {
+        msg.textContent = tr('kb.draftBannerMany', { n: staleItems.length });
+      }
+      const syncNowBtn = document.createElement('button');
+      syncNowBtn.type = 'button';
+      syncNowBtn.className = 'mini-btn kb-stale-sync-btn';
+      syncNowBtn.append(svgIcon('i-refresh'), document.createTextNode(tr('kb.syncNow')));
+      syncNowBtn.addEventListener('click', () => {
+        runSyncStale(staleItems.map((it) => it.base.id));
+      });
+      banner.append(dot, msg, syncNowBtn);
+      container.appendChild(banner);
+    }
 
     if (defaultMemoryDir && !hasMemoryDirConnected(bases) && bases.length > 0) {
       const quickBtn = document.createElement('button');
@@ -480,6 +657,10 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       const isSelected = isEnabled && selectedIds.includes(base.id);
       const opId = activeOps.get(base.id);
       const effectiveStatus = opId ? 'indexing' : (base.status || 'draft');
+      const staleInfo = staleMap && typeof staleMap.get === 'function' ? staleMap.get(base.id) : null;
+      const report = (lastReports && typeof lastReports.get === 'function' ? lastReports.get(base.id) : null)
+        || reportMap.get(base.id)
+        || null;
 
       const card = document.createElement('div');
       card.className = 'kb-card'
@@ -526,36 +707,14 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       title.className = 'kb-card-title';
       title.textContent = base.name;
 
+      // Keep Row 1 strictly to status dot + full-width title so CJK KB names never crush in the 248px sidebar.
       titleRow.append(dot, title);
-      if (base.profile && base.profile !== 'general') {
-        const pBadge = document.createElement('span');
-        pBadge.className = `kb-profile-badge pf-${base.profile}`;
-        pBadge.textContent = tr(`kb.profile.${base.profile}`);
-        pBadge.title = tr('kb.profileTitle');
-        titleRow.appendChild(pBadge);
-      }
-      if (base.globalPinned) {
-        const pinBadge = document.createElement('span');
-        pinBadge.className = 'kb-pin-badge';
-        pinBadge.textContent = '📌';
-        pinBadge.title = tr('kb.globalPinTitle');
-        titleRow.appendChild(pinBadge);
-      }
-      if (!isEnabled) {
-        const uBadge = document.createElement('span');
-        uBadge.className = 'kb-badge';
-        uBadge.textContent = tr(`kb.usage.${base.usageStatus}`);
-        titleRow.appendChild(uBadge);
-      } else if (effectiveStatus !== 'ready') {
-        const badge = document.createElement('span');
-        badge.className = `kb-badge st-${effectiveStatus}`;
-        badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
-        titleRow.appendChild(badge);
-      }
 
       const meta = document.createElement('div');
       meta.className = 'kb-card-meta';
-      meta.textContent = tr('kb.statsCompact', {
+      const metaStats = document.createElement('span');
+      metaStats.className = 'kb-meta-stats';
+      metaStats.textContent = tr('kb.statsCompact', {
         files: base.sourceCount || 0,
         chunks: base.chunkCount || 0,
       });
@@ -564,6 +723,40 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         chunks: base.chunkCount || 0,
         gen: base.generation || 0,
       });
+      meta.appendChild(metaStats);
+
+      if (base.profile && base.profile !== 'general') {
+        const pBadge = document.createElement('span');
+        pBadge.className = `kb-profile-badge pf-${base.profile}`;
+        pBadge.textContent = tr(`kb.profile.${base.profile}`);
+        pBadge.title = tr('kb.profileTitle');
+        meta.appendChild(pBadge);
+      }
+      if (base.globalPinned) {
+        const pinBadge = document.createElement('span');
+        pinBadge.className = 'kb-pin-badge';
+        pinBadge.appendChild(svgIcon('i-pin', 'kb-pin-ico'));
+        pinBadge.title = tr('kb.globalPinTitle');
+        pinBadge.setAttribute('aria-label', tr('kb.globalPinned'));
+        meta.appendChild(pinBadge);
+      }
+      if (!isEnabled) {
+        const uBadge = document.createElement('span');
+        uBadge.className = 'kb-badge';
+        uBadge.textContent = tr(`kb.usage.${base.usageStatus}`);
+        meta.appendChild(uBadge);
+      } else if (effectiveStatus !== 'ready') {
+        const badge = document.createElement('span');
+        badge.className = `kb-badge st-${effectiveStatus}`;
+        badge.textContent = opId ? tr('kb.statusIndexing') : statusText(base.status);
+        meta.appendChild(badge);
+      } else if (staleInfo) {
+        const staleBadge = document.createElement('span');
+        staleBadge.className = 'kb-badge st-stale';
+        staleBadge.textContent = tr('kb.staleTag');
+        staleBadge.title = tr('kb.staleCardHint', { n: staleInfo.count });
+        meta.appendChild(staleBadge);
+      }
 
       headMain.append(titleRow, meta);
 
@@ -599,16 +792,49 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       card.appendChild(head);
 
       if (opId) {
-        const prog = progressMap.get(base.id);
-        const progRow = document.createElement('div');
-        progRow.className = 'kb-progress';
-        progRow.textContent = progressText(prog);
-        card.appendChild(progRow);
+        const prog = formatProgressState(progressMap.get(base.id), tr);
+        const progWrap = document.createElement('div');
+        progWrap.className = 'kb-progress-wrap';
+        const progHead = document.createElement('div');
+        progHead.className = 'kb-progress-head';
+        const progLabel = document.createElement('span');
+        progLabel.className = 'kb-progress-label';
+        progLabel.textContent = prog.label;
+        progHead.appendChild(progLabel);
+        if (prog.detail) {
+          const progDetail = document.createElement('span');
+          progDetail.className = 'kb-progress-detail';
+          progDetail.textContent = prog.detail;
+          progHead.appendChild(progDetail);
+        }
+        const track = document.createElement('div');
+        track.className = 'kb-progress-track';
+        track.setAttribute('role', 'progressbar');
+        if (!prog.indeterminate && prog.percent !== null) {
+          track.setAttribute('aria-valuenow', String(prog.percent));
+          track.setAttribute('aria-valuemin', '0');
+          track.setAttribute('aria-valuemax', '100');
+        }
+        const fill = document.createElement('div');
+        fill.className = 'kb-progress-fill' + (prog.indeterminate ? ' indeterminate' : '');
+        if (!prog.indeterminate && prog.percent !== null) {
+          fill.style.width = `${Math.max(4, prog.percent)}%`;
+        }
+        track.appendChild(fill);
+        progWrap.append(progHead, track);
+        card.appendChild(progWrap);
       } else if (base.lastError) {
         const err = document.createElement('div');
         err.className = 'kb-error';
         err.textContent = base.lastError;
         card.appendChild(err);
+      } else if (report && (report.status === 'ready' || report.status === 'partial')) {
+        const summaryLine = document.createElement('div');
+        summaryLine.className = 'kb-sync-summary';
+        const text = formatSyncSummary(report, base, tr);
+        summaryLine.textContent = text;
+        summaryLine.title = text;
+        card.appendChild(summaryLine);
       }
 
       if (isCollapsed && !opId) {
@@ -619,7 +845,21 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       const body = document.createElement('div');
       body.className = 'kb-card-body';
 
-      const report = reportMap.get(base.id);
+      if (!opId && staleInfo) {
+        const cardStale = document.createElement('div');
+        cardStale.className = 'kb-card-stale';
+        const staleLabel = document.createElement('span');
+        staleLabel.className = 'kb-card-stale-text';
+        staleLabel.textContent = tr('kb.staleCardHint', { n: staleInfo.count });
+        const syncQuickBtn = document.createElement('button');
+        syncQuickBtn.type = 'button';
+        syncQuickBtn.className = 'mini-btn kb-stale-sync-btn';
+        syncQuickBtn.append(svgIcon('i-refresh'), document.createTextNode(tr('kb.syncNow')));
+        syncQuickBtn.addEventListener('click', () => runSync(base.id));
+        cardStale.append(staleLabel, syncQuickBtn);
+        body.appendChild(cardStale);
+      }
+
       if (report && (report.skipped > 0 || report.failed > 0)) {
         const warn = document.createElement('div');
         warn.className = 'kb-warn';
@@ -628,7 +868,7 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
       }
 
       const actionsRow = document.createElement('div');
-      actionsRow.className = 'kb-primary-actions';
+      actionsRow.className = 'kb-primary-actions' + (opId ? '' : ' cols-3');
       if (opId) {
         const cancelBtn = document.createElement('button');
         cancelBtn.type = 'button';
@@ -640,16 +880,36 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         const browseBtn = document.createElement('button');
         browseBtn.type = 'button';
         browseBtn.className = 'kb-act-btn primary';
-        browseBtn.append(svgIcon('i-eye'), document.createTextNode(tr('kb.browse')));
-        browseBtn.addEventListener('click', () => onBrowseBase && onBrowseBase(base.id));
+        browseBtn.append(svgIcon('i-eye'), document.createTextNode(tr('kb.browseShort')));
+        browseBtn.title = tr('kb.browse');
+        browseBtn.addEventListener('click', () => {
+          if (typeof knowledgeService.setNextBrowserTab === 'function') {
+            knowledgeService.setNextBrowserTab('browse');
+          }
+          onBrowseBase && onBrowseBase(base.id);
+        });
+
+        const testBtn = document.createElement('button');
+        testBtn.type = 'button';
+        testBtn.className = 'kb-act-btn';
+        testBtn.append(svgIcon('i-search'), document.createTextNode(tr('kb.quickTest')));
+        const hasChunks = Number(base.chunkCount || 0) > 0;
+        testBtn.disabled = !hasChunks;
+        testBtn.title = hasChunks ? tr('kb.quickTestTitle') : tr('kb.quickTestNeedSync');
+        testBtn.addEventListener('click', () => {
+          if (typeof knowledgeService.setNextBrowserTab === 'function') {
+            knowledgeService.setNextBrowserTab('test');
+          }
+          onBrowseBase && onBrowseBase(base.id);
+        });
 
         const syncBtn = document.createElement('button');
         syncBtn.type = 'button';
         syncBtn.className = 'kb-act-btn';
-        syncBtn.textContent = tr('kb.sync');
+        syncBtn.append(svgIcon('i-refresh'), document.createTextNode(tr('kb.sync')));
         syncBtn.addEventListener('click', () => runSync(base.id));
 
-        actionsRow.append(browseBtn, syncBtn);
+        actionsRow.append(browseBtn, testBtn, syncBtn);
       }
       body.appendChild(actionsRow);
 
@@ -713,8 +973,9 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
           const rm = document.createElement('button');
           rm.type = 'button';
           rm.className = 'kb-scope-rm';
-          rm.textContent = '×';
+          rm.appendChild(svgIcon('i-close'));
           rm.title = tr('kb.removeScope');
+          rm.setAttribute('aria-label', tr('kb.removeScope'));
           rm.addEventListener('click', async (e) => {
             e.stopPropagation();
             try {
@@ -747,6 +1008,10 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     }
     render();
   });
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('languagechange', () => render());
+  }
 
   return { render };
 }
