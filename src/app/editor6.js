@@ -512,6 +512,128 @@ export function computeTableEnter(lines, lineIdx0) {
   };
 }
 
+/** 扫描表格行中所有未转义且不在行内代码中的结构竖线 `|` 偏移位置（纯函数）。 */
+export function findPipeOffsets(lineText) {
+  const s = String(lineText || '');
+  const offsets = [];
+  let inCode = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && inCode === 0) {
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === '`') run++;
+      if (inCode === 0) inCode = run;
+      else if (inCode === run) inCode = 0;
+      i += run - 1;
+      continue;
+    }
+    if (ch === '|' && inCode === 0) {
+      offsets.push(i);
+    }
+  }
+  return offsets;
+}
+
+/** 在表格指定列之后插入一列并按中文显示宽度自动对齐（纯函数）。 */
+export function addTableColumn(tableLines, afterColIdx = -1, headerLabel = '') {
+  if (!Array.isArray(tableLines) || tableLines.length < 2) {
+    return { text: Array.isArray(tableLines) ? tableLines.join('\n') : '', colIndex: 0 };
+  }
+  const parsedRows = tableLines.map((l) => parseTableRow(l));
+  const alignments = parseTableAlignments(tableLines[1]);
+  let colCount = alignments.length;
+  for (const r of parsedRows) colCount = Math.max(colCount, r.cells.length);
+  colCount = Math.max(1, colCount);
+
+  const insertAt =
+    afterColIdx >= 0 && afterColIdx < colCount ? afterColIdx + 1 : colCount;
+  const indent = parsedRows[0] ? parsedRows[0].indent : '';
+  const newHeader = headerLabel || `Col ${colCount + 1}`;
+
+  const nextLines = parsedRows.map((row, rIdx) => {
+    const vals = [];
+    for (let c = 0; c < colCount; c++) {
+      if (rIdx === 1) {
+        const spec = alignments[c] || { align: 'left', explicitLeft: false };
+        vals.push(
+          spec.align === 'center' ? ':---:' :
+            spec.align === 'right' ? '---:' :
+              spec.explicitLeft ? ':---' : '---'
+        );
+      } else {
+        vals.push(row.cells[c] ? row.cells[c].trimmed : '');
+      }
+    }
+    const insertedVal = rIdx === 0 ? newHeader : rIdx === 1 ? '---' : '';
+    vals.splice(insertAt, 0, insertedVal);
+    return `${indent}| ${vals.join(' | ')} |`;
+  });
+
+  return { text: formatMarkdownTable(nextLines), colIndex: insertAt };
+}
+
+/** 删除表格指定数据行（relRowIdx >= 2）；若仅剩唯一数据行则清空其单元格内容（纯函数）。 */
+export function deleteTableRow(tableLines, relRowIdx) {
+  if (!Array.isArray(tableLines) || tableLines.length < 3 || relRowIdx < 2 || relRowIdx >= tableLines.length) {
+    return { text: Array.isArray(tableLines) ? tableLines.join('\n') : '', targetRelRow: Math.max(0, relRowIdx) };
+  }
+  const nextLines = tableLines.slice();
+  if (nextLines.length === 3) {
+    const parsed = parseTableRow(nextLines[0]);
+    const colCount = Math.max(1, parsed.cells.length, parseTableAlignments(nextLines[1]).length);
+    nextLines[2] = makeEmptyTableRow(parsed.indent, colCount);
+    return { text: formatMarkdownTable(nextLines), targetRelRow: 2 };
+  }
+  nextLines.splice(relRowIdx, 1);
+  return {
+    text: formatMarkdownTable(nextLines),
+    targetRelRow: Math.min(relRowIdx, nextLines.length - 1),
+  };
+}
+
+/** 计算给定行数组内所有 GFM 表格块（自动跳过围栏代码块，纯函数）。 */
+export function findAllTableBlocks(lines) {
+  const blocks = [];
+  if (!Array.isArray(lines) || lines.length < 2) return blocks;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fm = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fm) {
+      const ch = fm[1][0];
+      const len = fm[1].length;
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = len;
+      } else if (ch === fenceChar && len >= fenceLen && /^\s*(`{3,}|~{3,})\s*$/.test(line)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      i++;
+      continue;
+    }
+    if (fenceChar) {
+      i++;
+      continue;
+    }
+    if (i + 1 < lines.length && isTableLine(line) && isTableSeparatorLine(lines[i + 1])) {
+      let end = i + 1;
+      while (end + 1 < lines.length && isTableLine(lines[end + 1])) end++;
+      blocks.push({ start: i, end });
+      i = end + 1;
+      continue;
+    }
+    i++;
+  }
+  return blocks;
+}
+
 /* =========================================================================
  * CM6 浏览器运行时封装（安全读取 window.CM6，避免 Node 单测导入报错）
  * ========================================================================= */
@@ -759,7 +881,25 @@ function continueListCM(view) {
   return true;
 }
 
-/** CM6 命令：表格内 Tab / Shift-Tab 切换单元格并在末格自动追加新行。 */
+/** 根据格式化后的表格文本与目标相对行/列，计算绝对选区范围。 */
+function locateFormattedCell(formatted, fromPos, relLine, targetCol, { collapseToStart = false } = {}) {
+  const outLines = formatted.split('\n');
+  const clampedRow = Math.max(0, Math.min(outLines.length - 1, relLine));
+  let lineStartOffset = 0;
+  for (let i = 0; i < clampedRow; i++) lineStartOffset += outLines[i].length + 1;
+  const parsed = parseTableRow(outLines[clampedRow]);
+  if (!parsed.cells.length) {
+    const pos = fromPos + lineStartOffset;
+    return { anchor: pos, head: pos };
+  }
+  const idx = Math.max(0, Math.min(parsed.cells.length - 1, targetCol));
+  const cell = parsed.cells[idx];
+  const anchor = fromPos + lineStartOffset + cell.contentStart;
+  const head = collapseToStart ? anchor : fromPos + lineStartOffset + cell.contentEnd;
+  return { anchor, head };
+}
+
+/** CM6 命令：表格内 Tab / Shift-Tab 切换单元格并在末格自动追加新行，同时自动对齐整张表格。 */
 function tableTabCM(view, dir) {
   const sel = view.state.selection.main;
   const doc = view.state.doc;
@@ -769,17 +909,45 @@ function tableTabCM(view, dir) {
 
   const lines = doc.toString().split('\n');
   const lineIdx0 = startLineObj.number - 1;
+  const bounds = findTableBounds(lines, lineIdx0);
+  if (!bounds) return false;
   const ch = sel.head - startLineObj.from;
   const nav = computeTableCellNav(lines, lineIdx0, ch, dir);
   if (!nav) return false;
 
+  const slice = lines.slice(bounds.start, bounds.end + 1);
+  const oldBlockText = slice.join('\n');
+  const fromPos = doc.line(bounds.start + 1).from;
+  const toPos = doc.line(bounds.end + 1).to;
+
   if (nav.action === 'appendRow') {
-    const afterLine = doc.line(nav.insertAfterLine + 1);
-    const insert = '\n' + nav.rowText;
-    const caretPos = afterLine.to + 1 + nav.caretOffsetInRow;
+    const nextLines = [...slice, nav.rowText];
+    const formatted = formatMarkdownTable(nextLines);
+    const targetSel = locateFormattedCell(formatted, fromPos, nextLines.length - 1, 0, { collapseToStart: true });
     view.dispatch({
-      changes: { from: afterLine.to, to: afterLine.to, insert },
-      selection: { anchor: caretPos },
+      changes: { from: fromPos, to: toPos, insert: formatted },
+      selection: targetSel,
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  // 先定位 nav 指向的目标列号，再对整表自动对齐并映射到对齐后的单元格位置
+  const navParsed = parseTableRow(lines[nav.line]);
+  let targetCol = 0;
+  for (let i = 0; i < navParsed.cells.length; i++) {
+    if (nav.fromCh <= navParsed.cells[i].rawEnd) {
+      targetCol = i;
+      break;
+    }
+    targetCol = i;
+  }
+  const formatted = formatMarkdownTable(slice);
+  if (formatted !== oldBlockText) {
+    const targetSel = locateFormattedCell(formatted, fromPos, nav.line - bounds.start, targetCol);
+    view.dispatch({
+      changes: { from: fromPos, to: toPos, insert: formatted },
+      selection: targetSel,
       scrollIntoView: true,
     });
     return true;
@@ -795,14 +963,17 @@ function tableTabCM(view, dir) {
   return true;
 }
 
-/** CM6 命令：表格内 Enter 插入新行（末尾空行自动退出表格）。 */
+/** CM6 命令：表格内 Enter 插入新行（末尾空行自动退出表格），并自动对齐表格列宽。 */
 function tableEnterCM(view) {
   const sel = view.state.selection.main;
   if (!sel.empty) return false;
   const doc = view.state.doc;
   const lineObj = doc.lineAt(sel.head);
   const lines = doc.toString().split('\n');
-  const nav = computeTableEnter(lines, lineObj.number - 1);
+  const lineIdx0 = lineObj.number - 1;
+  const bounds = findTableBounds(lines, lineIdx0);
+  if (!bounds) return false;
+  const nav = computeTableEnter(lines, lineIdx0);
   if (!nav) return false;
 
   if (nav.action === 'exitTable') {
@@ -814,12 +985,17 @@ function tableEnterCM(view) {
     return true;
   }
 
-  const afterLine = doc.line(nav.insertAfterLine + 1);
-  const insert = '\n' + nav.rowText;
-  const caretPos = afterLine.to + 1 + nav.caretOffsetInRow;
+  const slice = lines.slice(bounds.start, bounds.end + 1);
+  const insertRel = nav.insertAfterLine - bounds.start + 1;
+  const nextLines = slice.slice();
+  nextLines.splice(insertRel, 0, nav.rowText);
+  const formatted = formatMarkdownTable(nextLines);
+  const fromPos = doc.line(bounds.start + 1).from;
+  const toPos = doc.line(bounds.end + 1).to;
+  const targetSel = locateFormattedCell(formatted, fromPos, insertRel, 0, { collapseToStart: true });
   view.dispatch({
-    changes: { from: afterLine.to, to: afterLine.to, insert },
-    selection: { anchor: caretPos },
+    changes: { from: fromPos, to: toPos, insert: formatted },
+    selection: targetSel,
     scrollIntoView: true,
   });
   return true;
@@ -984,7 +1160,7 @@ export function createEditor({
   const CM6 = getCM6();
   const { State, View, Language, Commands, LangMarkdown, Search, Autocomplete } = CM6;
   const { EditorState, StateField, StateEffect, Compartment, Transaction, Prec } = State;
-  const { EditorView, Decoration, keymap, lineNumbers, highlightActiveLine, drawSelection } = View;
+  const { EditorView, Decoration, WidgetType, keymap, lineNumbers, highlightActiveLine, drawSelection } = View;
   const { defaultKeymap, history, historyKeymap, indentWithTab } = Commands;
   const { markdown, markdownLanguage, deleteMarkupBackward } = LangMarkdown;
   const undo = CM6.undo || (Commands && Commands.undo);
@@ -1020,6 +1196,201 @@ export function createEditor({
         }
       }
       if (tr.docChanged) return decos.map(tr.changes);
+      return decos;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+
+  // ---- 表格编辑态增强：等宽排版、表头/分隔行/斑马纹/竖线柔化 + 光标入表内联工具条 ----
+  const tablePipeMark = Decoration.mark({ class: 'cm-md-table-pipe' });
+  const tableLineDecos = new Map();
+  function getTableLineDeco(cls) {
+    let d = tableLineDecos.get(cls);
+    if (!d) {
+      d = Decoration.line({ attributes: { class: cls } });
+      tableLineDecos.set(cls, d);
+    }
+    return d;
+  }
+
+  function mutateActiveTable(v, kind) {
+    if (!v) return false;
+    const doc = v.state.doc;
+    const sel = v.state.selection.main;
+    const curLineObj = doc.lineAt(sel.head);
+    const lines = doc.toString().split('\n');
+    const lineIdx0 = curLineObj.number - 1;
+    const bounds = findTableBounds(lines, lineIdx0);
+    if (!bounds) return false;
+
+    const slice = lines.slice(bounds.start, bounds.end + 1);
+    const fromPos = doc.line(bounds.start + 1).from;
+    const toPos = doc.line(bounds.end + 1).to;
+    const relLine = lineIdx0 - bounds.start;
+    const curCh = sel.head - curLineObj.from;
+    const oldParsed = parseTableRow(lines[lineIdx0]);
+    let col = 0;
+    for (let i = 0; i < oldParsed.cells.length; i++) {
+      if (curCh <= oldParsed.cells[i].rawEnd) {
+        col = i;
+        break;
+      }
+      col = i;
+    }
+
+    if (kind === 'format') {
+      const formatted = formatMarkdownTable(slice);
+      const targetSel = locateFormattedCell(formatted, fromPos, relLine, col, { collapseToStart: true });
+      v.dispatch({
+        changes: { from: fromPos, to: toPos, insert: formatted },
+        selection: targetSel,
+        scrollIntoView: true,
+      });
+      v.focus();
+      return true;
+    }
+
+    if (kind === 'addRow') {
+      const insertRel = relLine <= 1 ? 2 : relLine + 1;
+      const nextLines = slice.slice();
+      nextLines.splice(insertRel, 0, makeEmptyTableRow(bounds.indent, bounds.colCount));
+      const formatted = formatMarkdownTable(nextLines);
+      const targetSel = locateFormattedCell(formatted, fromPos, insertRel, 0, { collapseToStart: true });
+      v.dispatch({
+        changes: { from: fromPos, to: toPos, insert: formatted },
+        selection: targetSel,
+        scrollIntoView: true,
+      });
+      v.focus();
+      return true;
+    }
+
+    if (kind === 'addCol') {
+      const isZh = (prefs && prefs.language) !== 'en';
+      const label = `${isZh ? '列' : 'Col'} ${bounds.colCount + 1}`;
+      const res = addTableColumn(slice, col, label);
+      const targetSel = locateFormattedCell(res.text, fromPos, 0, res.colIndex);
+      v.dispatch({
+        changes: { from: fromPos, to: toPos, insert: res.text },
+        selection: targetSel,
+        scrollIntoView: true,
+      });
+      v.focus();
+      return true;
+    }
+
+    if (kind === 'delRow') {
+      if (relLine < 2) return false;
+      const res = deleteTableRow(slice, relLine);
+      const targetSel = locateFormattedCell(res.text, fromPos, res.targetRelRow, Math.min(col, bounds.colCount - 1), {
+        collapseToStart: true,
+      });
+      v.dispatch({
+        changes: { from: fromPos, to: toPos, insert: res.text },
+        selection: targetSel,
+        scrollIntoView: true,
+      });
+      v.focus();
+      return true;
+    }
+    return false;
+  }
+
+  class TableToolbarWidget extends WidgetType {
+    constructor(canDeleteRow, langKey) {
+      super();
+      this.canDeleteRow = Boolean(canDeleteRow);
+      this.langKey = langKey || '';
+    }
+    eq(other) {
+      return other.canDeleteRow === this.canDeleteRow && other.langKey === this.langKey;
+    }
+    toDOM(v) {
+      const bar = document.createElement('div');
+      bar.className = 'cm-table-bar';
+      const mkBtn = (label, kind, disabled = false) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cm-table-btn';
+        b.textContent = label;
+        b.disabled = disabled;
+        b.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!disabled) mutateActiveTable(v, kind);
+        });
+        return b;
+      };
+      bar.append(
+        mkBtn(trOr('table.align', '对齐列'), 'format'),
+        mkBtn(trOr('table.addRow', '+ 行'), 'addRow'),
+        mkBtn(trOr('table.addCol', '+ 列'), 'addCol'),
+        mkBtn(trOr('table.delRow', '删行'), 'delRow', !this.canDeleteRow)
+      );
+      const hint = document.createElement('span');
+      hint.className = 'cm-table-hint';
+      hint.textContent = trOr('table.hint', 'Tab 切格 · Enter 换行');
+      bar.appendChild(hint);
+      return bar;
+    }
+    ignoreEvent() {
+      return true;
+    }
+  }
+
+  function buildTableDecorations(state) {
+    const doc = state.doc;
+    if (doc.lines < 2) return Decoration.none;
+    const lines = doc.toString().split('\n');
+    const blocks = findAllTableBlocks(lines);
+    if (!blocks.length) return Decoration.none;
+
+    const headLine0 = doc.lineAt(state.selection.main.head).number - 1;
+    const langKey = (prefs && prefs.language) || 'zh';
+    const ranges = [];
+
+    for (const blk of blocks) {
+      const isActive = headLine0 >= blk.start && headLine0 <= blk.end;
+      if (isActive) {
+        const firstLinePos = doc.line(blk.start + 1).from;
+        const canDel = headLine0 >= blk.start + 2;
+        ranges.push(
+          Decoration.widget({
+            widget: new TableToolbarWidget(canDel, langKey),
+            block: true,
+            side: -1,
+          }).range(firstLinePos)
+        );
+      }
+
+      for (let ln0 = blk.start; ln0 <= blk.end; ln0++) {
+        const lineObj = doc.line(ln0 + 1);
+        const rel = ln0 - blk.start;
+        let cls = 'cm-md-table-line';
+        if (rel === 0) cls += ' cm-md-table-first cm-md-table-head';
+        if (rel === 1) cls += ' cm-md-table-sep';
+        if (rel >= 2 && rel % 2 === 1) cls += ' cm-md-table-even';
+        if (ln0 === blk.end) cls += ' cm-md-table-last';
+        if (isActive) cls += ' cm-md-table-active';
+        ranges.push(getTableLineDeco(cls).range(lineObj.from));
+
+        const pipes = findPipeOffsets(lineObj.text);
+        for (const p of pipes) {
+          ranges.push(tablePipeMark.range(lineObj.from + p, lineObj.from + p + 1));
+        }
+      }
+    }
+    return Decoration.set(ranges, true);
+  }
+
+  const tableVisualField = StateField.define({
+    create(state) {
+      return buildTableDecorations(state);
+    },
+    update(decos, tr) {
+      if (tr.docChanged || tr.selection) {
+        return buildTableDecorations(tr.state);
+      }
       return decos;
     },
     provide: (f) => EditorView.decorations.from(f),
@@ -1211,6 +1582,7 @@ export function createEditor({
       mdExt,
       markdownHighlightExt,
       findHighlightField,
+      tableVisualField,
       Prec ? Prec.high(wrapDelimiterInputHandler) : wrapDelimiterInputHandler,
       keymap.of([
         ...((Autocomplete && Autocomplete.closeBracketsKeymap) || []),

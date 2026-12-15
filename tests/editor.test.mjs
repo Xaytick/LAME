@@ -153,6 +153,10 @@ const exportersMod = loadCjsSync('src/app/exporters.js', (id) => {
   throw new Error('unexpected require in exporters: ' + id);
 });
 
+const themePresetsMod = loadCjsSync('src/app/theme-presets.js', (id) => {
+  throw new Error('unexpected require in theme-presets: ' + id);
+});
+
 /* =========================================================================
  * 1. XSS Security (UnifiedRenderer source + built browser IIFE bundle)
  * ========================================================================= */
@@ -863,6 +867,93 @@ test('styles.css includes all Plan B selectors, has balanced braces, and removes
     !/\.mermaid-container\s+svg\s*\{[^}]*width:\s*100%\s*!important/s.test(css),
     'mermaid-container svg must not force width: 100% !important',
   );
+  assert.ok(css.includes('.cm-md-table-line'), 'missing .cm-md-table-line table editor styling');
+  assert.ok(css.includes('.cm-table-bar'), 'missing .cm-table-bar inline toolbar styling');
+  assert.ok(css.includes('.cs-theme-preview'), 'missing .cs-theme-preview styling');
+});
+
+test('Tauri capabilities allow window destroy/close so Windows & macOS apps can exit cleanly', () => {
+  const cap = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/capabilities/default.json'), 'utf8'));
+  assert.ok(Array.isArray(cap.permissions), 'capabilities.permissions must be an array');
+  assert.ok(cap.permissions.includes('core:window:allow-close'), 'missing core:window:allow-close');
+  assert.ok(cap.permissions.includes('core:window:allow-destroy'), 'missing core:window:allow-destroy');
+});
+
+test('table editing helpers: findPipeOffsets, findAllTableBlocks, addTableColumn, deleteTableRow', () => {
+  const { findPipeOffsets, findAllTableBlocks, addTableColumn, deleteTableRow } = editor6Mod;
+  const line = '| `a|b` | x\\|y | ok |';
+  const pipes = findPipeOffsets(line);
+  assert.deepEqual(
+    pipes.map((i) => line[i]),
+    ['|', '|', '|', '|'],
+  );
+  assert.equal(pipes.length, 4, 'must ignore | inside inline code and escaped \\|');
+
+  const docLines = [
+    '```md',
+    '| fake | code |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '```',
+    '',
+    '| 名称 | 值 |',
+    '| --- | ---: |',
+    '| A | 10 |',
+    '| B | 20 |',
+  ];
+  const blocks = findAllTableBlocks(docLines);
+  assert.deepEqual(blocks, [{ start: 6, end: 9 }], 'must skip tables inside fenced code blocks');
+
+  const added = addTableColumn(['| A | B |', '| --- | ---: |', '| 1 | 2 |'], 0, '中列');
+  assert.equal(added.colIndex, 1);
+  assert.ok(added.text.includes('中列'));
+  assert.equal(added.text.split('\n').length, 3);
+
+  const deleted = deleteTableRow(['| A | B |', '| --- | --- |', '| 1 | 2 |', '| 3 | 4 |'], 2);
+  assert.equal(deleted.text.split('\n').length, 3);
+  assert.ok(deleted.text.includes('| 3'));
+  const cleared = deleteTableRow(['| A | B |', '| --- | --- |', '| 3 | 4 |'], 2);
+  assert.equal(cleared.text.split('\n').length, 3, 'deleting last body row should clear rather than break table');
+  assert.ok(!cleared.text.includes('3'));
+});
+
+test('AI theme prompt tone detection & parser strictly honor explicit light/dark background intent', () => {
+  const { detectPromptTone, parseAiThemeResponse, tokensFromColors, luminance, contrastRatio } = themePresetsMod;
+  assert.equal(detectPromptTone('浅色背景，深蓝色点缀，学院风'), 'light');
+  assert.equal(detectPromptTone('背景为浅米白色，墨绿标题'), 'light');
+  assert.equal(detectPromptTone('warm ivory light background with deep navy accent'), 'light');
+  assert.equal(detectPromptTone('深色背景，亮青色文字，赛博朋克'), 'dark');
+  assert.equal(detectPromptTone('dark charcoal background with pastel pink'), 'dark');
+
+  // Even when a model ignores "浅色背景" and returns dark bg/accent, parser must enforce light bg + readable ink
+  const badDarkReply = JSON.stringify({
+    tone: 'dark',
+    bg: '#121826',
+    fg: '#E6EDF3',
+    accent: '#1E3A5F',
+    palette: ['#2B6CB0', '#2F855A', '#B7791F'],
+  });
+  const parsedLight = parseAiThemeResponse(badDarkReply, '浅色背景，深蓝点缀');
+  assert.equal(parsedLight.tone, 'light');
+  assert.ok(luminance(parsedLight.roles.bg) >= 195, `expected light bg, got ${parsedLight.roles.bg}`);
+  assert.ok(contrastRatio(parsedLight.roles.bg, parsedLight.roles.fg) >= 5.5, 'ink contrast must be >= 5.5');
+
+  const tokens = tokensFromColors(parsedLight.colors, parsedLight.tone, parsedLight.roles);
+  assert.ok(luminance(tokens['--ed-bg']) >= 195, `tokensFromColors must keep light bg, got ${tokens['--ed-bg']}`);
+
+  // Explicit warm ivory light background from JSON is preserved verbatim
+  const goodLightReply = '```json\n{"tone":"light","bg":"#FAF5E8","fg":"#231F1A","accent":"#2E6F5E","palette":["#9C4221","#3B5998","#7C4D8B"]}\n```';
+  const parsedIvory = parseAiThemeResponse(goodLightReply, '米白纸张浅色背景，抹茶绿主色');
+  assert.equal(parsedIvory.tone, 'light');
+  assert.equal(parsedIvory.roles.bg, '#FAF5E8');
+  const ivoryTokens = tokensFromColors(parsedIvory.colors, parsedIvory.tone, parsedIvory.roles);
+  assert.equal(ivoryTokens['--ed-bg'], '#FAF5E8');
+
+  // Legacy hex-only fallback still respects explicit light prompt even with dark accent on line 1
+  const legacyHex = '#1E3A5F\n#2F855A\n#B7791F\n#805AD5\n#C53030';
+  const parsedLegacy = parseAiThemeResponse(legacyHex, '浅色背景，深蓝主色');
+  assert.equal(parsedLegacy.tone, 'light');
+  assert.ok(luminance(parsedLegacy.roles.bg) >= 195);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -490,8 +490,11 @@ fn platform() -> String {
     app_platform().to_string()
 }
 
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    ALLOW_EXIT.store(true, Ordering::Release);
     app.exit(0);
 }
 
@@ -508,6 +511,10 @@ fn window_action(action: String, window: tauri::WebviewWindow) -> Result<(), Str
             }
         }
         "close" => window.close().map_err(|e| e.to_string()),
+        "destroy" => {
+            ALLOW_EXIT.store(true, Ordering::Release);
+            window.destroy().map_err(|e| e.to_string())
+        }
         other => Err(format!("未知的窗口操作：{}", other)),
     }
 }
@@ -1774,9 +1781,9 @@ pub fn run() {
             }
         }
         tauri::RunEvent::ExitRequested { api, code, .. } => {
-            // 仅在系统发起退出（例如 macOS Dock 右键退出）且主窗口仍可见时拦截，
-            // 交给前端走统一未保存提示；前端确认后调用 quit_app() -> app.exit(0) (code=Some(0)) 正常退出。
-            if code.is_none() {
+            // 仅在系统发起退出（例如 macOS Dock 右键退出）且尚未确认退出、主窗口仍可见时拦截，
+            // 交给前端走统一未保存提示；前端确认后调用 quit_app() 或 window_action("destroy") 置位 ALLOW_EXIT 正常退出。
+            if code.is_none() && !ALLOW_EXIT.load(Ordering::Acquire) {
                 if let Some(window) = app_handle.get_webview_window("main") {
                     if window.is_visible().unwrap_or(false) {
                         api.prevent_exit();

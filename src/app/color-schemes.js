@@ -137,7 +137,7 @@ export function getScheme(id) {
  * 保存配色。colors 为 [{hex, r, g, b}] 或 hex 字符串数组。
  * 返回 { ok, scheme?, error? }；不合法时拒绝写入。
  */
-export function saveScheme(name, colors, params) {
+export function saveScheme(name, colors, params, opts = null) {
   const trimmed = String(name == null ? '' : name).trim();
   if (!trimmed) return { ok: false, error: '请填写配色名称' };
 
@@ -155,10 +155,21 @@ export function saveScheme(name, colors, params) {
   const all = readAll();
   if (all.some((s) => s.name === trimmed)) return { ok: false, error: '同名配色已存在，请换一个名称' };
 
+  const tone = opts && (opts.tone === 'light' || opts.tone === 'dark') ? opts.tone : null;
+  const roles = opts && opts.roles && typeof opts.roles === 'object'
+    ? {
+        bg: opts.roles.bg || null,
+        fg: opts.roles.fg || null,
+        accent: opts.roles.accent || null,
+      }
+    : null;
+
   const scheme = {
     id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: trimmed,
     colors: clean,
+    tone,
+    roles,
     params: params ? JSON.parse(JSON.stringify(params)) : null, // 保存时绑定当前主题外观参数
     createdAt: Date.now(),
   };
@@ -197,6 +208,8 @@ export function exportScheme(id) {
     type: 'color-scheme',
     version: 1,
     name: scheme.name,
+    tone: scheme.tone || null,
+    roles: scheme.roles || null,
     colors: scheme.colors,
     params: scheme.params || null,
     exportedAt: new Date().toISOString(),

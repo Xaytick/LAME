@@ -3,7 +3,7 @@ import { prefs, savePrefs, resetPrefs } from './store.js';
 import * as ipc from './ipc.js';
 import { getModels, addModel, removeModel, syncModelsFromConfig, onModelsChange } from './model-list.js';
 import { parseColors, listSchemes, saveScheme, deleteScheme, getScheme, renameScheme, exportScheme } from './color-schemes.js';
-import { PRESETS, CANVASES, getPreset, tokensFromColors, resolveParams, defaultParams, luminance } from './theme-presets.js';
+import { PRESETS, CANVASES, getPreset, tokensFromColors, resolveParams, defaultParams, luminance, parseAiThemeResponse } from './theme-presets.js';
 import { loadAndCompressImage } from './image-tools.js';
 import { locale, setLocale, t as tr } from './i18n.js';
 import { promptDialog, toast } from './ui.js';
@@ -333,7 +333,17 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
         try { cfg = await ipc.aiConfigGet() || {}; } catch (_) {}
         const base = Math.max(1024, Number(cfg.max_tokens) || 0);
         const messages = [
-          { role: 'system', content: '你是专业配色设计师。根据用户描述生成一组美观、和谐、有设计感的配色。直接输出结果，不要输出思考过程、推理内容或任何分析。只输出颜色本身，每行一个 hex 值（#RRGGBB），输出 5 到 8 个颜色，不要任何解释、编号、标题、markdown 或多余文字。第一行是主色，其余为辅助色，彼此协调。' },
+          {
+            role: 'system',
+            content:
+              '你是专业编辑器主题配色设计师。请仔细分析用户描述中的每一个要求，特别是明暗基调（浅色/深色背景）、背景色调、文字色、主强调色和辅助语法色。' +
+              '严格只输出一个合法 JSON 对象，不要输出思考过程、Markdown 代码块围栏或任何解释文字。格式如下：\n' +
+              '{"tone":"light或dark","bg":"#RRGGBB","fg":"#RRGGBB","accent":"#RRGGBB","palette":["#RRGGBB","#RRGGBB","#RRGGBB","#RRGGBB"]}\n' +
+              '硬性要求：\n' +
+              '1. 若用户提到浅色/白底/亮色/日间/米白/纸感等，tone 必须为 "light"，bg 必须是高亮度浅色背景（亮度 >= 210），fg 必须是深色高对比文字（对比度 >= 7:1）。\n' +
+              '2. 若用户提到深色/暗色/黑底/夜间/暗黑等，tone 必须为 "dark"，bg 必须是低亮度深色背景（亮度 <= 42），fg 必须是浅色高对比文字（对比度 >= 7:1）。\n' +
+              '3. accent 为主强调色（用于标题/链接/按钮），palette 为 4-6 个和谐的辅助语法高亮色，均需在 bg 上清晰可读且贴合用户描述的色系。',
+          },
           { role: 'user', content: prompt },
         ];
         let res = null;
@@ -351,15 +361,19 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
         if (!res) throw lastErr || new Error(tr('set.aiNoContent'));
         const content = String((res && res.content) || '').trim();
         if (!content) throw new Error(tr('set.aiNoContent'));
-        const hexes = content.match(/#[\da-fA-F]{6}\b|#[\da-fA-F]{3}\b/g);
-        const result = parseColors(hexes ? hexes.join('\n') : content);
+        const aiTheme = parseAiThemeResponse(content, prompt);
+        if (!aiTheme || !aiTheme.colors.length) throw new Error(tr('set.aiBadColors'));
+        pendingTone = aiTheme.tone;
+        pendingRoles = aiTheme.roles;
+        const result = parseColors(aiTheme.colors.join('\n'));
         if (!result.colors.length) throw new Error(tr('set.aiBadColors'));
         input.value = result.colors.map((c) => c.hex).join('\n');
         renderPreview(result);
         // 把用户的风格描述自动填入配色名（nameInput 上限 40 字符，JS 赋值不受 maxLength 约束，需手动截断）
         nameInput.value = prompt.slice(0, nameInput.maxLength || 40);
         aiMsg.className = 'cs-save-msg ok';
-        aiMsg.textContent = tr('set.aiColorsDone', { n: result.colors.length });
+        const toneLabel = pendingTone === 'light' ? tr('set.toneLight') : tr('set.toneDark');
+        aiMsg.textContent = `${toneLabel} · ${tr('set.aiColorsDone', { n: result.colors.length })}`;
         input.scrollIntoView({ block: 'nearest' });
       } catch (e) {
         aiMsg.className = 'cs-save-msg err';
@@ -406,11 +420,57 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     wrap.appendChild(preview);
 
     let parsed = [];
+    let pendingTone = null;
+    let pendingRoles = null;
     const renderPreview = (result) => {
       parsed = result ? result.colors : [];
       preview.innerHTML = '';
       if (!result) return;
       if (result.colors.length) {
+        const effectiveTone = pendingTone || (pendingRoles && pendingRoles.bg
+          ? (luminance(pendingRoles.bg) < 128 ? 'dark' : 'light')
+          : (luminance(result.colors[0].hex) < 128 ? 'dark' : 'light'));
+        const previewTokens = tokensFromColors(result.colors, effectiveTone, pendingRoles);
+
+        // 实时主题小卡片 + 浅色/深色一键切换
+        if (previewTokens) {
+          const topBar = document.createElement('div');
+          topBar.className = 'cs-preview-head';
+          const card = document.createElement('div');
+          card.className = 'cs-theme-preview';
+          card.style.background = previewTokens['--ed-bg'];
+          card.style.borderColor = previewTokens['--ed-border'];
+          card.style.color = previewTokens['--ed-fg'];
+          const h = document.createElement('span');
+          h.className = 'cs-tp-title';
+          h.style.color = previewTokens['--ed-accent'];
+          h.textContent = '# ' + tr('set.aiThemePreviewSample');
+          const bodySpan = document.createElement('span');
+          bodySpan.className = 'cs-tp-body';
+          bodySpan.textContent = `bg ${previewTokens['--ed-bg']}`;
+          bodySpan.style.color = previewTokens['--ed-fg-muted'];
+          card.append(h, bodySpan);
+
+          const toneSeg = segmented(
+            [
+              { label: tr('set.toneLight'), value: 'light' },
+              { label: tr('set.toneDark'), value: 'dark' },
+            ],
+            effectiveTone,
+            (nextTone) => {
+              pendingTone = nextTone;
+              // 手动切换明暗时清空不匹配的旧 bg/fg，交由 tokensFromColors 按新明暗派生
+              if (pendingRoles) {
+                pendingRoles = { bg: null, fg: null, accent: pendingRoles.accent || null };
+              }
+              renderPreview({ colors: parsed, errors: result.errors || [], total: result.total || parsed.length });
+            },
+            { small: true }
+          );
+          topBar.append(card, toneSeg);
+          preview.appendChild(topBar);
+        }
+
         const list = document.createElement('div');
         list.className = 'cs-swatches';
         result.colors.forEach((c) => {
@@ -447,11 +507,18 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       saveRow.style.display = parsed.length ? '' : 'none';
     };
 
-    parseBtn.addEventListener('click', () => renderPreview(parseColors(input.value)));
+    const parseManual = () => {
+      pendingRoles = null;
+      renderPreview(parseColors(input.value));
+    };
+    parseBtn.addEventListener('click', parseManual);
     input.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); renderPreview(parseColors(input.value)); }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); parseManual(); }
     });
-    input.addEventListener('input', () => renderPreview(null));
+    input.addEventListener('input', () => {
+      pendingRoles = null;
+      renderPreview(null);
+    });
 
     // 3) 命名保存（存为新的自定义主题，绑定当前外观参数）
     const saveRow = document.createElement('div');
@@ -472,7 +539,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     saveBtn.addEventListener('click', () => {
       saveMsg.textContent = '';
       const params = resolveParams(prefs.theme, prefs.theme.active);
-      const res = saveScheme(nameInput.value, parsed, params);
+      const finalTone = pendingTone || (pendingRoles && pendingRoles.bg
+        ? (luminance(pendingRoles.bg) < 128 ? 'dark' : 'light')
+        : (parsed[0] && luminance(parsed[0].hex) < 128 ? 'dark' : 'light'));
+      const res = saveScheme(nameInput.value, parsed, params, { tone: finalTone, roles: pendingRoles });
       if (!res.ok) {
         saveMsg.className = 'cs-save-msg err';
         saveMsg.textContent = res.error;
@@ -520,8 +590,10 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     const customs = listSchemes()
       .filter((sc) => sc.colors && sc.colors.length)
       .map((sc) => {
-        const tokens = tokensFromColors(sc.colors, sc.tone) || {};
-        const tone = sc.tone || (luminance(sc.colors[0].hex) < 128 ? 'dark' : 'light');
+        const tone = sc.tone || (sc.roles && sc.roles.bg
+          ? (luminance(sc.roles.bg) < 128 ? 'dark' : 'light')
+          : (luminance(sc.colors[0].hex) < 128 ? 'dark' : 'light'));
+        const tokens = tokensFromColors(sc.colors, tone, sc.roles) || {};
         return {
           id: sc.id, name: sc.name, desc: tr('set.customTheme'), tokens, tone, custom: true,
         };

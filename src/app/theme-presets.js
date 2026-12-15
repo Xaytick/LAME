@@ -161,11 +161,197 @@ export function luminance(hex) {
   return 0.299 * r + 0.587 * g + 0.114 * b;
 }
 
+/** WCAG 2.1 相对亮度（0..1）与对比度（1..21）。 */
+function relLuminance(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const chan = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b);
+}
+
+export function contrastRatio(hexA, hexB) {
+  const l1 = relLuminance(hexA);
+  const l2 = relLuminance(hexB);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function normalizeHexColor(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  const m6 = s.match(/^#?([0-9a-f]{6})$/i);
+  if (m6) return '#' + m6[1].toUpperCase();
+  const m3 = s.match(/^#?([0-9a-f]{3})$/i);
+  if (m3) return '#' + m3[1].split('').map((c) => c + c).join('').toUpperCase();
+  return null;
+}
+
 /**
- * 从一组自定义颜色派生完整 --ed-* token，使自定义配色能像内置预设一样
- * 驱动整个界面。取第一个颜色为主色，其余依次作为语法高亮色；明暗由
- * 第一个颜色的相对亮度自动判断（可在调用处覆盖 tone）。
+ * 从用户自然语言提示词中识别显式的浅色/深色主题意图。
+ * 优先识别明确修饰“背景/底色/画布”的短语（避免“浅色背景，深蓝点缀”被“深蓝”误判）。
+ * 返回 'light' | 'dark' | null。
  */
+export function detectPromptTone(prompt) {
+  const s = String(prompt || '').trim();
+  if (!s) return null;
+
+  // 1) 优先匹配明确指代背景/底色/画布的明暗描述
+  const lightBgZh = /(?:浅色|亮色|白色|纯白|暖白|米白|米黄|奶白|象牙白|淡色|淡灰|浅灰|淡绿|淡蓝|淡粉|纸质|纸张|宣纸|羊皮纸|白|浅|亮|淡)[\s\u4e00-\u9fa5]{0,4}(?:背景|底色|画布|底)|(?:背景|底色|画布)(?:颜色)?[\s为是偏用成设改要]{0,4}(?:偏)?(?:浅|亮|白|淡|米|暖白|纸)/;
+  const darkBgZh = /(?:深色|暗色|黑色|纯黑|炭黑|墨黑|深灰|暗黑|玄黑|午夜|黑|深|暗)[\s\u4e00-\u9fa5]{0,4}(?:背景|底色|画布|底)|(?:背景|底色|画布)(?:颜色)?[\s为是偏用成设改要]{0,4}(?:偏)?(?:深|暗|黑|夜)/;
+  const lightBgEn = /\b(?:light|white|bright|ivory|cream|paper|pale|off-white|snow)\b[\w\s-]{0,16}\b(?:bg|background|canvas|surface|base|backdrop)\b|\b(?:bg|background|canvas|surface)\b[\w\s-]{0,12}\b(?:light|white|bright|ivory|cream|paper|pale)\b/i;
+  const darkBgEn = /\b(?:dark|black|night|charcoal|obsidian|midnight|ebony)\b[\w\s-]{0,16}\b(?:bg|background|canvas|surface|base|backdrop)\b|\b(?:bg|background|canvas|surface)\b[\w\s-]{0,12}\b(?:dark|black|charcoal|obsidian|midnight)\b/i;
+
+  const isLightBg = lightBgZh.test(s) || lightBgEn.test(s);
+  const isDarkBg = darkBgZh.test(s) || darkBgEn.test(s);
+  if (isLightBg && !isDarkBg) return 'light';
+  if (isDarkBg && !isLightBg) return 'dark';
+
+  // 2) 次优匹配整体主题基调词
+  const lightTheme = /(?:浅色|亮色|日间|白天|护眼浅|纸感|宣纸|素雅白|极简白)|\b(?:light\s*(?:theme|mode|ui|palette)|day\s*mode)\b/i;
+  const darkTheme = /(?:深色|暗色|夜间|暗黑|黑夜|赛博朋克|暗夜)|\b(?:dark\s*(?:theme|mode|ui|palette)|night\s*mode|cyberpunk)\b/i;
+  const isLight = lightTheme.test(s);
+  const isDark = darkTheme.test(s);
+  if (isLight && !isDark) return 'light';
+  if (isDark && !isLight) return 'dark';
+  return null;
+}
+
+/** 校正背景色使其严格符合目标明暗基调，同时尽量保留用户要求的色相与氛围。 */
+function ensureSurfaceForTone(rawBg, accentHex, dark) {
+  const bg = normalizeHexColor(rawBg);
+  if (!dark) {
+    if (!bg) return mixHex('#FFFFFF', accentHex, 0.055);
+    const lum = luminance(bg);
+    if (lum >= 195) return bg;
+    if (lum >= 140) return mixHex('#FFFFFF', bg, 0.28);
+    // AI 忽略浅色要求返回了深背景：保留其极淡色相，强制转为浅色背景
+    return mixHex('#FFFFFF', bg, 0.07);
+  }
+  if (!bg) return mixHex('#0A0C10', accentHex, 0.12);
+  const lum = luminance(bg);
+  if (lum <= 66) return bg;
+  if (lum <= 120) return mixHex('#0B0D12', bg, 0.36);
+  // AI 忽略深色要求返回了亮背景：强制转为深色背景
+  return mixHex('#0B0D12', bg, 0.10);
+}
+
+/** 校正正文文字色使其在目标背景上满足 WCAG >= 5.5 对比度。 */
+function ensureInkContrast(rawFg, bgHex, dark, accentHex) {
+  const fg = normalizeHexColor(rawFg);
+  if (fg && contrastRatio(bgHex, fg) >= 5.5) return fg;
+  const fallback = dark ? mixHex('#E8ECF2', accentHex, 0.05) : mixHex('#1E2430', accentHex, 0.05);
+  if (fg) {
+    const nudged = mixHex(fg, dark ? '#F2F5FA' : '#141820', 0.65);
+    if (contrastRatio(bgHex, nudged) >= 5.5) return nudged;
+  }
+  return fallback;
+}
+
+/**
+ * 解析 AI 生成主题的回复（优先结构化 JSON，兼容旧版纯 hex 列表），
+ * 并用 detectPromptTone 强约束用户明确指定的浅色/深色背景需求。
+ */
+export function parseAiThemeResponse(content, prompt = '') {
+  const text = String(content || '').trim();
+  const promptTone = detectPromptTone(prompt);
+
+  let parsedObj = null;
+  // 尝试剥离 markdown 代码块或前后杂文，提取 JSON 对象
+  const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const candidate = JSON.parse(stripped.slice(firstBrace, lastBrace + 1));
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsedObj = candidate;
+      }
+    } catch (_) {}
+  }
+
+  let tone = promptTone;
+  let bg = null;
+  let fg = null;
+  let accent = null;
+  const palette = [];
+
+  if (parsedObj) {
+    const rawTone = String(parsedObj.tone || parsedObj.mode || '').toLowerCase().trim();
+    if (!tone && (rawTone === 'light' || rawTone === 'dark')) {
+      tone = rawTone;
+    }
+    bg = normalizeHexColor(parsedObj.bg || parsedObj.background);
+    fg = normalizeHexColor(parsedObj.fg || parsedObj.foreground || parsedObj.text);
+    accent = normalizeHexColor(parsedObj.accent || parsedObj.primary);
+    const arr = Array.isArray(parsedObj.palette)
+      ? parsedObj.palette
+      : (Array.isArray(parsedObj.colors) ? parsedObj.colors : []);
+    for (const item of arr) {
+      const h = normalizeHexColor(typeof item === 'string' ? item : item && item.hex);
+      if (h) palette.push(h);
+    }
+  } else {
+    // 兼容旧格式：逐行提取 hex
+    const hexes = text.match(/#[\da-fA-F]{6}\b|#[\da-fA-F]{3}\b/g) || [];
+    for (const raw of hexes) {
+      const h = normalizeHexColor(raw);
+      if (h) palette.push(h);
+    }
+  }
+
+  // 去重构建颜色清单：确保主强调色 accent 在 colors[0]
+  const unique = [];
+  const pushUnique = (h) => {
+    if (h && !unique.includes(h)) unique.push(h);
+  };
+  if (accent) pushUnique(accent);
+  for (const h of palette) pushUnique(h);
+
+  // 若旧格式把极亮/极暗背景放进了第 0 项，尝试识别分离
+  if (!parsedObj && unique.length >= 2) {
+    const firstLum = luminance(unique[0]);
+    if (promptTone === 'light' && firstLum >= 205) {
+      bg = unique.shift();
+    } else if (promptTone === 'dark' && firstLum <= 55) {
+      bg = unique.shift();
+    }
+  }
+
+  if (!unique.length && bg) unique.push(bg);
+  if (!unique.length) return null;
+
+  accent = accent || unique[0];
+  if (!tone) {
+    if (bg) tone = luminance(bg) < 128 ? 'dark' : 'light';
+    else tone = luminance(accent) < 128 ? 'dark' : 'light';
+  }
+
+  const dark = tone === 'dark';
+  const safeBg = ensureSurfaceForTone(bg, accent, dark);
+  const safeFg = ensureInkContrast(fg, safeBg, dark, accent);
+  const safeAccent = readable(accent, dark);
+
+  // 合并成供色板编辑框展示的 5-8 个强调/语法色（不含纯底色，以免旧色板逻辑混淆）
+  const colors = [safeAccent];
+  for (const h of unique) {
+    if (h !== safeBg && h !== safeFg && !colors.includes(h)) colors.push(h);
+  }
+  if (colors.length < 2 && unique.length) {
+    for (const h of unique) {
+      if (!colors.includes(h)) colors.push(h);
+    }
+  }
+
+  return {
+    tone,
+    roles: { bg: safeBg, fg: safeFg, accent: safeAccent },
+    colors: colors.slice(0, 8),
+  };
+}
+
 /**
  * 把颜色校正到当前主题的可读范围：深色主题下提亮过暗色，浅色主题下压暗过亮色，
  * 避免生成的颜色用作正文/标题/语法色时糊在同色背景里。
@@ -177,26 +363,31 @@ function readable(hex, dark) {
   return hex;
 }
 
-export function tokensFromColors(colors, tone) {
+export function tokensFromColors(colors, tone, roles = null) {
   const list = (colors || []).map((c) => (typeof c === 'string' ? c : c && c.hex)).filter(Boolean);
   if (!list.length) return null;
   const hex = (i, fb) => (list[i] || fb).toUpperCase();
-  const accent = hex(0, '#5C92F7');
-  const dark = tone ? tone === 'dark' : luminance(accent) < 128;
+  const rawAccent = normalizeHexColor(roles && roles.accent) || hex(0, '#5C92F7');
+  const dark = tone
+    ? tone === 'dark'
+    : (roles && roles.bg ? luminance(roles.bg) < 128 : luminance(rawAccent) < 128);
+  const accent = readable(rawAccent, dark);
 
-  // 让主色「染」到整个色板：画布/面板/边框都从主色派生，
-  // 而不是写死中性灰，这样生成的配色会体现在标题栏、侧栏、状态栏等全部组件上。
-  const deep = dark ? '#080A0C' : '#FFFFFF';   // 极暗/极亮基底
-  const ink = dark ? '#E8ECF2' : '#202634';    // 正文色基底
-  const bg = mixHex(deep, accent, dark ? 0.13 : 0.055);
-  const fg = mixHex(ink, accent, dark ? 0.05 : 0.04);
-  const border = mixHex(bg, accent, dark ? 0.22 : 0.18);
+  // 若提供显式 roles.bg / roles.fg（来自 AI 结构化解析），严格按用户请求的明暗基调与色相生成，
+  // 并兜底校验对比度；否则沿用主色轻染画布的派生方案。
+  const bg = roles && roles.bg
+    ? ensureSurfaceForTone(roles.bg, accent, dark)
+    : mixHex(dark ? '#080A0C' : '#FFFFFF', accent, dark ? 0.13 : 0.055);
+  const fg = roles && roles.fg
+    ? ensureInkContrast(roles.fg, bg, dark, accent)
+    : mixHex(dark ? '#E8ECF2' : '#202634', accent, dark ? 0.05 : 0.04);
+  const border = mixHex(bg, dark ? '#FFFFFF' : '#000000', dark ? 0.14 : 0.11);
   const quoteBg = mixHex(bg, accent, dark ? 0.10 : 0.055);
-  const codeBg = mixHex(bg, accent, dark ? 0.13 : 0.07);
+  const codeBg = mixHex(bg, dark ? '#FFFFFF' : '#000000', dark ? 0.06 : 0.04);
   const codeBorder = mixHex(border, accent, 0.14);
 
-  const muted = mixHex(fg, accent, dark ? 0.26 : 0.24);
-  const faint = mixHex(fg, accent, dark ? 0.44 : 0.42);
+  const muted = mixHex(fg, bg, dark ? 0.32 : 0.34);
+  const faint = mixHex(fg, bg, dark ? 0.54 : 0.56);
 
   // 取色：按序使用生成颜色，做可读性校正；不足时回落到主色派生。
   // 颜色数量多于槽位时按序取用，少于槽位时循环复用（mod），让每个生成色都尽量出现。

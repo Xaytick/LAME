@@ -202,12 +202,15 @@ function resolveActiveTheme() {
   if (preset) return { id, tokens: preset.tokens, tone: preset.tone };
   const scheme = getScheme(id);
   if (scheme && scheme.colors && scheme.colors.length) {
-    const tokens = tokensFromColors(scheme.colors);
+    const inferredTone = scheme.tone || (scheme.roles && scheme.roles.bg
+      ? (luminance(scheme.roles.bg) < 128 ? 'dark' : 'light')
+      : (luminance(scheme.colors[0].hex) < 128 ? 'dark' : 'light'));
+    const tokens = tokensFromColors(scheme.colors, inferredTone, scheme.roles);
     if (tokens) {
       return {
         id,
         tokens,
-        tone: scheme.tone || (luminance(scheme.colors[0].hex) < 128 ? 'dark' : 'light'),
+        tone: inferredTone,
       };
     }
   }
@@ -903,16 +906,23 @@ async function requestAppExit({ quit = false } = {}) {
   state.closeInProgress = true;
   try {
     const decision = await confirmUnsavedTabs(state.tabs);
-    if (decision !== 'proceed') return false;
+    if (decision !== 'proceed') {
+      state.allowWindowClose = false;
+      return false;
+    }
     flushSessionNow();
     state.allowWindowClose = true;
     if (quit) {
       await ipc.quitApp().catch(() => {});
     } else {
       try {
-        await ipc.getCurrentWindow().destroy();
+        await ipc.windowAction('destroy');
       } catch (_) {
-        await ipc.windowAction('close').catch(() => {});
+        try {
+          await ipc.getCurrentWindow().destroy();
+        } catch (__) {
+          await ipc.quitApp().catch(() => {});
+        }
       }
     }
     return true;
