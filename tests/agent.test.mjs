@@ -67,10 +67,34 @@ const {
 } = ctxModule.exports;
 
 // chat.js 纯函数（单气泡流式 rAF 合并节流器 + 实时管线阶段映射）
+const chatSubCache = new Map();
+function loadChatSub(relFromApp) {
+  const full = path.join(root, 'src/app', relFromApp);
+  if (chatSubCache.has(full)) return chatSubCache.get(full);
+  const subSrc = fs.readFileSync(full, 'utf8');
+  const subBuilt = esbuild.transformSync(subSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+  const subMod = { exports: {} };
+  chatSubCache.set(full, subMod.exports);
+  new Function('module', 'exports', 'require', subBuilt.code)(subMod, subMod.exports, (id) => {
+    if (id.startsWith('./')) {
+      const nextRel = path.relative(path.join(root, 'src/app'), path.resolve(path.dirname(full), id));
+      if (nextRel.startsWith('chat/')) return loadChatSub(nextRel);
+    }
+    if (id === './citations.js' || id === '../citations.js') return citeModule.exports;
+    if (id === './agent.js' || id === '../agent.js') return module_.exports;
+    if (id === './token-budget.js' || id === '../token-budget.js') return tokenModule.exports;
+    if (id === './context-builder.js' || id === '../context-builder.js') return ctxModule.exports;
+    if (id === './i18n.js' || id === '../i18n.js') return { t: (k) => k };
+    return {};
+  });
+  chatSubCache.set(full, subMod.exports);
+  return subMod.exports;
+}
 const chatSrc = fs.readFileSync(path.join(root, 'src/app/chat.js'), 'utf8');
 const chatBuilt = await esbuild.transform(chatSrc, { loader: 'js', format: 'cjs', platform: 'node' });
 const chatModule = { exports: {} };
 new Function('module', 'exports', 'require', chatBuilt.code)(chatModule, chatModule.exports, (id) => {
+  if (id.startsWith('./chat/')) return loadChatSub(id.slice(2));
   if (id === './citations.js') return citeModule.exports;
   if (id === './agent.js') return module_.exports;
   if (id === './token-budget.js') return tokenModule.exports;

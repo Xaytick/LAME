@@ -50,6 +50,7 @@ async function main() {
   const appOut = path.join(lib, 'app-bundle.js');
   const mermaidOut = path.join(lib, 'mermaid-bundle.js');
   const html2canvasOut = path.join(lib, 'html2canvas-bundle.js');
+  const stylesOut = path.join(lib, 'styles.css');
 
   await Promise.all([
     // 1) unified 渲染管线（单一真相源 src/unified-renderer.js → 全局 UnifiedRenderer）
@@ -96,6 +97,18 @@ async function main() {
       },
       outfile: html2canvasOut,
     }),
+
+    // 2d) 应用样式表（src/styles/index.css 展平打包为单文件，无 @import 残留）
+    build({
+      entryPoints: [path.join(src, 'styles/index.css')],
+      outfile: stylesOut,
+      bundle: true,
+      minify,
+      sourcemap,
+      legalComments: 'none',
+      external: ['*.woff2', '*.woff', '*.ttf'],
+      logLevel: 'warning',
+    }),
   ]);
 
   console.log(`✓ lib/unified-bundle.js (${await fmtSize(unifiedOut)})`);
@@ -103,6 +116,7 @@ async function main() {
   console.log(`✓ lib/app-bundle.js (${await fmtSize(appOut)})`);
   console.log(`✓ lib/mermaid-bundle.js [lazy] (${await fmtSize(mermaidOut)})`);
   console.log(`✓ lib/html2canvas-bundle.js [lazy] (${await fmtSize(html2canvasOut)})`);
+  console.log(`✓ lib/styles.css (${await fmtSize(stylesOut)})`);
 
   // 3) KaTeX（js + 样式 + 字体目录）
   const katex = path.join(nm, 'katex/dist');

@@ -437,7 +437,7 @@ export async function buildStandaloneHTML({ previewEl, title = 'Document', markd
     const hasMath = !!article.querySelector('.katex, .katex-display, .math-display');
     const hasCode = !!article.querySelector('pre > code');
     const [base, katex, hljs] = await Promise.all([
-      fetchText('styles.css'),
+      fetchText('lib/styles.css'),
       hasMath ? katexCss() : Promise.resolve(''),
       hasCode ? hljsCss(mode) : Promise.resolve(''),
     ]);

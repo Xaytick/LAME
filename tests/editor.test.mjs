@@ -123,10 +123,29 @@ const previewEditorMod = loadCjsSync('src/app/preview-editor.js', (id) => {
   throw new Error('unexpected require in preview-editor: ' + id);
 });
 
+const editorSubCache = new Map();
+function loadEditorSub(relFromRoot) {
+  if (editorSubCache.has(relFromRoot)) return editorSubCache.get(relFromRoot);
+  const dir = path.dirname(relFromRoot);
+  const mod = loadCjsSync(relFromRoot, (id) => {
+    if (id.startsWith('./') || id.startsWith('../')) {
+      const nextRel = path.posix.normalize(path.posix.join(dir, id));
+      if (nextRel === 'src/app/preview-editor.js') return previewEditorMod;
+      if (nextRel === 'src/app/ipc.js') return {};
+      if (nextRel === 'src/app/i18n.js') return i18nZhMac;
+      if (nextRel.startsWith('src/app/editor/')) return loadEditorSub(nextRel);
+    }
+    throw new Error(`unexpected require in ${relFromRoot}: ${id}`);
+  });
+  editorSubCache.set(relFromRoot, mod);
+  return mod;
+}
+
 const editor6Mod = loadCjsSync('src/app/editor6.js', (id) => {
   if (id === './preview-editor.js') return previewEditorMod;
   if (id === './ipc.js') return {};
   if (id === './i18n.js') return i18nZhMac;
+  if (id.startsWith('./editor/')) return loadEditorSub(path.posix.join('src/app', id.slice(2)));
   throw new Error('unexpected require in editor6: ' + id);
 });
 
@@ -786,24 +805,35 @@ test('i18n adapts shortcuts on Win/Linux and has 100% zh/en key & placeholder pa
     );
   }
 
-  // Every direct tr('...') across ALL src/app/*.js and every data-i18n="..." in src/index.html must exist
+  // Every direct tr('...') across ALL src/app/**/*.js and every data-i18n="..." in src/index.html must exist
   const requiredKeys = new Set();
   const appDir = path.join(root, 'src/app');
-  for (const fname of fs.readdirSync(appDir)) {
-    if (!fname.endsWith('.js')) continue;
-    const text = fs.readFileSync(path.join(appDir, fname), 'utf8');
+  const collectJsFiles = (dir, prefix = '') => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...collectJsFiles(full, rel));
+      else if (ent.name.endsWith('.js')) out.push({ rel, full });
+    }
+    return out;
+  };
+  const allAppJs = collectJsFiles(appDir);
+  for (const { full } of allAppJs) {
+    const text = fs.readFileSync(full, 'utf8');
     for (const m of text.matchAll(/\btr\(\s*['"]([a-zA-Z0-9_.-]+)['"]/g)) {
       requiredKeys.add(m[1]);
     }
   }
-  // Every trOr('...') in Plan B touched files must also exist in both zh & en
+  // Every trOr('...') in Plan B touched files (including split editor/ & main/ submodules) must also exist in both zh & en
   const planBFiles = [
     'editor6.js', 'preview-editor.js', 'selection-toolbar.js', 'main.js',
     'preview.js', 'exporters.js', 'tabs.js', 'tree.js', 'quickopen.js',
     'search.js', 'history-panel.js', 'diff-view.js', 'ui.js', 'ipc.js',
   ];
-  for (const fname of planBFiles) {
-    const text = fs.readFileSync(path.join(appDir, fname), 'utf8');
+  for (const { rel, full } of allAppJs) {
+    if (!planBFiles.includes(rel) && !rel.startsWith('editor/') && !rel.startsWith('main/')) continue;
+    const text = fs.readFileSync(full, 'utf8');
     for (const m of text.matchAll(/\btrOr\(\s*['"]([a-zA-Z0-9_.-]+)['"]/g)) {
       requiredKeys.add(m[1]);
     }
@@ -829,8 +859,24 @@ test('i18n adapts shortcuts on Win/Linux and has 100% zh/en key & placeholder pa
   assert.deepEqual(missing, [], `required i18n keys missing from zh/en DICT: ${missing.join(', ')}`);
 });
 
-test('styles.css includes all Plan B selectors, has balanced braces, and removes Mermaid SVG width distortion', () => {
-  const css = fs.readFileSync(path.join(root, 'src/styles.css'), 'utf8');
+test('modular src/styles/*.css and bundled src/lib/styles.css include all Plan B selectors with balanced braces', () => {
+  const stylesDir = path.join(root, 'src/styles');
+  const styleFiles = fs.readdirSync(stylesDir)
+    .filter((f) => f.endsWith('.css') && f !== 'index.css')
+    .sort();
+  assert.ok(styleFiles.length >= 6, 'expected modular CSS files under src/styles/');
+  let css = '';
+  for (const fname of styleFiles) {
+    const part = fs.readFileSync(path.join(stylesDir, fname), 'utf8');
+    const partOpens = (part.match(/\{/g) || []).length;
+    const partCloses = (part.match(/\}/g) || []).length;
+    assert.equal(partOpens, partCloses, `unbalanced CSS braces in src/styles/${fname}: {=${partOpens} vs }=${partCloses}`);
+    css += '\n' + part;
+  }
+  const bundledCssPath = path.join(root, 'src/lib/styles.css');
+  assert.ok(fs.existsSync(bundledCssPath), 'src/lib/styles.css must be built by build.mjs');
+  const bundledCss = fs.readFileSync(bundledCssPath, 'utf8');
+  assert.ok(!/@import\b/.test(bundledCss), 'bundled src/lib/styles.css must have zero unresolved @import rules');
   const required = [
     ".markdown-body th[align='left']",
     ".markdown-body th[align='center']",
@@ -858,7 +904,7 @@ test('styles.css includes all Plan B selectors, has balanced braces, and removes
     '.zen-exit-btn',
   ];
   for (const sel of required) {
-    assert.ok(css.includes(sel), `missing CSS selector/rule in styles.css: ${sel}`);
+    assert.ok(css.includes(sel), `missing CSS selector/rule in src/styles/*.css: ${sel}`);
   }
   const opens = (css.match(/\{/g) || []).length;
   const closes = (css.match(/\}/g) || []).length;

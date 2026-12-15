@@ -61,8 +61,8 @@
 ## 下载与快速开始
 
 ### 直接下载
-前往 [Releases](https://github.com/Xaytick/LAME/releases) 下载对应平台最新压缩包：
-- **macOS (Apple Silicon)**：`LAME-vX.Y.Z-macos-arm64.zip`，解压后将 `LAME.app` 拖入应用程序即可
+前往 [Releases](https://github.com/Xaytick/LAME/releases) 下载对应平台最新安装包：
+- **macOS (Apple Silicon)**：`LAME-vX.Y.Z-macos-arm64.dmg`，双击打开后将 `LAME.app` 拖入应用程序即可（未公证安装包若首次提示「已损坏」或无法验证开发者，执行一次 `xattr -cr /Applications/LAME.app` 即可打开）
 - **Windows x64**：`LAME-vX.Y.Z-windows-x64-setup.exe`，标准 NSIS 安装包（支持中英文向导、桌面/开始菜单快捷方式、`.md` 文件关联与一键卸载，无需管理员权限）
 
 ### 本地开发与构建

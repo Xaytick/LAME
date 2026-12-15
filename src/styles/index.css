@@ -1,0 +1,10 @@
+/* Ordered CSS entry point — bundled flat into src/lib/styles.css by build.mjs */
+@import "./01-tokens-base.css";
+@import "./02-titlebar-tabs.css";
+@import "./03-sidebar-tree-search.css";
+@import "./04-workspace-editor.css";
+@import "./05-preview-statusbar.css";
+@import "./06-overlays-modals.css";
+@import "./07-chat-agent.css";
+@import "./08-knowledge-base.css";
+@import "./09-themes-livepreview-print.css";

@@ -849,7 +849,12 @@ test('i18n 中英文键与占位符完全对称（含 @agent-core 与 KB UX 全�
 });
 
 test('styles.css 包含全部 Agent 与 KB UX 样式、暗色适配、减弱动态效果且花括号配平', () => {
-  const css = fs.readFileSync(path.join(root, 'src/styles.css'), 'utf8');
+  const stylesDir = path.join(root, 'src/styles');
+  const css = fs.readdirSync(stylesDir)
+    .filter((f) => f.endsWith('.css') && f !== 'index.css')
+    .sort()
+    .map((f) => fs.readFileSync(path.join(stylesDir, f), 'utf8'))
+    .join('\n');
   const requiredSelectors = [
     '.chat-messages.is-busy .chat-msg-actions',
     '.chat-live-stage',

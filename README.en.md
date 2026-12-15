@@ -61,8 +61,8 @@ A lightweight, cross-platform, offline-first AI-assisted Markdown editor. Double
 ## Download & Getting Started
 
 ### Prebuilt Downloads
-Grab the latest package from [Releases](https://github.com/Xaytick/LAME/releases):
-- **macOS (Apple Silicon)**: `LAME-vX.Y.Z-macos-arm64.zip` — unzip and drag `LAME.app` to Applications
+Grab the latest installer from [Releases](https://github.com/Xaytick/LAME/releases):
+- **macOS (Apple Silicon)**: `LAME-vX.Y.Z-macos-arm64.dmg` — open and drag `LAME.app` to Applications (if macOS Gatekeeper warns on first launch due to no Apple notarization, run `xattr -cr /Applications/LAME.app` once)
 - **Windows x64**: `LAME-vX.Y.Z-windows-x64-setup.exe` — standard NSIS installer (Chinese/English wizard, Start Menu & desktop shortcuts, `.md` file association, per-user install with no admin prompt)
 
 ### Build from Source

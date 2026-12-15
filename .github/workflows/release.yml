@@ -122,7 +122,7 @@ jobs:
         run: |
           v="${{ needs.gate.outputs.version }}"
           ls -lh assets/dist/ windows-dist/
-          test -f "assets/dist/LAME-${v}-macos-arm64.zip"
+          test -f "assets/dist/LAME-${v}-macos-arm64.dmg"
           test -f "windows-dist/LAME-${v}-windows-x64-setup.exe"
 
       - name: Remove stale assets from this release
@@ -157,10 +157,13 @@ jobs:
             **LAME — Lightweight AI-assisted Markdown Editor**（Tauri v2 + CodeMirror 6 + 本地知识库）。
 
             **下载**
-            - **macOS (Apple Silicon)**：`LAME-${{ needs.gate.outputs.version }}-macos-arm64.zip`，解压后将 `LAME.app` 拖入应用程序即可。
+            - **macOS (Apple Silicon)**：`LAME-${{ needs.gate.outputs.version }}-macos-arm64.dmg`，双击打开后将 `LAME.app` 拖入「应用程序」文件夹即可。
             - **Windows x64**：`LAME-${{ needs.gate.outputs.version }}-windows-x64-setup.exe`，标准 NSIS 安装包（支持中英文向导、桌面/开始菜单快捷方式、`.md` 文件关联与卸载，无需管理员权限）。
 
-            两个平台均未签名，首次打开可能需要在系统安全提示中允许运行。
+            > **macOS 首次打开提示说明**：本安装包已做完整 ad-hoc 包签名，但暂未经过 Apple 付费开发者公证。若从浏览器下载后首次打开提示「已损坏」或「无法验证开发者」，请将 `LAME.app` 拖入应用程序后在终端执行一次：
+            > ```bash
+            > xattr -cr /Applications/LAME.app
+            > ```
           files: |
-            assets/dist/LAME-${{ needs.gate.outputs.version }}-macos-arm64.zip
+            assets/dist/LAME-${{ needs.gate.outputs.version }}-macos-arm64.dmg
             windows-dist/LAME-${{ needs.gate.outputs.version }}-windows-x64-setup.exe
