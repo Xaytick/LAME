@@ -302,9 +302,6 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     const aiTitle = document.createElement('div');
     aiTitle.className = 'cs-ai-title';
     aiTitle.textContent = tr('set.aiColors');
-    const aiHint = document.createElement('div');
-    aiHint.className = 'cs-hint';
-    aiHint.textContent = tr('set.aiColorsHint');
     const aiInput = document.createElement('input');
     aiInput.type = 'text';
     aiInput.className = 'cs-ai-input';
@@ -375,7 +372,6 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       if (e.key === 'Enter') { e.preventDefault(); aiBtn.click(); }
     });
     aiBox.appendChild(aiTitle);
-    aiBox.appendChild(aiHint);
     const aiRow = document.createElement('div');
     aiRow.className = 'cs-ai-row';
     aiRow.appendChild(aiInput);
@@ -865,6 +861,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     keyInput.type = 'password';
     keyInput.placeholder = tr('set.keyPlaceholder');
     keyInput.spellcheck = false;
+    keyInput.title = tr('set.keyDesc');
 
     // 联网搜索（Tavily）API Key：空白表示保持原 key 不变
     const searchKeyInput = document.createElement('input');
@@ -879,6 +876,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     embBaseInput.type = 'text';
     embBaseInput.placeholder = tr('set.embBaseUrlPlaceholder');
     embBaseInput.spellcheck = false;
+    embBaseInput.title = tr('set.embBaseUrlDesc');
     const embModelInput = document.createElement('input');
     embModelInput.type = 'text';
     embModelInput.placeholder = tr('set.embModelPlaceholder');
@@ -887,6 +885,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     embKeyInput.type = 'password';
     embKeyInput.placeholder = tr('set.embKeyPlaceholder');
     embKeyInput.spellcheck = false;
+    embKeyInput.title = tr('set.embKeyDesc');
 
     // 可选交叉重排（Rerank）：兼容 Cohere / SiliconFlow / Jina / BGE / vLLM / TEI /rerank
     const rerankToggle = toggle(false, () => {});
@@ -894,6 +893,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     rerankBaseInput.type = 'text';
     rerankBaseInput.placeholder = tr('set.rerankBaseUrlPlaceholder');
     rerankBaseInput.spellcheck = false;
+    rerankBaseInput.title = tr('set.rerankBaseUrlDesc');
     const rerankModelInput = document.createElement('input');
     rerankModelInput.type = 'text';
     rerankModelInput.placeholder = tr('set.rerankModelPlaceholder');
@@ -902,6 +902,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     rerankKeyInput.type = 'password';
     rerankKeyInput.placeholder = tr('set.rerankKeyPlaceholder');
     rerankKeyInput.spellcheck = false;
+    rerankKeyInput.title = tr('set.rerankKeyDesc');
 
     const saveBtn = document.createElement('button');
     saveBtn.className = 'btn';
@@ -1080,8 +1081,8 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     });
 
     wrap.appendChild(subhead(tr('set.aiGroupLlm')));
-    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileLlmDesc'), llmProfileBar.el));
-    wrap.appendChild(wideRow(tr('set.baseUrl'), tr('set.baseUrlDesc'), baseInput));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), '', llmProfileBar.el));
+    wrap.appendChild(wideRow(tr('set.baseUrl'), '', baseInput));
 
     // 已添加模型清单：点名称选用，点 × 删除
     const chips = document.createElement('div');
@@ -1100,9 +1101,9 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     addRow.appendChild(addBtn);
     addRow.appendChild(fetchBtn);
 
-    wrap.appendChild(wideRow(tr('set.model'), tr('set.modelDesc'), chips));
-    wrap.appendChild(wideRow(tr('set.addModelRow'), tr('set.addModelRowDesc'), addRow));
-    wrap.appendChild(wideRow('API Key', tr('set.keyDesc'), keyInput));
+    wrap.appendChild(wideRow(tr('set.model'), '', chips));
+    wrap.appendChild(wideRow(tr('set.addModelRow'), '', addRow));
+    wrap.appendChild(wideRow('API Key', '', keyInput));
     wrap.appendChild(wideRow(tr('set.searchKey'), tr('set.searchKeyDesc'), searchKeyInput));
     wrap.appendChild(
       wideRow(tr('set.extraBody'), tr('set.extraBodyDesc'), extraInput)
@@ -1111,17 +1112,17 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
 
     wrap.appendChild(subhead(tr('set.aiGroupEmbedding')));
     wrap.appendChild(wideRow(tr('set.embEnable'), tr('set.embEnableDesc'), embToggle));
-    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileEmbDesc'), embProfileBar.el));
-    wrap.appendChild(wideRow(tr('set.embBaseUrl'), tr('set.embBaseUrlDesc'), embBaseInput));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), '', embProfileBar.el));
+    wrap.appendChild(wideRow(tr('set.embBaseUrl'), '', embBaseInput));
     wrap.appendChild(wideRow(tr('set.embModel'), tr('set.embModelDesc'), embModelInput));
-    wrap.appendChild(wideRow(tr('set.embKey'), tr('set.embKeyDesc'), embKeyInput));
+    wrap.appendChild(wideRow(tr('set.embKey'), '', embKeyInput));
 
     wrap.appendChild(subhead(tr('set.aiGroupReranker')));
     wrap.appendChild(wideRow(tr('set.rerankEnable'), tr('set.rerankEnableDesc'), rerankToggle));
-    wrap.appendChild(wideRow(tr('set.profileSavedRow'), tr('set.profileRerankDesc'), rerankProfileBar.el));
-    wrap.appendChild(wideRow(tr('set.rerankBaseUrl'), tr('set.rerankBaseUrlDesc'), rerankBaseInput));
-    wrap.appendChild(wideRow(tr('set.rerankModel'), tr('set.rerankModelDesc'), rerankModelInput));
-    wrap.appendChild(wideRow(tr('set.rerankKey'), tr('set.rerankKeyDesc'), rerankKeyInput));
+    wrap.appendChild(wideRow(tr('set.profileSavedRow'), '', rerankProfileBar.el));
+    wrap.appendChild(wideRow(tr('set.rerankBaseUrl'), '', rerankBaseInput));
+    wrap.appendChild(wideRow(tr('set.rerankModel'), '', rerankModelInput));
+    wrap.appendChild(wideRow(tr('set.rerankKey'), '', rerankKeyInput));
     wrap.appendChild(result);
     wrap.appendChild(status);
 
@@ -1351,7 +1352,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     g1.appendChild(
       row(
         tr('set.splitDefault'),
-        tr('set.splitDefaultDesc'),
+        '',
         segmented(
           [
             { label: tr('set.horizontal'), value: 'h' },
@@ -1391,7 +1392,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     g3.appendChild(
       row(
         tr('set.language'),
-        tr('set.languageDesc'),
+        '',
         segmented(
           [{ label: tr('set.zh'), value: 'zh' }, { label: 'English', value: 'en' }],
           locale(),
@@ -1402,7 +1403,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     g3.appendChild(
       row(
         tr('set.lineWrap'),
-        tr('set.lineWrapDesc'),
+        '',
         toggle(prefs.lineWrap, (v) => {
           apply('lineWrap', v);
           document.getElementById('sb-wrap')?.classList.toggle('on', v);
@@ -1412,7 +1413,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     g3.appendChild(row(tr('set.lineNumbers'), '', toggle(prefs.lineNumbers, (v) => apply('lineNumbers', v))));
     g3.appendChild(row(
       trOr('set.showBreadcrumb', '显示文档路径栏'),
-      trOr('set.showBreadcrumbDesc', '在编辑区顶部显示相对路径与当前章节'),
+      '',
       toggle(prefs.showBreadcrumb !== false, (v) => apply('showBreadcrumb', v))
     ));
     g3.appendChild(row(
@@ -1426,7 +1427,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
       toggle(prefs.historyEnabled, (v) => apply('historyEnabled', v))
     ));
     g3.appendChild(
-      row(tr('set.autoPairs'), tr('set.autoPairsDesc'), toggle(prefs.autoPairs, (v) => apply('autoPairs', v)))
+      row(tr('set.autoPairs'), '', toggle(prefs.autoPairs, (v) => apply('autoPairs', v)))
     );
     g3.appendChild(
       row(
@@ -1435,7 +1436,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
         toggle(prefs.softBreaks, (v) => apply('softBreaks', v))
       )
     );
-    g3.appendChild(row(tr('set.spellcheck'), tr('set.spellcheckDesc'), toggle(prefs.spellcheck, (v) => apply('spellcheck', v))));
+    g3.appendChild(row(tr('set.spellcheck'), '', toggle(prefs.spellcheck, (v) => apply('spellcheck', v))));
     g3.appendChild(
       row(
         tr('set.typewriterMode'),
@@ -1446,7 +1447,7 @@ export function createSettings({ body, onApply, onClearKnowledge = null }) {
     g3.appendChild(
       row(
         tr('set.showHiddenFiles'),
-        tr('set.showHiddenFilesDesc'),
+        '',
         toggle(Boolean(prefs.showHiddenFiles), (v) => apply('showHiddenFiles', v))
       )
     );
