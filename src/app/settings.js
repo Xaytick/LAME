@@ -7,7 +7,7 @@ import { group, row, segmented, numberInput, toggle } from './settings/controls.
 import { buildAiSection } from './settings/ai.js';
 import { buildAppearance } from './settings/appearance.js';
 
-export function createSettings({ body, safety, onApply, onClearKnowledge = null, changeLocale = setLocale }) {
+export function createSettings({ body, safety, updater = null, onApply, onClearKnowledge = null, changeLocale = setLocale }) {
   let fonts = null; // 系统字体列表，首次打开时才枚举（要解析上百个字体文件头）
   let events, appearance;
   const report = error => toast(ipc.describeError(error), { error: true });
@@ -301,6 +301,52 @@ export function createSettings({ body, safety, onApply, onClearKnowledge = null,
 
     /* ---------------------------------------------------------- 关于 */
     const g4 = group(tr('set.aboutGroup'), 'about');
+    if (updater) {
+      const updState = updater.getState();
+      const verText = updState.currentVersion ? `v${updState.currentVersion}` : 'v0.9.0';
+      let desc = tr('upd.currentVersion', { v: verText });
+      if (updState.status === 'checking') desc = tr('upd.checking');
+      else if (updState.status === 'available' && updState.info?.latestVersion) {
+        desc = `${verText} → ${updState.info.tag || `v${updState.info.latestVersion}`}`;
+      } else if (updState.status === 'downloaded' && updState.info?.latestVersion) {
+        desc = tr('upd.readyTitle', { v: updState.info.tag || `v${updState.info.latestVersion}` });
+      } else if (updState.status === 'up-to-date') {
+        desc = tr('upd.upToDate', { v: updState.currentVersion || '0.9.0' });
+      }
+      const actions = document.createElement('div');
+      actions.className = 'set-update-actions';
+      const checkBtn = document.createElement('button');
+      checkBtn.type = 'button';
+      checkBtn.id = 'set-check-updates';
+      checkBtn.className = 'btn ghost';
+      const hasReady = updState.status === 'available' || updState.status === 'downloaded';
+      checkBtn.textContent = updState.status === 'checking'
+        ? tr('upd.checking')
+        : hasReady
+          ? tr('upd.viewBtn')
+          : tr('upd.checkBtn');
+      checkBtn.disabled = updState.status === 'checking' || updState.status === 'downloading';
+      checkBtn.addEventListener('click', async () => {
+        if (hasReady) {
+          updater.openModal();
+          return;
+        }
+        checkBtn.disabled = true;
+        checkBtn.textContent = tr('upd.checking');
+        try {
+          await updater.checkNow({ manual: true });
+        } finally {
+          render();
+        }
+      });
+      actions.append(checkBtn);
+      g4.appendChild(row(tr('upd.title'), desc, actions));
+      g4.appendChild(row(
+        tr('upd.autoCheck'),
+        tr('upd.autoCheckDesc'),
+        toggle(prefs.autoCheckUpdates !== false, (v) => apply('autoCheckUpdates', v, false))
+      ));
+    }
     const about = document.createElement('div');
     about.className = 'about-block';
     about.innerHTML = tr('set.aboutHtml');

@@ -3,6 +3,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import * as ipc from './ipc.js';
+import { createUpdater } from './updater.js';
 import {
   prefs,
   savePrefs,
@@ -548,6 +549,8 @@ async function boot() {
   ctx.setupShortcuts();
   ui.initLightbox();
   ui.initFastTooltips();
+  ctx.updater = createUpdater({ listen, getPlatform: () => state.os });
+  ctx.updater.bindPill();
 
   ctx.applyLayout();
   ctx.selectPane(prefs.sidebarPane || 'files', { show: prefs.sidebarVisible });
@@ -579,6 +582,10 @@ async function boot() {
   window.addEventListener('focus', () => ctx.checkExternalChanges());
   if (!state.tabs.length) ctx.updateStatusbar();
   updateEmpty();
+  if (ctx.updater) {
+    void ctx.updater.initVersion();
+    ctx.updater.scheduleAutoCheck();
+  }
 }
 
 boot().catch((e) => {

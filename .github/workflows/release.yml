@@ -147,6 +147,54 @@ jobs:
           gh release delete "$v" --yes 2>/dev/null || true
           gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$v" 2>/dev/null || true
 
+      - name: Generate SHA256SUMS and latest.json update manifest
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          mkdir -p release-meta
+          mac_file="LAME-${VERSION}-macos-arm64.dmg"
+          win_file="LAME-${VERSION}-windows-x64-setup.exe"
+          mac_path="assets/dist/${mac_file}"
+          win_path="windows-dist/${win_file}"
+          mac_sha=$(sha256sum "$mac_path" | awk '{print $1}')
+          win_sha=$(sha256sum "$win_path" | awk '{print $1}')
+          mac_size=$(stat -c%s "$mac_path")
+          win_size=$(stat -c%s "$win_path")
+          printf "%s  %s\n%s  %s\n" "$mac_sha" "$mac_file" "$win_sha" "$win_file" > release-meta/SHA256SUMS.txt
+          VER_NUM="${VERSION#v}"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          python3 - <<PY > release-meta/latest.json
+          import json
+          repo = "${GH_REPO}"
+          tag = "${VERSION}"
+          doc = {
+              "version": "${VER_NUM}",
+              "tag": tag,
+              "pubDate": "${PUB_DATE}",
+              "notes": f"LAME {tag} is now available. See the GitHub Release page for complete release notes.",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": {
+                  "macos-arm64": {
+                      "filename": "${mac_file}",
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/${mac_file}",
+                      "sha256": "${mac_sha}",
+                      "size": int("${mac_size}"),
+                  },
+                  "windows-x64": {
+                      "filename": "${win_file}",
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/${win_file}",
+                      "sha256": "${win_sha}",
+                      "size": int("${win_size}"),
+                  },
+              },
+          }
+          print(json.dumps(doc, indent=2))
+          PY
+          cat release-meta/SHA256SUMS.txt
+          cat release-meta/latest.json
+
       - name: Create Release and upload assets
         uses: softprops/action-gh-release@v2
         with:
@@ -167,3 +215,5 @@ jobs:
           files: |
             assets/dist/LAME-${{ needs.gate.outputs.version }}-macos-arm64.dmg
             windows-dist/LAME-${{ needs.gate.outputs.version }}-windows-x64-setup.exe
+            release-meta/SHA256SUMS.txt
+            release-meta/latest.json

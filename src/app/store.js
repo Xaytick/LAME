@@ -45,6 +45,9 @@ export const DEFAULT_PREFS = {
   spellcheck: false,
   typewriterMode: false,
   showHiddenFiles: false,
+  autoCheckUpdates: true,
+  skippedUpdateVersion: '',
+  lastUpdateCheckAt: 0,
 };
 
 function read(key) {

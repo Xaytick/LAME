@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "lame"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -2148,6 +2148,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

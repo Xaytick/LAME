@@ -1,12 +1,12 @@
 {
   "name": "lame",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "LAME — Lightweight AI-assisted Markdown Editor",
   "private": true,
   "license": "GPL-3.0",
   "scripts": {
     "assets": "node build.mjs",
-    "test": "node tests/agent.test.mjs && node tests/automation.test.mjs && node tests/templates.test.mjs && node tests/safety.test.mjs && node tests/paths.test.mjs",
+    "test": "node tests/agent.test.mjs && node tests/automation.test.mjs && node tests/templates.test.mjs && node tests/safety.test.mjs && node tests/paths.test.mjs && node tests/updater.test.mjs",
     "dev": "tauri dev",
     "build": "tauri build",
     "tauri": "tauri"

@@ -199,6 +199,7 @@ export function createMenusShortcuts(ctx) {
       { id: 'safety.recovery', category: tr('safety.title'), label: tr('safety.recovery'), keywords: 'recover drafts', run: () => ctx.safety.view().catch(reportActionError) },
       { id: 'safety.exportDiag', category: tr('safety.title'), label: tr('safety.exportDiag'), keywords: 'export diagnostics logs', run: () => ctx.safety.exportReport().catch(reportActionError) },
       { id: 'app.settings', category: tr('menu.settings'), label: tr('menu.settings'), hint: fmtShortcut('⌘,', 'Ctrl+,'), keywords: 'settings preferences', run: () => ctx.openSettings() },
+      { id: 'app.checkUpdates', category: tr('menu.settings'), label: tr('upd.checkBtn'), keywords: 'update version upgrade release 检查更新 升级 版本', run: () => ctx.updater?.checkNow({ manual: true }) },
       { id: 'app.devtools', category: tr('menu.settings'), label: tr('menu.devtools'), keywords: 'devtools inspect', run: () => ipc.openDevtools().catch(reportActionError) },
     ];
 
@@ -260,6 +261,7 @@ export function createMenusShortcuts(ctx) {
       case 'file.export_png': return ctx.doExport('png');
       case 'file.export_pdf': return ctx.doExport('pdf');
       case 'file.close': return state.activeId && ctx.closeTab(state.activeId);
+      case 'app.check_updates': return ctx.updater?.checkNow({ manual: true });
       case 'app.quit': return ctx.requestAppExit({ quit: true });
       case 'edit.undo': return cm && cm.execCommand('undo');
       case 'edit.redo': return cm && cm.execCommand('redo');
@@ -313,6 +315,12 @@ export function createMenusShortcuts(ctx) {
       },
       { sep: true },
       { label: tr('menu.settings'), hint: fmtShortcut('⌘,', 'Ctrl+,'), onClick: () => ctx.openSettings() },
+      {
+        label: ctx.updater?.getState()?.info?.available
+          ? tr('upd.availableMenu', { v: ctx.updater.getState().info.tag || `v${ctx.updater.getState().info.latestVersion}` })
+          : tr('upd.checkBtn'),
+        onClick: () => ctx.updater?.checkNow({ manual: true }),
+      },
       { label: tr('menu.quickOpen'), hint: fmtShortcut('⌘P', 'Ctrl+P'), onClick: () => refs.quickopen.open('') },
       { sep: true },
       { label: tr('menu.devtools'), onClick: () => ipc.openDevtools().catch(reportActionError) },
@@ -368,7 +376,7 @@ export function createMenusShortcuts(ctx) {
     const mod = (e) => (isMac() ? e.metaKey : e.ctrlKey);
 
     document.addEventListener('keydown', (e) => {
-      if (isImeComposing(e) || document.querySelector('dialog.safety-modal[open]')) return;
+      if (isImeComposing(e) || document.querySelector('dialog.safety-modal[open], dialog.update-modal[open]')) return;
 
       if (ui.lightboxOpen()) {
         if (e.key === 'Escape') {

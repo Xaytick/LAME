@@ -82,6 +82,14 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
             Some(&t(locale, "关于 LAME", "About LAME")),
             None,
         )?)?;
+        m.append(&item(
+            app,
+            locale,
+            "app.check_updates",
+            "检查更新…",
+            "Check for Updates…",
+            None,
+        )?)?;
         m.append(&sep()?)?;
         m.append(&PredefinedMenuItem::services(
             app,
@@ -199,6 +207,8 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Resu
         None,
     )?)?;
     help.append(&item(app, locale, "help.shortcuts", "快捷键", "Keyboard Shortcuts", None)?)?;
+    #[cfg(not(target_os = "macos"))]
+    help.append(&item(app, locale, "app.check_updates", "检查更新…", "Check for Updates…", None)?)?;
 
     #[cfg(target_os = "macos")]
     {

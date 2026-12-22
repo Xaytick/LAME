@@ -21,6 +21,7 @@ mod media;
 mod menu;
 mod path_safety;
 mod search;
+mod updater;
 mod watcher;
 
 #[cfg(test)]
@@ -149,6 +150,7 @@ pub fn run() {
         .manage(PendingOpenFiles::default())
         .manage(ai::StreamCancels::default())
         .manage(knowledge::KnowledgeState::default())
+        .manage(updater::UpdaterState::default())
         // 原生菜单栏（中英双语，语言持久化）。菜单项点击统一转成 menu-action 事件交给前端。
         .menu(|app| menu::build_menu(app, menu::load_locale(app)))
         .on_menu_event(|app, event| {
@@ -243,6 +245,11 @@ pub fn run() {
             knowledge::knowledge_feedback,
             knowledge::knowledge_cancel,
             knowledge::knowledge_default_memory_dir,
+            updater::app_version,
+            updater::update_check,
+            updater::update_download,
+            updater::update_cancel,
+            updater::update_open_installer,
         ])
         .build(tauri::generate_context!())
         .expect("启动 LAME 失败");

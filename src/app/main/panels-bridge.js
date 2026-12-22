@@ -520,6 +520,7 @@ export function createPanelsBridge(ctx) {
     // 设置
     refs.settings = createSettings({
       safety: ctx.safety,
+      updater: ctx.updater,
       body: $('settings-body'),
       onApply: ctx.onPrefChange,
       onClearKnowledge: async () => {

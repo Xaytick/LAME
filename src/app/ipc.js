@@ -149,6 +149,12 @@ export const knowledgeCancel = (operationId) => call('knowledge_cancel', { opera
 
 /* ------------------------------------------------------------------ 其他 */
 export const appDataDir = () => call('app_data_dir');
+export const appVersion = () => call('app_version');
+export const updateCheck = (manifestUrl = null) => call('update_check', { manifestUrl });
+export const updateDownload = (operationId, url, filename, expectedSha256 = null) =>
+  call('update_download', { operationId, url, filename, expectedSha256 });
+export const updateCancel = (operationId) => call('update_cancel', { operationId });
+export const updateOpenInstaller = (path) => call('update_open_installer', { path });
 export const listSystemFonts = () => call('list_system_fonts');
 export const getPlatform = () => call('platform');
 export const getCliArgs = () => call('get_cli_args');

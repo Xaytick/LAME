@@ -1,6 +1,6 @@
 [package]
 name = "lame"
-version = "0.8.0"
+version = "0.9.0"
 description = "LAME — Lightweight AI-assisted Markdown Editor"
 authors = ["LAME"]
 edition = "2021"
@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
 md-5 = "0.10"
+sha2 = "0.10"
 imagesize = "0.13"
 regex = "1"
 base64 = "0.22"
