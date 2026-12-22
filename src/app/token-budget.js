@@ -1,13 +1,13 @@
 // token 估算与预算：对话链路与编辑链路共用，避免两处实现漂移。
-// 估算不求精确，只求「同向且不偏离数量级」——中文约 1.5 token/字，英文约 4 字符/token，
-// 数字/标点按半字符折算。给用户的提示与给模型的预算都用这一份。
+// 估算不求精确，只求「同向且不偏离数量级」——中文约 1 token/字，英文约 4 字符/token，
+// 数字按半字符折算。给用户的提示与给模型的预算都用这一份。
 
 export function estimateTokens(text) {
   const s = String(text || '');
   let units = 0;
   for (const ch of s) {
     const code = ch.codePointAt(0);
-    if (code > 0x2e80) units += 1.5;      // CJK
+    if (code > 0x2e80) units += 1.0;      // CJK（现代主流模型实测约 0.6–0.9 token/字，按 1.0 留余量）
     else if (/[0-9]/.test(ch)) units += 0.5;
     else if (/\s/.test(ch)) units += 0.25;
     else units += 0.25;                   // 英文约 4 字符 1 token
@@ -27,16 +27,17 @@ export function outputBudget(kind, contextText = '') {
   return caps[kind] || caps.chat;
 }
 
-export const DEFAULT_INPUT_BUDGET = 12000;
+export const DEFAULT_INPUT_BUDGET = 128000;
 export const DEFAULT_KB_BUDGET = 2400;
-export const DEFAULT_DOC_BUDGET = 4500;
-export const DEFAULT_ATTACH_BUDGET = 2000;
-export const DEFAULT_HISTORY_BUDGET = 4500;
+export const DEFAULT_DOC_BUDGET = Infinity;
+export const DEFAULT_ATTACH_BUDGET = Infinity;
+export const DEFAULT_HISTORY_BUDGET = 16000;
 
 /** 按估算 token 上限按行或字符截断文本。 */
 export function trimTextToTokens(text, maxTokens) {
   const s = String(text || '');
   if (!s || maxTokens <= 0) return { text: '', truncated: !!s };
+  if (!Number.isFinite(maxTokens)) return { text: s, truncated: false };
   if (estimateTokens(s) <= maxTokens) return { text: s, truncated: false };
   const ratio = maxTokens / Math.max(1, estimateTokens(s));
   let cut = Math.max(1, Math.floor(s.length * ratio));
@@ -47,13 +48,15 @@ export function trimTextToTokens(text, maxTokens) {
 }
 
 /**
- * 统一上下文配额分配：保证系统前缀/输出预算外，文档、知识命中、附件、历史各得确定配额。
+ * 统一上下文配额分配：默认不截断当前文档与文本附件（doc/attachments 为 Infinity），
+ * 仅在显式传入有限预算时裁剪；知识命中与多轮历史按预算控制。
  */
 export function allocateContextBudgets({
   totalBudget = DEFAULT_INPUT_BUDGET,
   kbBudget = DEFAULT_KB_BUDGET,
   docBudget = DEFAULT_DOC_BUDGET,
   attachBudget = DEFAULT_ATTACH_BUDGET,
+  historyBudget = DEFAULT_HISTORY_BUDGET,
   skillTokens = 0,
   hasKnowledge = false,
 } = {}) {
@@ -61,14 +64,20 @@ export function allocateContextBudgets({
   const reserveSkill = Math.min(Math.max(0, skillTokens), Math.round(safeTotal * 0.3));
   let remaining = Math.max(1200, safeTotal - reserveSkill);
 
-  const doc = Math.min(docBudget, Math.round(remaining * 0.5));
-  remaining -= doc;
+  const doc = Number.isFinite(docBudget) && docBudget > 0
+    ? Math.min(docBudget, Math.round(remaining * 0.5))
+    : Infinity;
+  if (Number.isFinite(doc)) remaining -= doc;
 
   const knowledge = hasKnowledge ? Math.min(kbBudget, Math.round(remaining * 0.45)) : 0;
   remaining -= knowledge;
 
-  const attachments = Math.min(attachBudget, Math.round(remaining * 0.4));
-  const history = Math.max(800, remaining - attachments);
+  const attachments = Number.isFinite(attachBudget) && attachBudget > 0
+    ? Math.min(attachBudget, Math.round(remaining * 0.4))
+    : Infinity;
+  if (Number.isFinite(attachments)) remaining -= attachments;
+
+  const history = Math.min(historyBudget, Math.max(800, remaining));
 
   return { totalBudget: safeTotal, doc, knowledge, attachments, history, skill: reserveSkill };
 }

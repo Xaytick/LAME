@@ -1,7 +1,8 @@
 // 大纲提取、预览渲染调度、双向滚动同步、面包屑、状态栏统计、文档内链接与任务切换。
 import * as ipc from '../ipc.js';
 import { prefs } from '../store.js';
-import { dirname, resolvePath } from '../preview.js';
+import { formatDisplayPath, joinPath, basename, dirname } from '../paths.js';
+import { resolvePath } from '../preview.js';
 import * as ui from '../ui.js';
 import { t as tr } from '../i18n.js';
 
@@ -84,12 +85,13 @@ export function computeDocStats(doc) {
 }
 
 export function createOutlineSync(ctx) {
-  const { state, refs, $, trOr, shortenParent, activeTab, samePath, inPath } = ctx;
+  const { state, refs, $, trOr, activeTab, samePath } = ctx;
+  const report = error => ui.toast(ipc.describeError(error), { error: true });
 
   function findHeadingLineForAnchor(anchor) {
     if (!anchor) return 0;
     let decoded = anchor;
-    try { decoded = decodeURIComponent(anchor); } catch (_) {}
+    try { decoded = decodeURIComponent(anchor); } catch (error) { report(error); return 0; }
     const target = decoded.replace(/^#/, '').trim().toLowerCase();
     if (!target) return 0;
     for (const h of state.outline) {
@@ -253,54 +255,64 @@ export function createOutlineSync(ctx) {
     bar.classList.remove('hidden');
     bar.innerHTML = '';
 
-    const segs = [];
-    if (tab.path) {
-      const normPath = tab.path.replace(/\\/g, '/');
-      const ws = state.workspace ? state.workspace.replace(/\\/g, '/').replace(/\/+$/, '') : '';
-      if (ws && inPath(tab.path, state.workspace) && !samePath(tab.path, state.workspace)) {
-        const rel = normPath.slice(ws.length + 1).split('/').filter(Boolean);
-        for (const s of rel) segs.push(s);
-      } else {
-        const parent = shortenParent(tab.path);
-        if (parent) segs.push(parent);
-        segs.push(tab.name);
-      }
-    } else {
-      segs.push(tab.name || tr('untitled'));
-    }
-
-    segs.forEach((seg, idx) => {
-      if (idx > 0) {
+    const actions = ctx.pathActions;
+    const path = tab.path;
+    const display = formatDisplayPath(path, state.workspace);
+    function segment(label, cls, title, click, items) {
+      if (bar.childElementCount) {
         const sep = document.createElement('span');
         sep.className = 'bc-sep';
         sep.textContent = '›';
-        bar.appendChild(sep);
+        bar.append(sep);
       }
-      const isFile = idx === segs.length - 1;
-      const node = document.createElement(isFile ? 'button' : 'span');
-      if (isFile) node.type = 'button';
-      node.className = 'bc-seg' + (isFile ? ' is-file' : '');
-      node.textContent = seg;
-      if (isFile) {
-        node.title = tab.path || tab.name;
-        node.addEventListener('click', () => {
-          if (!tab.path) return;
-          navigator.clipboard.writeText(tab.path).then(() => ui.toast(tr('toast.pathCopied'))).catch(() => {});
-        });
-        node.addEventListener('contextmenu', (e) => {
-          if (!tab.path) return;
-          e.preventDefault();
-          ui.showContextMenu(e.clientX, e.clientY, [
-            { label: tr('tab.copyPath'), onClick: () => navigator.clipboard.writeText(tab.path).then(() => ui.toast(tr('toast.pathCopied'))) },
-            ...(state.workspace && inPath(tab.path, state.workspace)
-              ? [{ label: trOr('tab.revealSidebar', '在侧栏定位'), onClick: () => { ctx.selectPane('files'); refs.tree.revealPath(tab.path); } }]
-              : []),
-            { label: tr('tab.reveal'), onClick: () => ipc.revealInFolder(tab.path, false).catch(() => {}) },
-          ]);
-        });
+      const node = document.createElement(click ? 'button' : 'span');
+      node.className = cls;
+      node.textContent = label;
+      node.title = title;
+      if (click) {
+        node.type = 'button';
+        node.onclick = () => click(node).catch(report);
       }
-      bar.appendChild(node);
-    });
+      if (items) node.oncontextmenu = event => {
+        event.preventDefault();
+        ui.showContextMenu(event.clientX, event.clientY, items());
+      };
+      bar.append(node);
+    }
+
+    if (display.inWorkspace) {
+      let parent = state.workspace;
+      for (const part of display.relative.split('/')) {
+        const dir = parent;
+        const next = joinPath(dir, part);
+        segment(basename(dir), 'bc-seg is-dir', dir, async node => {
+          const { entries, truncated } = await ipc.listDir(dir, { showHidden: prefs.showHiddenFiles });
+          if (!node.isConnected) return;
+          if (truncated) throw new Error(tr('paths.incomplete', { dir }));
+          entries.sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
+          ui.showMenu(node, entries.map(entry => ({
+            label: entry.name + (entry.is_dir ? '/' : ''),
+            checked: samePath(entry.path, next),
+            onClick: async () => {
+              try {
+                if (entry.is_dir) await actions.revealInTree(entry.path, true);
+                else await ctx.openPath(entry.path);
+              } catch (error) { report(error); }
+            },
+          })));
+        }, () => actions.menuItems({ path: dir, is_dir: true }, { move: false }));
+        parent = next;
+      }
+    } else if (path) {
+      segment(tr('paths.external'), 'bc-ext-badge', path, async node => ui.showMenu(node, [
+        actions.action('tab.reveal', () => ipc.revealInFolder(path, false)),
+        actions.action('paths.openParent', () => ctx.setWorkspace(dirname(path))),
+        { sep: true }, ...actions.buildAddToKbItems(path, false),
+      ]));
+    }
+    segment(tab.name || tr('untitled'), 'bc-seg is-file', path || tab.name,
+      path && (() => actions.copyRelativePath(path)),
+      path && (() => actions.menuItems({ path, name: tab.name, is_dir: false })));
 
     if (state.activeHeading && state.activeHeading.text) {
       const sep = document.createElement('span');
@@ -433,7 +445,7 @@ export function createOutlineSync(ctx) {
   function openDocLink(href) {
     if (!href) return;
     if (/^(https?:|mailto:)/i.test(href)) {
-      ipc.openPath(href).catch(() => {});
+      ipc.openPath(href).catch(report);
       return;
     }
     if (href.startsWith('#')) {
@@ -450,14 +462,14 @@ export function createOutlineSync(ctx) {
     const rawFile = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
     const anchor = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
     let decodedFile = rawFile;
-    try { decodedFile = decodeURIComponent(rawFile); } catch (_) {}
+    try { decodedFile = decodeURIComponent(rawFile); } catch (error) { report(error); return; }
     const tab = activeTab();
     const base = tab && tab.path ? dirname(tab.path) : '';
     const target = resolvePath(base, decodedFile);
     if (/\.(md|markdown|mdown|mkd|txt)$/i.test(target)) {
       ctx.openPath(target, { line: 0, anchor });
     } else {
-      ipc.openPath(target).catch(() => {});
+      ipc.openPath(target).catch(report);
     }
   }
 

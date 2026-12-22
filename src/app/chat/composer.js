@@ -1,4 +1,5 @@
 // 输入区与上下文控制模块：输入框自适应高度、历史召回、模型切换、上下文/联网开关、模板菜单与 @ 引用。
+import { installMentions } from './mentions.js';
 import * as ipc from '../ipc.js';
 import { prefs } from '../store.js';
 import { showMenu, toast } from '../ui.js';
@@ -29,11 +30,12 @@ function sendIcon(name) {
 }
 
 export function createComposer({
+  readConfig = ipc.aiConfigGet,
   dom,
   editor,
   resolveEditor,
   getContext,
-  getWorkspace,
+  getWorkspace, getWorkspaceFiles, getKnowledgeCoverage,
   openSettings,
   agentEdit,
   knowledgeService,
@@ -74,7 +76,6 @@ export function createComposer({
   let activeModel = '';
   let sendHintTimer = null;
   let cachedDocEstimate = { key: '', est: 0 };
-  let lastAtPos = -1;
 
   function pushInputHistory(text) {
     const t = String(text || '').trim();
@@ -119,7 +120,7 @@ export function createComposer({
     inputEl.style.overflowY = (inputEl.scrollHeight || 0) > maxH ? 'auto' : 'hidden';
   }
 
-  function buildContextMessage(attList = getAttachments(), knowledgeHits = [], rawHistory = [], userQuery = '') {
+  function buildContextMessage(attList = getAttachments(), knowledgeHits = [], rawHistory = [], userQuery = '', automationHints = null, skills = []) {
     const ctx = contextMode === 'off' ? null : getContext();
     let currentDoc = null;
     let selection = null;
@@ -155,6 +156,7 @@ export function createComposer({
       selection,
       attachments: attList,
       history: rawHistory,
+      automationHints, skills,
       knowledgeHits,
       viewModeName,
       query: userQuery,
@@ -188,7 +190,13 @@ export function createComposer({
   }
 
   async function renderModels() {
-    const cfg = await ipc.aiConfigGet().catch(() => ({}));
+    let cfg;
+    try {
+      cfg = await readConfig();
+    } catch (error) {
+      toast(ipc.describeError(error), { error: true });
+      return;
+    }
     activeModel = cfg.model || activeModel || '';
     const list = getModels();
     if (activeModel && !list.includes(activeModel)) list.unshift(activeModel);
@@ -248,7 +256,11 @@ export function createComposer({
     if (prefs.chatEnterToSend) {
       hintText = hintText.replace('⌘↵', '↵');
     }
-    hintEl.textContent = hintText;
+    if (hintEl) hintEl.textContent = hintText;
+    if (sendBtn) {
+      sendBtn.title = hintText;
+      sendBtn.setAttribute('aria-label', tr('send'));
+    }
   }
 
   function updateSendState({ deferHint = false } = {}) {
@@ -256,12 +268,17 @@ export function createComposer({
     if (isBusy()) {
       clearTimeout(sendHintTimer);
       sendBtn.disabled = false;
-      sendBtn.innerHTML = `${sendIcon('i-close')} ` + tr('stop');
-      hintEl.textContent = getStreamRequestId() ? tr('chat.generatingStop') : tr('chat.waiting');
+      sendBtn.classList.add('is-stop');
+      sendBtn.innerHTML = sendIcon('i-stop');
+      const stopTip = getStreamRequestId() ? tr('chat.generatingStop') : tr('chat.waiting');
+      if (hintEl) hintEl.textContent = stopTip;
+      sendBtn.title = stopTip;
+      sendBtn.setAttribute('aria-label', tr('stop'));
       return;
     }
     sendBtn.disabled = !hasText;
-    sendBtn.innerHTML = `${sendIcon('i-send')} ` + tr('send');
+    sendBtn.classList.remove('is-stop');
+    sendBtn.innerHTML = sendIcon('i-arrow-up');
     if (deferHint) {
       clearTimeout(sendHintTimer);
       sendHintTimer = setTimeout(refreshTokenHintNow, 100);
@@ -342,10 +359,21 @@ export function createComposer({
   }
 
   function updateContextChip() {
-    contextBtn.classList.toggle('on', contextMode !== 'off');
+    if (!contextBtn) return;
+    const isOn = contextMode !== 'off';
+    contextBtn.classList.toggle('on', isOn);
+    contextBtn.setAttribute('aria-pressed', String(isOn));
     const labels = { doc: tr('chat.ctxDoc'), selection: tr('chat.ctxSel'), off: tr('chat.ctxOff') };
-    contextBtn.textContent = tr('chat.ctxButton', { m: labels[contextMode] || labels.doc });
-    contextBtn.title = tr('chat.ctxHint');
+    const statusLabel = tr('chat.ctxButton', { m: labels[contextMode] || labels.doc });
+    const badge = contextBtn.querySelector('.ctb-badge');
+    if (badge) {
+      badge.hidden = contextMode !== 'selection';
+      badge.textContent = contextMode === 'selection' ? tr('chat.ctxShortSel') : '';
+    } else {
+      contextBtn.textContent = statusLabel;
+    }
+    contextBtn.title = `${statusLabel} · ${tr('chat.ctxHint')}`;
+    contextBtn.setAttribute('aria-label', statusLabel);
   }
 
   function setContextMode(mode) {
@@ -359,10 +387,10 @@ export function createComposer({
   function updateWebChip() {
     if (!webBtn) return;
     webBtn.classList.toggle('on', webSearch);
-    webBtn.innerHTML = '';
-    webBtn.append(svgEl('i-globe'), document.createTextNode(tr('chat.webSearch')));
     webBtn.setAttribute('aria-pressed', String(webSearch));
-    webBtn.title = tr('chat.webSearchHint');
+    const tip = tr(webSearch ? 'chat.webOnTip' : 'chat.webOffTip');
+    webBtn.title = tip;
+    webBtn.setAttribute('aria-label', tip);
   }
 
   function toggleWebSearch() {
@@ -372,34 +400,7 @@ export function createComposer({
     toast(tr(webSearch ? 'chat.webOn' : 'chat.webOff'));
   }
 
-  /** 输入 @ 时列出工作区 Markdown 文件供引用，选中后作为附件加入。 */
-  async function handleAtMention() {
-    const ws = getWorkspace();
-    if (!ws || ws === '__global__') return false;
-    try {
-      const root = await ipc.listDir(ws);
-      const files = (root.entries || root || [])
-        .filter((e) => !e.is_dir && /\.(md|markdown|txt)$/i.test(e.name))
-        .slice(0, 60);
-      if (!files.length) return false;
-      showMenu(inputEl, files.map((f) => ({
-        label: f.name,
-        hint: '@引用',
-        onClick: () => {
-          // 把 @文件名 插到光标处，并把文件作为附件加入
-          const pos = inputEl.selectionStart;
-          const before = inputEl.value.slice(0, pos).replace(/@[^@\s]*$/, '');
-          inputEl.value = before + '@' + f.name + ' ' + inputEl.value.slice(pos);
-          autoGrowInput();
-          inputEl.focus();
-          addPaths([f.path]);
-        },
-      })));
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  const closeMentions = installMentions(inputEl, { getWorkspace, getWorkspaceFiles, getKnowledgeCoverage, addPaths });
 
   // 事件绑定
   if (chatTemplatesBtn) chatTemplatesBtn.addEventListener('click', (e) => showTemplates(e.currentTarget));
@@ -433,13 +434,6 @@ export function createComposer({
   inputEl.addEventListener('input', () => {
     const pos = inputEl.selectionStart;
     const before = inputEl.value.slice(0, pos);
-    const at = before.lastIndexOf('@');
-    if (at >= 0 && pos - at <= 20 && !/\s/.test(before.slice(at + 1)) && at !== lastAtPos) {
-      lastAtPos = at;
-      handleAtMention();
-    } else if (at < 0 || /\s/.test(before.slice(at + 1))) {
-      lastAtPos = -1;
-    }
     if (/(?:^|\s)\/([^\s]*)$/.test(before)) {
       skillsUi.handleSlash();
     } else {
@@ -512,6 +506,7 @@ export function createComposer({
   });
 
   return {
+    closeMentions,
     pushInputHistory,
     resetHistoryCursor,
     getContextMode: () => contextMode,

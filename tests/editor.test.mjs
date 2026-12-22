@@ -1,7 +1,3 @@
-// Plan B Editor Overhaul & Upgrades — Comprehensive Regression Test Suite
-// Covers: XSS Security, Parser & Frontmatter, Pure Logic (editor6 / preview-editor / preview /
-// exporters / quickopen / store / tree), Bundle Size Audit, i18n Parity & CSS Contracts.
-// Run: node tests/editor.test.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -9,6 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import esbuild from 'esbuild';
+import { testRenderer } from './editor-renderer.mjs';
+import { testPreview } from './editor-preview.mjs';
+import { testAppearance } from './editor-appearance.mjs';
+import { testContracts } from './editor-contracts.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const req = createRequire(import.meta.url);
@@ -86,6 +86,7 @@ function loadI18n(language, os = 'macos') {
   return loadCjsSync(
     'src/app/i18n.js',
     (id) => {
+      if (id.startsWith('./locales/')) return loadCjsSync('src/app/' + id.slice(2));
       if (id === './store.js') return { prefs: { language }, savePrefs: () => {} };
       throw new Error('unexpected require in i18n: ' + id);
     },
@@ -119,10 +120,6 @@ const i18nZhMac = loadI18n('zh', 'macos');
 const i18nEnMac = loadI18n('en', 'macos');
 const i18nEnWin = loadI18n('en', 'windows');
 
-const previewEditorMod = loadCjsSync('src/app/preview-editor.js', (id) => {
-  throw new Error('unexpected require in preview-editor: ' + id);
-});
-
 const editorSubCache = new Map();
 function loadEditorSub(relFromRoot) {
   if (editorSubCache.has(relFromRoot)) return editorSubCache.get(relFromRoot);
@@ -133,7 +130,7 @@ function loadEditorSub(relFromRoot) {
       if (nextRel === 'src/app/preview-editor.js') return previewEditorMod;
       if (nextRel === 'src/app/ipc.js') return {};
       if (nextRel === 'src/app/i18n.js') return i18nZhMac;
-      if (nextRel.startsWith('src/app/editor/')) return loadEditorSub(nextRel);
+      if (nextRel === 'src/app/paths.js' || nextRel.startsWith('src/app/editor/')) return loadEditorSub(nextRel);
     }
     throw new Error(`unexpected require in ${relFromRoot}: ${id}`);
   });
@@ -141,6 +138,7 @@ function loadEditorSub(relFromRoot) {
   return mod;
 }
 
+const previewEditorMod = loadEditorSub('src/app/preview-editor.js');
 const editor6Mod = loadCjsSync('src/app/editor6.js', (id) => {
   if (id === './preview-editor.js') return previewEditorMod;
   if (id === './ipc.js') return {};
@@ -153,6 +151,8 @@ const quickopenMod = loadCjsSync('src/app/quickopen.js', (id) => {
   if (id === './i18n.js') return i18nZhMac;
   if (id === './ipc.js') return {};
   if (id === './store.js') return { prefs: { showHiddenFiles: false } };
+  if (id === './paths.js') return loadCjsSync('src/app/paths.js');
+  if (id === './ui.js') return { toast: () => {} };
   throw new Error('unexpected require in quickopen: ' + id);
 });
 
@@ -165,6 +165,7 @@ const previewMod = loadCjsSync('src/app/preview.js', (id) => {
 });
 
 const exportersMod = loadCjsSync('src/app/exporters.js', (id) => {
+  if (id === './editor/path-wrap-utils.js') return loadEditorSub('src/app/editor/path-wrap-utils.js');
   if (id === './ipc.js') return {};
   if (id === './ui.js') return { toast: () => {} };
   if (id === './i18n.js') return i18nZhMac;
@@ -173,312 +174,11 @@ const exportersMod = loadCjsSync('src/app/exporters.js', (id) => {
 });
 
 const themePresetsMod = loadCjsSync('src/app/theme-presets.js', (id) => {
+  if (id === './theme-catalog.js') return loadCjsSync('src/app/theme-catalog.js');
   throw new Error('unexpected require in theme-presets: ' + id);
 });
 
-/* =========================================================================
- * 1. XSS Security (UnifiedRenderer source + built browser IIFE bundle)
- * ========================================================================= */
-console.log('\n[security] UnifiedRenderer XSS sanitization (source & built bundle)');
-
-test('blocks <script>, <style>, quoted ">" attribute bypass, java\\tscript:, data:text/html, svg onload, iframe', () => {
-  const builtUR = loadBuiltUnifiedBundle();
-  for (const [label, UR] of [['source', UnifiedRenderer], ['unified-bundle.js', builtUR]]) {
-    const payloads = [
-      ['script tag + body', '<script>window.__TAURI__.invoke("pwn")</script>\n\nHello'],
-      ['style tag + body', '<style>body{background:url(javascript:alert(1))}</style>\n\nHello'],
-      ['quoted > attr bypass', '<div title="a>b" onclick="alert(1)">click me</div>'],
-      ['tab-split javascript:', '<a href="java\tscript:alert(1)">bad</a>'],
-      ['entity-encoded javascript:', '<a href="java&#x09;script:alert(1)">bad2</a>'],
-      ['markdown javascript link', '[evil](javascript:alert(1))'],
-      ['data:text/html link', '<a href="data:text/html,<script>alert(1)</script>">html</a>'],
-      ['data:image/svg+xml img', '<img src="data:image/svg+xml,<svg onload=alert(1)>">'],
-      ['img onerror', '<img src="x" onerror="alert(1)">'],
-      ['svg onload', '<svg onload="alert(1)"><circle r="10"/></svg>'],
-      ['iframe', '<iframe src="https://evil.example/x"></iframe>'],
-    ];
-
-    for (const [name, md] of payloads) {
-      const html = UR.renderMarkdown(md);
-      assert.ok(!/<script\b/i.test(html), `[${label}] ${name}: <script> survived:\n${html}`);
-      assert.ok(!/<style\b/i.test(html), `[${label}] ${name}: <style> survived:\n${html}`);
-      assert.ok(!/<iframe\b/i.test(html), `[${label}] ${name}: <iframe> survived:\n${html}`);
-      assert.ok(!/\bon(?:click|error|load|mouseover|focus)\s*=/i.test(html), `[${label}] ${name}: event handler survived:\n${html}`);
-      assert.ok(!/javascript\s*:/i.test(html), `[${label}] ${name}: javascript: survived:\n${html}`);
-      assert.ok(!/data\s*:\s*text\/html/i.test(html), `[${label}] ${name}: data:text/html survived:\n${html}`);
-      assert.ok(!/data\s*:\s*image\/svg\+xml/i.test(html), `[${label}] ${name}: data:image/svg+xml survived:\n${html}`);
-      assert.ok(!html.includes('__TAURI__'), `[${label}] ${name}: script body leaked:\n${html}`);
-      assert.ok(!html.includes('alert(1)'), `[${label}] ${name}: alert(1) payload survived:\n${html}`);
-    }
-    // Safe text inside quoted ">" div still renders cleanly
-    const divHtml = UR.renderMarkdown('<div title="a>b" onclick="alert(1)">safe text</div>');
-    assert.ok(divHtml.includes('safe text'), `[${label}] safe text stripped unexpectedly`);
-  }
-});
-
-test('blocks XSS embedded inside Frontmatter, Alerts, Footnotes, DefLists & Wikilink images', () => {
-  const md = [
-    '---',
-    'title: <script>alert(1)</script>Safe Title',
-    'author: <img src=x onerror=alert(1)>Bob',
-    '---',
-    '',
-    '> [!NOTE]',
-    '> Alert body <div title="a>b" onclick="alert(1)">ok</div> <script>alert(1)</script>',
-    '',
-    'Term <img src=x onerror=alert(1)>',
-    ': Definition <a href="java\tscript:alert(1)">bad</a>',
-    '',
-    'See note[^1] and ![[pic.png" onerror="alert(1)]]',
-    '',
-    '[^1]: Footnote <script>alert(1)</script><a href="data:text/html,<svg onload=alert(1)>">x</a>',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(!/<script\b/i.test(html), 'script tag leaked in composite doc');
-  // Check actual HTML tags (not HTML-escaped literal text like &lt;img onerror=...&gt;)
-  const tags = html.match(/<[^>]+>/g) || [];
-  for (const tag of tags) {
-    assert.ok(!/\bon(?:click|error|load|mouseover|focus)\s*=/i.test(tag), `event handler attribute leaked in tag: ${tag}`);
-    assert.ok(!/javascript\s*:/i.test(tag), `javascript: leaked in tag: ${tag}`);
-    assert.ok(!/data\s*:\s*text\/html/i.test(tag), `data:text/html leaked in tag: ${tag}`);
-  }
-  // Frontmatter must escape raw HTML rather than rendering live tags
-  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;Safe Title'), 'frontmatter script was not escaped');
-  assert.ok(html.includes('Alert body'), 'alert text missing');
-  assert.ok(!/<img[^>]*onerror/i.test(html), 'wikilink/img onerror survived');
-});
-
-test('preserves safe Markdown, GFM tables, checkboxes, callouts, KaTeX spans & raster data:image/png', () => {
-  const md = [
-    '# Title',
-    '',
-    '- [x] Done task',
-    '- [ ] Open task',
-    '',
-    '> [!TIP]',
-    '> Helpful **tip** with `code`',
-    '',
-    '| Left | Center | Right |',
-    '| :--- | :---: | ---: |',
-    '| a | b | c |',
-    '',
-    'Inline $x^2 + y^2 = z^2$ and safe [link](https://example.com)',
-    '',
-    '<img src="data:image/png;base64,iVBORw0KGgo=" alt="pixel">',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(html.includes('<h1'), 'heading preserved');
-  assert.ok(/<input[^>]*type="checkbox"[^>]*checked/i.test(html), 'checked checkbox preserved');
-  assert.ok(/<input[^>]*type="checkbox"/i.test(html), 'unchecked checkbox preserved');
-  assert.ok(html.includes('markdown-alert') || html.includes('alert'), 'callout preserved');
-  assert.ok(html.includes('<table') && html.includes('align="center"') && html.includes('align="right"'), 'table + alignment preserved');
-  assert.ok(html.includes('$x^2 + y^2 = z^2$'), 'inline math preserved');
-  assert.ok(html.includes('href="https://example.com"'), 'safe https link preserved');
-  assert.ok(html.includes('data:image/png;base64,iVBORw0KGgo='), 'safe base64 png preserved');
-  assert.ok(html.includes('data-source-line="1"'), 'data-source-line preserved');
-});
-
-/* =========================================================================
- * 2. Parser, Frontmatter, Alerts, Tables, Math, Footnotes, Slugs & Lists
- * ========================================================================= */
-console.log('\n[render-export] Parser, Frontmatter, Alerts, Math, Footnotes, Slugs, Tables & Lists');
-
-test('YAML frontmatter renders as collapsible .fm-frontmatter pill (NOT <h2>/<hr>) with accurate line numbers', () => {
-  const md = [
-    '---',
-    'title: My Spec',
-    'tags: [rust, markdown]',
-    'date: 2026-12-15',
-    '---',
-    '',
-    '# Real Heading',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(html.includes('<details class="fm-frontmatter"'), 'missing collapsible .fm-frontmatter details');
-  assert.ok(html.includes('fm-frontmatter-table'), 'missing .fm-frontmatter-table');
-  assert.ok(html.includes('My Spec') && html.includes('2026-12-15'), 'frontmatter values missing');
-  assert.ok(!/<h2\b/i.test(html), 'frontmatter must NOT turn into setext <h2>');
-  assert.ok(!/<hr\b/i.test(html), 'frontmatter must NOT turn into <hr>');
-  // Heading is on line 7 — verify data-source-line="7" (zero line drift!)
-  assert.ok(/<h1[^>]*data-source-line="7"/.test(html), `expected h1 at line 7, got:\n${html}`);
-
-  // Also verify renderMarkdownBlocks groups frontmatter as 1 block spanning lines [0, 5)
-  const blocks = UnifiedRenderer.renderMarkdownBlocks(md);
-  assert.ok(blocks.length >= 2);
-  assert.equal(blocks[0].start, 0);
-  assert.equal(blocks[0].end, 5);
-  assert.ok(blocks[0].html.includes('fm-frontmatter'));
-});
-
-test('Alert with closing ``` fence does NOT swallow rest of document; supports >[!TIP] and ignores fenced alerts', () => {
-  const md = [
-    '> [!NOTE]',
-    '> Example:',
-    '> ```js',
-    '> const x = 1;',
-    '> ```',
-    '',
-    '## After Alert Heading',
-    '',
-    'Normal paragraph after alert.',
-    '',
-    '>[!TIP]',
-    '> Tight syntax without space works too.',
-    '',
-    '~~~~markdown',
-    '> [!WARNING]',
-    '> Inside tilde fence — must stay literal!',
-    '~~~~',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(html.includes('<h2') && html.includes('After Alert Heading'), `alert swallowed heading:\n${html}`);
-  assert.ok(html.includes('<p data-source-line="9">Normal paragraph after alert.</p>') || html.includes('Normal paragraph after alert.'), 'paragraph after alert missing');
-  assert.ok(!/<\/div>\s*<\/p>/.test(html), 'misnested </div></p> detected in alert output');
-  assert.ok(html.includes('Tight syntax without space works too.'), '>[!TIP] without space failed');
-  // Tilde-fenced warning must NOT become an alert container
-  assert.ok(!html.includes('markdown-alert-warning') && !html.includes('alert-warning'), 'tilde-fenced alert wrongly parsed');
-});
-
-test('DefList inside code fences is untouched; real DefList supports inline Markdown', () => {
-  const md = [
-    '```yaml',
-    'service',
-    ': not a deflist',
-    '```',
-    '',
-    'Term **Bold**',
-    ': Meaning with `code` and *italic*',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  const dlMatches = html.match(/<dl\b/g) || [];
-  assert.equal(dlMatches.length, 1, `expected exactly 1 <dl>, got ${dlMatches.length}:\n${html}`);
-  assert.ok(html.includes('<pre') && html.includes(': not a deflist'), 'YAML code block corrupted');
-  assert.ok(html.includes('<dt') && html.includes('<strong>Bold</strong>'), 'inline markdown in <dt> missing');
-  assert.ok(html.includes('<dd') && html.includes('<code>code</code>') && html.includes('<em>italic</em>'), 'inline markdown in <dd> missing');
-});
-
-test('~~~ fences guard math, wikilinks & abbreviations; blockquote > $$ and \\$ math work', () => {
-  const md = [
-    '~~~markdown',
-    '$$a + b$$',
-    '![[fake.png]]',
-    '*[HTML]: HyperText Markup Language',
-    '~~~',
-    '',
-    '> $$',
-    '> \\alpha + \\beta = \\gamma',
-    '> $$',
-    '',
-    'Escaped dollar math: $\\$5 + \\$3 = \\$8$ and bracket \\[ x_1 + x_2 = 0 \\]',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(!html.includes('MATHBLOCK_') && !html.includes('WIKIIMG_'), 'leaked placeholder inside ~~~ fence');
-  assert.ok(html.includes('![[fake.png]]'), 'wikilink inside ~~~ fence was mangled');
-  assert.ok(html.includes('*[HTML]: HyperText Markup Language'), 'abbr inside ~~~ fence was stripped');
-  assert.ok(!html.includes('id="abbr-data"'), 'fenced abbr wrongly emitted #abbr-data');
-  assert.ok(html.includes('\\alpha + \\beta = \\gamma') && !html.includes('&gt; \\alpha'), 'blockquote > $$ kept leading >');
-  assert.ok(html.includes('$\\$5 + \\$3 = \\$8$'), 'escaped \\$ inside inline math broke');
-  assert.ok(html.includes('x_1 + x_2 = 0'), 'bracket math \\[ x_1 + x_2 = 0 \\] dropped');
-});
-
-test('$a == b$ and $x^{[^1]}$ survive ==highlight== and footnote passes; unique fnref IDs & escaped displayId', () => {
-  const md = [
-    'Math equality $a == b$ and ==real highlight== and $x^{[^1]}$ plus refs[^1] and again[^1].',
-    '',
-    '[^1]: First footnote text.',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(html.includes('$a == b$'), `math equality corrupted by highlight:\n${html}`);
-  assert.ok(html.includes('<mark>real highlight</mark>'), 'real ==highlight== failed');
-  assert.ok(html.includes('$x^{[^1]}$'), `math superscript corrupted by footnote:\n${html}`);
-  // Two refs to [^1] must have distinct fnref IDs
-  const fnrefs = Array.from(html.matchAll(/id="(fnref-[^"]+)"/g), (m) => m[1]);
-  assert.equal(fnrefs.length, 2, `expected 2 fnref IDs, got ${fnrefs.length}`);
-  assert.notEqual(fnrefs[0], fnrefs[1], `duplicate fnref IDs emitted: ${fnrefs.join(', ')}`);
-});
-
-test('Heading slugs deduplicate cleanly across # Foo / # Foo / # Foo 2', () => {
-  const md = '# Foo\n\n# Foo\n\n# Foo 2\n';
-  const html = UnifiedRenderer.renderMarkdown(md);
-  const ids = Array.from(html.matchAll(/<h1[^>]*\bid="([^"]+)"/g), (m) => m[1]);
-  assert.equal(ids.length, 3);
-  assert.equal(new Set(ids).size, 3, `duplicate heading IDs generated: ${ids.join(', ')}`);
-  assert.equal(ids[0], 'foo');
-  assert.equal(ids[1], 'foo-2');
-});
-
-test('GFM table preserves inline-code | and align on th/td; container tables skip .md2-error and preserve line numbers', () => {
-  // Container-embedded GFM table (no blank line after <div> -> handled by convertContainerTables/gfmTableToHtml)
-  const containerMd = [
-    '<div>',
-    '| Expr | Center | Right |',
-    '| :--- | :---: | ---: |',
-    '| `a | b` | mid | 42 |',
-    '</div>',
-    '',
-    '# Line Seven Heading',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(containerMd);
-  assert.ok(html.includes('<code>a | b</code>'), `inline-code pipe split cell in container table:\n${html}`);
-  assert.ok(/<th[^>]*align="center"/.test(html) && /<td[^>]*align="center"/.test(html), 'center align missing on th/td');
-  assert.ok(/<th[^>]*align="right"/.test(html) && /<td[^>]*align="right"/.test(html), 'right align missing on th/td');
-  assert.ok(/<h1[^>]*data-source-line="7"/.test(html), `line number drifted after container table:\n${html}`);
-
-  // Standard top-level GFM table with escaped pipe in inline code
-  const gfmMd = '| Expr | Center | Right |\n| :--- | :---: | ---: |\n| `a \\| b` | mid | 42 |';
-  const gfmHtml = UnifiedRenderer.renderMarkdown(gfmMd);
-  assert.ok(gfmHtml.includes('>a | b</code>'), `GFM table escaped pipe broken:\n${gfmHtml}`);
-  assert.ok(/<th[^>]*align="center"/.test(gfmHtml) && /<td[^>]*align="right"/.test(gfmHtml));
-
-  // Real invalid md2 merge table emits .md2-error <pre>, NOT converted into <table>, and preserves line numbers!
-  const brokenMd2 = [
-    '| A | B |',
-    '| --- | --- |',
-    '| ^^ | x |',
-    '',
-    '# After Error',
-  ].join('\n');
-  const md2Html = UnifiedRenderer.renderMarkdown(brokenMd2);
-  assert.ok(md2Html.includes('<div class="md2-error">'), `expected .md2-error block:\n${md2Html}`);
-  assert.ok(!/<div class="md2-error">[\s\S]*<table\b/.test(md2Html), 'convertContainerTables corrupted .md2-error <pre>');
-  assert.ok(/<h1[^>]*data-source-line="5"/.test(md2Html), `line number drifted after .md2-error:\n${md2Html}`);
-});
-
-test('raw HTML <code>a &lt; b</code> is not double-escaped and footnotes with & in ID resolve cleanly', () => {
-  const codeHtml = UnifiedRenderer.renderMarkdown('Raw <code>a &lt; b</code> stays single-escaped.');
-  assert.ok(!codeHtml.includes('&amp;lt;') && !codeHtml.includes('&#x26;lt;'), `double-escaped entity in <code>:\n${codeHtml}`);
-  assert.ok(/<code>a (?:&lt;|&#x3C;) b<\/code>/i.test(codeHtml), `expected single-escaped <code>a < b</code>:\n${codeHtml}`);
-
-  const fnHtml = UnifiedRenderer.renderMarkdown('Ref[^a&b] here.\n\n[^a&b]: Ampersand footnote.');
-  assert.ok(fnHtml.includes('Ampersand footnote.'), `footnote with & ID failed to resolve:\n${fnHtml}`);
-  assert.ok(fnHtml.includes('class="footnote-ref"'), 'missing footnote-ref link');
-});
-
-test('normalizeListIndentation resets stack so nested ordered lists do NOT corrupt later 4-space code blocks', () => {
-  const md = [
-    '1. Outer item',
-    '   1. Nested item',
-    '',
-    '## Section After List',
-    '',
-    '    const preserved = 42;',
-    '    return preserved;',
-  ].join('\n');
-
-  const html = UnifiedRenderer.renderMarkdown(md);
-  assert.ok(
-    /<pre[^>]*><code[^>]*>[\s\S]*const preserved = 42;/.test(html),
-    `4-space indented code block after nested ordered list degraded to <p>:\n${html}`,
-  );
-});
+testRenderer({ test, UnifiedRenderer, loadBuiltUnifiedBundle });
 
 /* =========================================================================
  * 3. Pure Logic: editor6, preview-editor, preview, exporters, quickopen, store, tree
@@ -490,6 +190,14 @@ test('isSameOrChildPath enforces separator boundaries (prevents /ws/doc matching
   assert.equal(normalizeFsPath('/ws/docs///a.md/'), '/ws/docs/a.md');
   assert.equal(normalizeFsPath('C:\\Users\\Me\\Notes\\'), 'C:/Users/Me/Notes');
   assert.equal(normalizeFsPath('/'), '/');
+  assert.equal(normalizeFsPath('/../../'), '/');
+  assert.equal(normalizeFsPath('C:\\WS\\..\\..\\'), 'C:/');
+  assert.equal(normalizeFsPath('a/../../b'), '../b');
+  assert.equal(normalizeFsPath('\\\\host\\share\\..\\data'), '//host/share/data');
+  assert.equal(isSameOrChildPath('/ws/../outside', '/ws'), false);
+  assert.equal(isSameOrChildPath('C:\\WS\\..\\outside', 'c:/ws', true), false);
+  assert.equal(isSameOrChildPath('/ws/./sub/../a.md', '/ws/.'), true);
+  assert.equal(isSameOrChildPath('/ws/sub/../../a.md', '/ws'), false);
 
   assert.equal(isSameOrChildPath('/ws/doc', '/ws/doc'), true);
   assert.equal(isSameOrChildPath('/ws/doc/a.md', '/ws/doc'), true);
@@ -740,266 +448,8 @@ test('tree.js pathExists handles Rust file_meta returning null (missing path) wi
   assert.ok(fnMatch[0].includes('isDirectory'), 'pathExists must also check isDirectory for folders');
 });
 
-/* =========================================================================
- * 4. Bundle Size Audit (Lean release build — no 27.4 MB inline sourcemap!)
- * ========================================================================= */
-console.log('\n[build] Bundle size audit & no inline sourcemap in release bundles');
+testContracts({ test, root, i18nEnMac, i18nEnWin, editor6Mod, themePresetsMod });
 
-test('src/lib/*.js bundles are lean (< 3 MB cold-start total), minified, and free of inline sourcemaps', () => {
-  const coldFiles = ['unified-bundle.js', 'cm6-bundle.js', 'app-bundle.js'];
-  const lazyFiles = ['mermaid-bundle.js', 'html2canvas-bundle.js'];
-  let coldTotal = 0;
-
-  for (const name of coldFiles) {
-    const p = path.join(root, 'src/lib', name);
-    assert.ok(fs.existsSync(p), `missing bundle: src/lib/${name}`);
-    const st = fs.statSync(p);
-    coldTotal += st.size;
-    // Check tail for inline sourcemap
-    const fd = fs.openSync(p, 'r');
-    const tailLen = Math.min(4096, st.size);
-    const buf = Buffer.alloc(tailLen);
-    fs.readSync(fd, buf, 0, tailLen, st.size - tailLen);
-    fs.closeSync(fd);
-    assert.ok(!buf.toString('utf8').includes('sourceMappingURL=data:'), `inline sourcemap leaked into ${name}`);
-  }
-  for (const name of lazyFiles) {
-    const p = path.join(root, 'src/lib', name);
-    assert.ok(fs.existsSync(p), `missing lazy bundle: src/lib/${name}`);
-    assert.ok(fs.statSync(p).size > 10_000, `lazy bundle looks empty: ${name}`);
-  }
-  // Baseline cold-start was ~41.93 MB (app-bundle 39.7 MB + cm6 1.24 MB + unified 1.01 MB)
-  assert.ok(coldTotal < 3 * 1024 * 1024, `cold-start JS too large: ${(coldTotal / (1024 * 1024)).toFixed(2)} MB`);
-  console.log(`    [bundle] cold-start JS = ${(coldTotal / (1024 * 1024)).toFixed(2)} MB (baseline 41.93 MB, -${((1 - coldTotal / 41_929_000) * 100).toFixed(1)}%)`);
-});
-
-/* =========================================================================
- * 5. i18n Parity, Platform Shortcut Adaptation & styles.css Contracts
- * ========================================================================= */
-console.log('\n[contracts] i18n parity, platform shortcuts & styles.css contract checks');
-
-test('i18n adapts shortcuts on Win/Linux and has 100% zh/en key & placeholder parity for all tr() & Plan B keys', () => {
-  assert.equal(i18nEnMac.adaptShortcut('Save (⌘S)'), 'Save (⌘S)');
-  assert.equal(i18nEnWin.adaptShortcut('Save (⌘S)'), 'Save (Ctrl+S)');
-  assert.equal(i18nEnWin.adaptShortcut('Zen (⇧⌘↵)'), 'Zen (F11)');
-  assert.equal(i18nEnWin.adaptShortcut('Palette (⇧⌘P)'), 'Palette (Ctrl+Shift+P)');
-  assert.equal(i18nEnWin.adaptShortcut('Delete (⌘⌫)'), 'Delete (Delete)');
-  assert.equal(i18nEnWin.adaptShortcut('Split (⌥⌘2)'), 'Split (Ctrl+Alt+2)');
-  assert.ok(!/[⌘⇧⌥↵⌫]/.test(i18nEnWin.t('tb.new')), 'Win/Linux translation must not leak macOS glyphs');
-
-  const i18nSrc = fs.readFileSync(path.join(root, 'src/app/i18n.js'), 'utf8');
-  const dictMatch = i18nSrc.match(/const DICT = (\{[\s\S]*?\n\});/);
-  assert.ok(dictMatch, 'could not locate DICT in src/app/i18n.js');
-  const DICT = new Function('return ' + dictMatch[1])();
-  const zhKeys = Object.keys(DICT.zh).sort();
-  const enKeys = Object.keys(DICT.en).sort();
-  assert.deepEqual(zhKeys.filter((k) => !(k in DICT.en)), [], 'keys in zh missing in en');
-  assert.deepEqual(enKeys.filter((k) => !(k in DICT.zh)), [], 'keys in en missing in zh');
-
-  const placeholders = (s) => Array.from(String(s).matchAll(/\{(\w+)\}/g), (m) => m[1]).sort();
-  for (const k of zhKeys) {
-    assert.deepEqual(
-      placeholders(DICT.zh[k]),
-      placeholders(DICT.en[k]),
-      `placeholder mismatch on "${k}": zh="${DICT.zh[k]}" vs en="${DICT.en[k]}"`,
-    );
-  }
-
-  // Every direct tr('...') across ALL src/app/**/*.js and every data-i18n="..." in src/index.html must exist
-  const requiredKeys = new Set();
-  const appDir = path.join(root, 'src/app');
-  const collectJsFiles = (dir, prefix = '') => {
-    const out = [];
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) out.push(...collectJsFiles(full, rel));
-      else if (ent.name.endsWith('.js')) out.push({ rel, full });
-    }
-    return out;
-  };
-  const allAppJs = collectJsFiles(appDir);
-  for (const { full } of allAppJs) {
-    const text = fs.readFileSync(full, 'utf8');
-    for (const m of text.matchAll(/\btr\(\s*['"]([a-zA-Z0-9_.-]+)['"]/g)) {
-      requiredKeys.add(m[1]);
-    }
-  }
-  // Every trOr('...') in Plan B touched files (including split editor/ & main/ submodules) must also exist in both zh & en
-  const planBFiles = [
-    'editor6.js', 'preview-editor.js', 'selection-toolbar.js', 'main.js',
-    'preview.js', 'exporters.js', 'tabs.js', 'tree.js', 'quickopen.js',
-    'search.js', 'history-panel.js', 'diff-view.js', 'ui.js', 'ipc.js',
-  ];
-  for (const { rel, full } of allAppJs) {
-    if (!planBFiles.includes(rel) && !rel.startsWith('editor/') && !rel.startsWith('main/')) continue;
-    const text = fs.readFileSync(full, 'utf8');
-    for (const m of text.matchAll(/\btrOr\(\s*['"]([a-zA-Z0-9_.-]+)['"]/g)) {
-      requiredKeys.add(m[1]);
-    }
-  }
-  const html = fs.readFileSync(path.join(root, 'src/index.html'), 'utf8');
-  for (const m of html.matchAll(/data-i18n="([a-zA-Z0-9_.-]+)"/g)) {
-    requiredKeys.add(m[1]);
-  }
-  for (const mustHave of [
-    'cmd.commandsShort', 'cmd.lineShort', 'cmd.modeHeadings', 'sel.selection', 'status.cursorTitle',
-    'close.unsavedTitle', 'close.unsavedSingle', 'close.unsavedMulti', 'close.saveAll', 'close.discard',
-    'cmd.insertTable', 'cmd.formatTable', 'cmd.typewriterMode', 'cmd.switchWorkspace',
-    'set.typewriterMode', 'set.showHiddenFiles', 'ipc.errBinary', 'ipc.errTooLarge', 'ipc.errExists',
-    'preview.frontmatter', 'preview.copySvg', 'preview.copySource', 'preview.zoomDiagram',
-    'preview.mermaidError', 'export.exporting', 'export.htmlDone', 'export.pngDone',
-    'export.pdfPrintPrompt', 'export.pdfPrintReady', 'export.pngScaled',
-    'export.richCopied', 'export.plainCopied', 'export.filterHtml', 'export.filterPng',
-  ]) {
-    requiredKeys.add(mustHave);
-  }
-
-  const missing = Array.from(requiredKeys).filter((k) => !(k in DICT.zh) || !(k in DICT.en));
-  assert.deepEqual(missing, [], `required i18n keys missing from zh/en DICT: ${missing.join(', ')}`);
-});
-
-test('modular src/styles/*.css and bundled src/lib/styles.css include all Plan B selectors with balanced braces', () => {
-  const stylesDir = path.join(root, 'src/styles');
-  const styleFiles = fs.readdirSync(stylesDir)
-    .filter((f) => f.endsWith('.css') && f !== 'index.css')
-    .sort();
-  assert.ok(styleFiles.length >= 6, 'expected modular CSS files under src/styles/');
-  let css = '';
-  for (const fname of styleFiles) {
-    const part = fs.readFileSync(path.join(stylesDir, fname), 'utf8');
-    const partOpens = (part.match(/\{/g) || []).length;
-    const partCloses = (part.match(/\}/g) || []).length;
-    assert.equal(partOpens, partCloses, `unbalanced CSS braces in src/styles/${fname}: {=${partOpens} vs }=${partCloses}`);
-    css += '\n' + part;
-  }
-  const bundledCssPath = path.join(root, 'src/lib/styles.css');
-  assert.ok(fs.existsSync(bundledCssPath), 'src/lib/styles.css must be built by build.mjs');
-  const bundledCss = fs.readFileSync(bundledCssPath, 'utf8');
-  assert.ok(!/@import\b/.test(bundledCss), 'bundled src/lib/styles.css must have zero unresolved @import rules');
-  const required = [
-    ".markdown-body th[align='left']",
-    ".markdown-body th[align='center']",
-    ".markdown-body th[align='right']",
-    '.markdown-body .md2-error',
-    '.find-count.is-error',
-    '.markdown-body .fm-frontmatter',
-    '.markdown-body .fm-frontmatter-summary',
-    '.markdown-body table.fm-frontmatter-table',
-    '.markdown-body .mermaid-toolbar',
-    '.markdown-body .mermaid-action-btn',
-    '.markdown-body .mermaid-container.mermaid-zoomable',
-    '#fm-print-sheet',
-    '@media print',
-    'html.print-light-paper',
-    '.cm-foldGutter',
-    '.cm-matchingBracket',
-    '.cm-selectionMatch',
-    '.cm-dropCursor',
-    '.choice-actions',
-    '.btn.danger',
-    '.recent-ws-chip',
-    '#workspace-name.is-clickable',
-    '.tree-drop-target',
-    '.zen-exit-btn',
-  ];
-  for (const sel of required) {
-    assert.ok(css.includes(sel), `missing CSS selector/rule in src/styles/*.css: ${sel}`);
-  }
-  const opens = (css.match(/\{/g) || []).length;
-  const closes = (css.match(/\}/g) || []).length;
-  assert.equal(opens, closes, `unbalanced CSS braces: {=${opens} vs }=${closes}`);
-  assert.ok(
-    !/\.mermaid-container\s+svg\s*\{[^}]*width:\s*100%\s*!important/s.test(css),
-    'mermaid-container svg must not force width: 100% !important',
-  );
-  assert.ok(css.includes('.cm-md-table-line'), 'missing .cm-md-table-line table editor styling');
-  assert.ok(css.includes('.cm-table-bar'), 'missing .cm-table-bar inline toolbar styling');
-  assert.ok(css.includes('.cs-theme-preview'), 'missing .cs-theme-preview styling');
-});
-
-test('Tauri capabilities allow window destroy/close so Windows & macOS apps can exit cleanly', () => {
-  const cap = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/capabilities/default.json'), 'utf8'));
-  assert.ok(Array.isArray(cap.permissions), 'capabilities.permissions must be an array');
-  assert.ok(cap.permissions.includes('core:window:allow-close'), 'missing core:window:allow-close');
-  assert.ok(cap.permissions.includes('core:window:allow-destroy'), 'missing core:window:allow-destroy');
-});
-
-test('table editing helpers: findPipeOffsets, findAllTableBlocks, addTableColumn, deleteTableRow', () => {
-  const { findPipeOffsets, findAllTableBlocks, addTableColumn, deleteTableRow } = editor6Mod;
-  const line = '| `a|b` | x\\|y | ok |';
-  const pipes = findPipeOffsets(line);
-  assert.deepEqual(
-    pipes.map((i) => line[i]),
-    ['|', '|', '|', '|'],
-  );
-  assert.equal(pipes.length, 4, 'must ignore | inside inline code and escaped \\|');
-
-  const docLines = [
-    '```md',
-    '| fake | code |',
-    '| --- | --- |',
-    '| 1 | 2 |',
-    '```',
-    '',
-    '| 名称 | 值 |',
-    '| --- | ---: |',
-    '| A | 10 |',
-    '| B | 20 |',
-  ];
-  const blocks = findAllTableBlocks(docLines);
-  assert.deepEqual(blocks, [{ start: 6, end: 9 }], 'must skip tables inside fenced code blocks');
-
-  const added = addTableColumn(['| A | B |', '| --- | ---: |', '| 1 | 2 |'], 0, '中列');
-  assert.equal(added.colIndex, 1);
-  assert.ok(added.text.includes('中列'));
-  assert.equal(added.text.split('\n').length, 3);
-
-  const deleted = deleteTableRow(['| A | B |', '| --- | --- |', '| 1 | 2 |', '| 3 | 4 |'], 2);
-  assert.equal(deleted.text.split('\n').length, 3);
-  assert.ok(deleted.text.includes('| 3'));
-  const cleared = deleteTableRow(['| A | B |', '| --- | --- |', '| 3 | 4 |'], 2);
-  assert.equal(cleared.text.split('\n').length, 3, 'deleting last body row should clear rather than break table');
-  assert.ok(!cleared.text.includes('3'));
-});
-
-test('AI theme prompt tone detection & parser strictly honor explicit light/dark background intent', () => {
-  const { detectPromptTone, parseAiThemeResponse, tokensFromColors, luminance, contrastRatio } = themePresetsMod;
-  assert.equal(detectPromptTone('浅色背景，深蓝色点缀，学院风'), 'light');
-  assert.equal(detectPromptTone('背景为浅米白色，墨绿标题'), 'light');
-  assert.equal(detectPromptTone('warm ivory light background with deep navy accent'), 'light');
-  assert.equal(detectPromptTone('深色背景，亮青色文字，赛博朋克'), 'dark');
-  assert.equal(detectPromptTone('dark charcoal background with pastel pink'), 'dark');
-
-  // Even when a model ignores "浅色背景" and returns dark bg/accent, parser must enforce light bg + readable ink
-  const badDarkReply = JSON.stringify({
-    tone: 'dark',
-    bg: '#121826',
-    fg: '#E6EDF3',
-    accent: '#1E3A5F',
-    palette: ['#2B6CB0', '#2F855A', '#B7791F'],
-  });
-  const parsedLight = parseAiThemeResponse(badDarkReply, '浅色背景，深蓝点缀');
-  assert.equal(parsedLight.tone, 'light');
-  assert.ok(luminance(parsedLight.roles.bg) >= 195, `expected light bg, got ${parsedLight.roles.bg}`);
-  assert.ok(contrastRatio(parsedLight.roles.bg, parsedLight.roles.fg) >= 5.5, 'ink contrast must be >= 5.5');
-
-  const tokens = tokensFromColors(parsedLight.colors, parsedLight.tone, parsedLight.roles);
-  assert.ok(luminance(tokens['--ed-bg']) >= 195, `tokensFromColors must keep light bg, got ${tokens['--ed-bg']}`);
-
-  // Explicit warm ivory light background from JSON is preserved verbatim
-  const goodLightReply = '```json\n{"tone":"light","bg":"#FAF5E8","fg":"#231F1A","accent":"#2E6F5E","palette":["#9C4221","#3B5998","#7C4D8B"]}\n```';
-  const parsedIvory = parseAiThemeResponse(goodLightReply, '米白纸张浅色背景，抹茶绿主色');
-  assert.equal(parsedIvory.tone, 'light');
-  assert.equal(parsedIvory.roles.bg, '#FAF5E8');
-  const ivoryTokens = tokensFromColors(parsedIvory.colors, parsedIvory.tone, parsedIvory.roles);
-  assert.equal(ivoryTokens['--ed-bg'], '#FAF5E8');
-
-  // Legacy hex-only fallback still respects explicit light prompt even with dark accent on line 1
-  const legacyHex = '#1E3A5F\n#2F855A\n#B7791F\n#805AD5\n#C53030';
-  const parsedLegacy = parseAiThemeResponse(legacyHex, '浅色背景，深蓝主色');
-  assert.equal(parsedLegacy.tone, 'light');
-  assert.ok(luminance(parsedLegacy.roles.bg) >= 195);
-});
-
+testPreview({ test, previewEditorMod, loadEditorSub, UnifiedRenderer });
+testAppearance({ test, themePresetsMod, loadCjsSync, makeFakeStorage });
 console.log(`\n${passed} passed, ${failed} failed`);

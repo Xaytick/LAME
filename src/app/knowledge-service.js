@@ -1,27 +1,24 @@
 // 知识库前端门面：管理知识库列表、工作区级启用选择、同步进度与检索取消。
-import { listen } from '@tauri-apps/api/event';
-import * as ipc from './ipc.js';
-import { scopeMatchesPath, scopeRootWithin } from './knowledge-path.js';
+import { listen as listenEvent } from '@tauri-apps/api/event';
+import * as backend from './ipc.js';
+import { scopeMatchesPath, scopeRootWithin, scopeIsExact } from './knowledge-path.js';
 
 const SELECTED_KEY = 'lame.kb.selected.v1';
 const DISCLOSED_KEY = 'lame.kb.disclosed.v1';
 
 function loadMap(key) {
-  try {
-    const raw = JSON.parse(localStorage.getItem(key) || '{}');
-    return raw && typeof raw === 'object' ? raw : {};
-  } catch (_) {
-    return {};
-  }
+  const raw = localStorage.getItem(key);
+  if (raw === null) return {};
+  const map = JSON.parse(raw);
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw new TypeError(key);
+  return map;
 }
 
 function saveMap(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch (_) {}
+  localStorage.setItem(key, JSON.stringify(value));
 }
 
-export function createKnowledgeService({ getWorkspace = () => null } = {}) {
+export function createKnowledgeService({ getWorkspace = () => null, ipc = backend, listen = listenEvent } = {}) {
   let bases = [];
   let loaded = false;
   let selectedByWs = loadMap(SELECTED_KEY);
@@ -37,14 +34,13 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
   let pathTimer = null;
   let workspaceTimer = null;
   const pendingPaths = new Set();
+  const resync = new Set();
 
   const wsKey = () => getWorkspace() || '__global__';
 
   function notify() {
     const snap = getState();
-    for (const fn of stateListeners) {
-      try { fn(snap); } catch (_) {}
-    }
+    for (const fn of stateListeners) fn(snap);
   }
 
   function isBaseEnabled(b) {
@@ -134,18 +130,11 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
 
   async function ensureListening() {
     if (unlistenProgress) return;
-    try {
-      unlistenProgress = await listen('knowledge-progress', (event) => {
-        const p = event.payload || {};
-        if (p.baseId && (p.type === 'done' || p.type === 'failed' || p.type === 'cancelled')) {
-          activeOps.delete(p.baseId);
-        }
-        for (const fn of progressListeners) {
-          try { fn(p); } catch (_) {}
-        }
-        notify();
-      });
-    } catch (_) {}
+    unlistenProgress = await listen('knowledge-progress', (event) => {
+      const p = event.payload;
+      for (const fn of progressListeners) fn(p);
+      notify();
+    });
   }
 
   async function refresh() {
@@ -224,12 +213,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     return updateBaseOptions(baseId, { usageStatus });
   }
 
-  async function getDefaultMemoryDir() {
-    try {
-      return await ipc.knowledgeDefaultMemoryDir();
-    } catch (_) {
-      return null;
-    }
+  function getDefaultMemoryDir() {
+    return ipc.knowledgeDefaultMemoryDir();
   }
 
   async function feedback(noteId, action) {
@@ -280,6 +265,9 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     } finally {
       activeOps.delete(baseId);
       notify();
+      if (resync.delete(baseId) && bases.some(b => b.id === baseId && isBaseEnabled(b))) {
+        await syncBaseQuiet(baseId);
+      }
     }
   }
 
@@ -300,15 +288,46 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
 
   async function syncBaseQuiet(baseId) {
     if (activeOps.has(baseId)) {
+      resync.add(baseId);
       markBaseStale(baseId, { count: 1, reason: 'disk' });
       return;
     }
     try {
       await sync(baseId);
-    } catch (_) {
-      // 自动对账失败时不打断编辑，但温和标记过期，让侧栏展示一键「立即同步」提示。
+    } catch (error) {
+      console.error('Knowledge sync failed', baseId, error);
       markBaseStale(baseId, { count: 1, reason: 'sync-error' });
     }
+  }
+
+  function getCoverageForPath(targetPath) {
+    const coverage = [];
+    for (const { id, name, usageStatus = 'enabled', scopes } of bases) {
+      let match;
+      for (const scope of scopes) {
+        if (!scopeMatchesPath(scope, targetPath)) continue;
+        const exact = scopeIsExact(scope, targetPath);
+        if (!match || exact) match = { id, name, kind: scope.kind, usageStatus, exact };
+        if (exact) break;
+      }
+      if (match) coverage.push(match);
+    }
+    return coverage;
+  }
+
+  async function reconcile(paths, changed = []) {
+    const affected = bases.filter(base => isBaseEnabled(base) && (
+      changed.includes(base.id) || base.scopes.some(scope =>
+        paths.some(path => scopeMatchesPath(scope, path) || scopeRootWithin(scope, path)))
+    ));
+    for (const base of affected) await syncBaseQuiet(base.id);
+  }
+
+  async function relocateScopes(fromPath, toPath) {
+    const changed = await ipc.knowledgeRelocateScopes(fromPath, toPath);
+    await refresh();
+    await reconcile([fromPath, toPath], changed);
+    return changed;
   }
 
   /** 保存、重命名、删除后按路径对账：只有范围命中的知识库才重新同步。 */
@@ -320,13 +339,7 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
       const paths = Array.from(pendingPaths);
       pendingPaths.clear();
       await refresh();
-      for (const base of bases) {
-        if (!isBaseEnabled(base)) continue;
-        const scopes = Array.isArray(base.scopes) ? base.scopes : [];
-        if (scopes.some((scope) => paths.some((p) => scopeMatchesPath(scope, p) || scopeRootWithin(scope, p)))) {
-          await syncBaseQuiet(base.id);
-        }
-      }
+      await reconcile(paths);
     }, delay);
   }
 
@@ -447,6 +460,8 @@ export function createKnowledgeService({ getWorkspace = () => null } = {}) {
     deleteBase,
     addSources,
     removeSource,
+    getCoverageForPath,
+    relocateScopes,
     sync,
     syncMany,
     syncAffectedPath,

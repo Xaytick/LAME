@@ -19,8 +19,9 @@ export function createMenusShortcuts(ctx) {
     isMac,
     fmtShortcut,
     samePath,
-    inPath,
   } = ctx;
+
+  const reportActionError = error => ui.toast(ipc.describeError(error), { error: true });
 
   /* ================================================================= 上下文菜单 */
   function editorContextMenu({ x, y, hasSelection, editor: cm, actions }) {
@@ -121,8 +122,23 @@ export function createMenusShortcuts(ctx) {
 
   /* ================================================================= 命令面板清单 */
   function buildPaletteCommands() {
+    const path = activeTab()?.path;
+    const actions = ctx.pathActions;
+    const pathCommand = (id, label, run) => ({
+      id: 'path.' + id, label, category: tr('side.files'),
+      keywords: 'path ' + id, run: () => Promise.resolve().then(run).catch(reportActionError),
+    });
     const cmds = [
+      ...(path ? [
+        pathCommand('copyRelative', tr('paths.relative'), () => actions.copyRelativePath(path)),
+        pathCommand('copyMarkdownLink', tr('paths.markdown'), () => actions.copyMarkdownLink(path)),
+        pathCommand('moveCurrent', tr('paths.moveTo'), () => actions.openMoveDialog({ path, name: basename(path), is_dir: false })),
+        pathCommand('attachAgent', tr('paths.attach'), () => actions.attachToAgent(path)),
+        pathCommand('addToKb', tr('paths.add'), () => ui.showMenu($('btn-cmd-palette'), actions.buildAddToKbItems(path, false))),
+      ] : []),
       { id: 'file.new', category: tr('side.files'), label: tr('menu.new'), hint: fmtShortcut('⌘N', 'Ctrl+N'), keywords: 'new file create', run: () => ctx.newFile() },
+      { id: 'tpl.open', category: tr('side.files'), label: tr('tplCenter.cmdOpen'), hint: fmtShortcut('⇧⌘M', 'Ctrl+Shift+M'), keywords: 'template center new from template 模板 模板中心 新建', run: () => ctx.openTemplates({ mode: 'browse' }) },
+      { id: 'tpl.saveCurrent', category: tr('side.files'), label: tr('tplCenter.cmdSaveCurrent'), keywords: 'save current document as template 存为模板 保存模板', run: () => ctx.openTemplates({ mode: 'save-current' }) },
       { id: 'file.open', category: tr('side.files'), label: tr('menu.openFile'), hint: fmtShortcut('⌘O', 'Ctrl+O'), keywords: 'open file', run: () => ctx.pickAndOpen() },
       { id: 'file.folder', category: tr('side.files'), label: tr('menu.openFolder'), keywords: 'folder workspace open', run: () => ctx.pickFolderAndOpen() },
       { id: 'file.save', category: tr('side.files'), label: tr('menu.save'), hint: fmtShortcut('⌘S', 'Ctrl+S'), keywords: 'save', run: () => ctx.saveTab() },
@@ -163,6 +179,7 @@ export function createMenusShortcuts(ctx) {
       { id: 'nav.gotoLine', category: tr('side.outline'), label: trOr('cmd.lineShort', '跳转到行'), hint: 'Ctrl+G', keywords: 'goto line number', run: () => refs.quickopen && refs.quickopen.open(':') },
       { id: 'nav.kb', category: tr('kb.title'), label: tr('kb.title'), hint: fmtShortcut('⇧⌘K', 'Ctrl+Shift+K'), keywords: 'knowledge base rag', run: () => ctx.selectPane('knowledge') },
       { id: 'ai.chat', category: 'Agent', label: tr('tb.chat'), hint: fmtShortcut('⌘L', 'Ctrl+L'), keywords: 'agent chat ai panel', run: () => refs.chat && refs.chat.toggle() },
+      { id: 'auto.open', category: 'Agent', label: tr('auto.open'), keywords: 'automation workflow rules auto 自动化 规则 流程', run: () => refs.chat.openAutomations() },
       { id: 'ai.edit', category: 'Agent', label: tr('menu.chatTemplate'), hint: fmtShortcut('⌘J', 'Ctrl+J'), keywords: 'agent edit polish translate', run: () => refs.chat && refs.chat.openEditor(null, { source: 'shortcut' }) },
       { id: 'ai.askSel', category: 'Agent', label: trOr('edit.askAgent', '发给 Agent 对话'), hint: fmtShortcut('⇧⌘L', 'Ctrl+Shift+L'), keywords: 'ask agent selection', run: () => ctx.askAgentAboutSelection() },
       { id: 'doc.history', category: tr('side.files'), label: tr('menu.history'), hint: fmtShortcut('⌥⌘Y', 'Ctrl+Alt+H'), keywords: 'version history git', run: () => refs.historyPanel && refs.historyPanel.open() },
@@ -179,8 +196,10 @@ export function createMenusShortcuts(ctx) {
           exporters.copyRichHTML($('preview'), tab ? { markdown: tab.doc, docPath: tab.path, softBreaks: !!prefs.softBreaks } : {});
         },
       },
+      { id: 'safety.recovery', category: tr('safety.title'), label: tr('safety.recovery'), keywords: 'recover drafts', run: () => ctx.safety.view().catch(reportActionError) },
+      { id: 'safety.exportDiag', category: tr('safety.title'), label: tr('safety.exportDiag'), keywords: 'export diagnostics logs', run: () => ctx.safety.exportReport().catch(reportActionError) },
       { id: 'app.settings', category: tr('menu.settings'), label: tr('menu.settings'), hint: fmtShortcut('⌘,', 'Ctrl+,'), keywords: 'settings preferences', run: () => ctx.openSettings() },
-      { id: 'app.devtools', category: tr('menu.settings'), label: tr('menu.devtools'), keywords: 'devtools inspect', run: () => ipc.openDevtools().catch(() => {}) },
+      { id: 'app.devtools', category: tr('menu.settings'), label: tr('menu.devtools'), keywords: 'devtools inspect', run: () => ipc.openDevtools().catch(reportActionError) },
     ];
 
     // 最近工作区直达切换命令
@@ -246,7 +265,7 @@ export function createMenusShortcuts(ctx) {
       case 'edit.redo': return cm && cm.execCommand('redo');
       case 'edit.cut': return cm && navigator.clipboard.writeText(cm.getSelection()).then(() => cm.replaceSelection(''));
       case 'edit.copy': return cm && navigator.clipboard.writeText(cm.getSelection());
-      case 'edit.paste': return cm && navigator.clipboard.readText().then((t) => cm.replaceSelection(t)).catch(() => {});
+      case 'edit.paste': return cm && navigator.clipboard.readText().then((t) => cm.replaceSelection(t)).catch(reportActionError);
       case 'edit.select_all': return cm && cm.execCommand('selectAll');
       case 'edit.find': return refs.findByCtl && refs.findByCtl.open(false);
       case 'edit.find_in_files': ctx.selectPane('search'); if (refs.search) refs.search.focus(); return undefined;
@@ -257,7 +276,7 @@ export function createMenusShortcuts(ctx) {
       case 'view.typewriter': return ctx.toggleTypewriterMode();
       case 'view.sidebar': return ctx.toggleSidebar();
       case 'view.outline': return ctx.selectPane('outline');
-      case 'view.devtools': return ipc.openDevtools().catch(() => {});
+      case 'view.devtools': return ipc.openDevtools().catch(reportActionError);
       case 'help.shortcuts': return ctx.openSettings({ section: 'about' });
       default: return undefined;
     }
@@ -267,6 +286,8 @@ export function createMenusShortcuts(ctx) {
     const anchor = $('btn-menu');
     ui.showMenu(anchor, [
       { label: tr('menu.new'), hint: fmtShortcut('⌘N', 'Ctrl+N'), onClick: () => ctx.newFile() },
+      { label: tr('tplCenter.cmdOpen'), hint: fmtShortcut('⇧⌘M', 'Ctrl+Shift+M'), onClick: () => ctx.openTemplates({ mode: 'browse' }) },
+      { label: tr('tplCenter.cmdSaveCurrent'), disabled: !activeTab(), onClick: () => ctx.openTemplates({ mode: 'save-current' }) },
       { label: tr('menu.openFile'), hint: fmtShortcut('⌘O', 'Ctrl+O'), onClick: () => ctx.pickAndOpen() },
       { label: tr('menu.openFolder'), onClick: () => ctx.pickFolderAndOpen() },
       { label: trOr('tb.cmdPalette', '命令面板'), hint: fmtShortcut('⇧⌘P', 'Ctrl+Shift+P'), onClick: () => refs.quickopen.open('>') },
@@ -294,7 +315,7 @@ export function createMenusShortcuts(ctx) {
       { label: tr('menu.settings'), hint: fmtShortcut('⌘,', 'Ctrl+,'), onClick: () => ctx.openSettings() },
       { label: tr('menu.quickOpen'), hint: fmtShortcut('⌘P', 'Ctrl+P'), onClick: () => refs.quickopen.open('') },
       { sep: true },
-      { label: tr('menu.devtools'), onClick: () => ipc.openDevtools().catch(() => {}) },
+      { label: tr('menu.devtools'), onClick: () => ipc.openDevtools().catch(reportActionError) },
       { label: tr('menu.quit'), danger: true, onClick: () => ctx.requestAppExit({ quit: true }) },
     ]);
   }
@@ -303,7 +324,6 @@ export function createMenusShortcuts(ctx) {
     const idx = state.tabs.findIndex((t) => t.id === tab.id);
     const hasRight = idx >= 0 && idx < state.tabs.length - 1;
     const hasClosed = Array.isArray(session.closedTabs) && session.closedTabs.length > 0;
-    const inWs = Boolean(tab.path && state.workspace && inPath(tab.path, state.workspace));
 
     ui.showContextMenu(x, y, [
       { label: tr('tab.close'), hint: fmtShortcut('⌘W', 'Ctrl+W'), onClick: () => ctx.closeTab(tab.id) },
@@ -328,31 +348,14 @@ export function createMenusShortcuts(ctx) {
         disabled: !hasClosed,
         onClick: () => ctx.reopenClosedTab(),
       },
-      { sep: true },
-      {
-        label: trOr('tab.revealSidebar', '在侧栏定位'),
-        disabled: !inWs,
-        onClick: () => {
-          ctx.selectPane('files');
-          refs.tree.revealPath(tab.path);
-        },
-      },
-      {
-        label: tr('tab.copyPath'),
-        disabled: !tab.path,
-        onClick: () => tab.path && navigator.clipboard.writeText(tab.path).then(() => ui.toast(tr('toast.pathCopied'))),
-      },
-      {
-        label: tr('tab.reveal'),
-        disabled: !tab.path,
-        onClick: () => tab.path && ipc.revealInFolder(tab.path, false).catch(() => {}),
-      },
+      ...(tab.path ? [{ sep: true }, ...ctx.pathActions.menuItems({ path: tab.path, name: tab.name, is_dir: false })] : []),
     ]);
   }
 
   /* ================================================================= 快捷键 */
   function isBlockingModalOpen() {
-    const modalIds = ['settings', 'skills-dialog', 'apply-dialog', 'ai-dialog', 'history-dialog'];
+    if (document.querySelector('dialog[open]')) return 'dialog';
+    const modalIds = ['settings', 'templates-modal', 'skills-dialog', 'apply-dialog', 'ai-dialog', 'history-dialog'];
     for (const id of modalIds) {
       const el = $(id);
       if (el && !el.classList.contains('hidden')) return id;
@@ -365,7 +368,7 @@ export function createMenusShortcuts(ctx) {
     const mod = (e) => (isMac() ? e.metaKey : e.ctrlKey);
 
     document.addEventListener('keydown', (e) => {
-      if (isImeComposing(e)) return;
+      if (isImeComposing(e) || document.querySelector('dialog.safety-modal[open]')) return;
 
       if (ui.lightboxOpen()) {
         if (e.key === 'Escape') {
@@ -495,6 +498,7 @@ export function createMenusShortcuts(ctx) {
           return;
         }
         if (k === 'e') { e.preventDefault(); ctx.doExport('html'); return; }
+        if (k === 'm') { e.preventDefault(); ctx.openTemplates({ mode: 'browse' }); return; }
         if (e.key === '[' || e.code === 'BracketLeft') { e.preventDefault(); ctx.switchTabByOffset(-1); return; }
         if (e.key === ']' || e.code === 'BracketRight') { e.preventDefault(); ctx.switchTabByOffset(1); return; }
         if (isMac() && k === 'g' && refs.findByCtl && refs.findByCtl.isOpen()) {

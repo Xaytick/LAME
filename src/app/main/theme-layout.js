@@ -1,7 +1,7 @@
 // 主题解析与应用、字体、视图/分屏/专注/打字机布局、设置偏好联动与分隔条拖拽。
 import { prefs, savePrefs } from '../store.js';
 import { getScheme } from '../color-schemes.js';
-import { themeVars, getPreset, tokensFromColors, resolveParams, luminance } from '../theme-presets.js';
+import { themeVars, getPreset, tokensFromColors, resolveParams, schemeTone, ED_VAR_KEYS } from '../theme-presets.js';
 import * as ui from '../ui.js';
 import { t as tr, locale as uiLocale, setLocale } from '../i18n.js';
 
@@ -13,18 +13,9 @@ export function createThemeLayout(ctx) {
     const preset = getPreset(id);
     if (preset) return { id, tokens: preset.tokens, tone: preset.tone };
     const scheme = getScheme(id);
-    if (scheme && scheme.colors && scheme.colors.length) {
-      const inferredTone = scheme.tone || (scheme.roles && scheme.roles.bg
-        ? (luminance(scheme.roles.bg) < 128 ? 'dark' : 'light')
-        : (luminance(scheme.colors[0].hex) < 128 ? 'dark' : 'light'));
-      const tokens = tokensFromColors(scheme.colors, inferredTone, scheme.roles);
-      if (tokens) {
-        return {
-          id,
-          tokens,
-          tone: inferredTone,
-        };
-      }
+    if (scheme) {
+      const tone = schemeTone(scheme);
+      return { id, tone, tokens: tokensFromColors(scheme.colors, tone, scheme.roles), schemeParams: scheme.params };
     }
     const ink = getPreset('ink');
     return { id: 'ink', tokens: ink.tokens, tone: ink.tone };
@@ -34,10 +25,10 @@ export function createThemeLayout(ctx) {
     return resolveActiveTheme().tone;
   }
 
-  function applyThemeStudio(root) {
-    const active = resolveActiveTheme();
-    const params = resolveParams(prefs.theme, active.id);
+  function applyThemeStudio(root, active = resolveActiveTheme()) {
+    const params = resolveParams(prefs.theme, active.id, active.schemeParams);
     const vars = themeVars(active.tokens, active.tone, params);
+    for (const key of ED_VAR_KEYS) if (!(key in vars)) root.style.removeProperty(key);
     Object.entries(vars).forEach(([k, v]) => root.style.setProperty(k, v));
     root.dataset.themeStudio = active.id;
   }
@@ -67,7 +58,7 @@ export function createThemeLayout(ctx) {
 
     root.dataset.mode = mode;
     root.dataset.scheme = active.id;
-    applyThemeStudio(root);
+    applyThemeStudio(root, active);
     updateThemeToggleIcon(mode);
 
     const hlLight = $('hljs-light');
@@ -94,11 +85,7 @@ export function createThemeLayout(ctx) {
     let candidate = desiredTone === 'dark' ? (prefs.lastDarkTheme || 'ink') : (prefs.lastLightTheme || 'paper');
     const preset = getPreset(candidate);
     const scheme = !preset ? getScheme(candidate) : null;
-    const candTone = preset
-      ? preset.tone
-      : scheme && scheme.colors && scheme.colors.length
-        ? (scheme.tone || (luminance(scheme.colors[0].hex) < 128 ? 'dark' : 'light'))
-        : null;
+    const candTone = preset ? preset.tone : scheme && schemeTone(scheme);
     if (candTone !== desiredTone) {
       candidate = desiredTone === 'dark' ? 'ink' : 'paper';
     }
@@ -120,6 +107,7 @@ export function createThemeLayout(ctx) {
 
   function syncModeButtons() {
     const mode = prefs.viewMode;
+    const isV = prefs.splitDir === 'v';
     const pairs = [
       ['editor', [$('mode-editor'), $('btn-mode-editor')]],
       ['split', [$('mode-split'), $('btn-mode-split')]],
@@ -130,6 +118,16 @@ export function createThemeLayout(ctx) {
         if (!btn) continue;
         btn.classList.toggle('active', mode === m);
         btn.setAttribute('aria-pressed', String(mode === m));
+        if (m === 'split') {
+          btn.dataset.splitDir = isV ? 'v' : 'h';
+          const use = btn.querySelector('use');
+          if (use) use.setAttribute('href', isV ? '#i-split-v' : '#i-split');
+          const tip = mode === 'split'
+            ? tr(isV ? 'tb.splitActiveV' : 'tb.splitActiveH')
+            : tr(isV ? 'tb.splitV' : 'tb.splitH');
+          btn.title = tip;
+          btn.setAttribute('aria-label', tip);
+        }
       }
     }
   }
@@ -166,11 +164,6 @@ export function createThemeLayout(ctx) {
     if (splitBtn) {
       splitBtn.textContent = prefs.splitDir === 'v' ? tr('set.vertical') : tr('set.horizontal');
       splitBtn.classList.toggle('on', prefs.viewMode === 'split');
-    }
-    const tbSplitDir = $('btn-split-dir');
-    if (tbSplitDir) {
-      tbSplitDir.classList.toggle('active', prefs.viewMode === 'split' && prefs.splitDir === 'v');
-      tbSplitDir.title = prefs.splitDir === 'v' ? tr('set.vertical') : tr('set.horizontal');
     }
     $('sb-wrap')?.classList.toggle('on', !!prefs.lineWrap);
 
@@ -253,6 +246,7 @@ export function createThemeLayout(ctx) {
     prefs.splitDir = prefs.splitDir === 'v' ? 'h' : 'v';
     savePrefs();
     applyLayout();
+    ui.toast(tr(prefs.splitDir === 'v' ? 'tb.switchedSplitV' : 'tb.switchedSplitH'), { duration: 1400 });
   }
 
   function toggleSidebar() {
@@ -277,7 +271,7 @@ export function createThemeLayout(ctx) {
 
   function onPrefChange(key, value) {
     if (key === '__reset__') {
-      if (uiLocale() !== prefs.language) setLocale(prefs.language).catch(() => {});
+      if (uiLocale() !== prefs.language) setLocale(prefs.language).catch(error => ui.toast(String(error), { error: true }));
       applyTheme();
       applyFonts();
       applyLayout();

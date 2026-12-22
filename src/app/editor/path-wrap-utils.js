@@ -1,29 +1,13 @@
 // 路径规范化、选区定界符包裹、正则替换展开、文档相对链接与图片扩展名推导（纯逻辑，零浏览器/DOM 依赖）
 
-/** 规范化文件系统路径：统一正斜杠、折叠重复斜杠、去尾部斜杠（保留根 / 或 C:/）。 */
+import { normalizePath, isSameOrChildPath as containsPath } from '../paths.js';
+
 export function normalizeFsPath(p, caseInsensitive = false) {
-  if (!p) return '';
-  let s = String(p).replace(/\\/g, '/');
-  const isUnc = s.startsWith('//');
-  s = isUnc ? '//' + s.slice(2).replace(/\/+/g, '/') : s.replace(/\/+/g, '/');
-  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) {
-    s = s.replace(/\/+$/, '');
-  }
-  return caseInsensitive ? s.toLowerCase() : s;
+  return normalizePath(p, { caseInsensitive });
 }
 
-/**
- * 精确判断 path 是否等于 base 或位于 base 目录内部（按路径分隔符边界匹配）。
- * 彻底杜绝 `/ws/docs/a.md`.startsWith(`/ws/doc`) 导致的目录前缀碰撞。
- */
 export function isSameOrChildPath(path, base, caseInsensitive = false) {
-  const a = normalizeFsPath(path, caseInsensitive);
-  const b = normalizeFsPath(base, caseInsensitive);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  if (b === '/') return a.startsWith('/');
-  if (b.endsWith('/')) return a.startsWith(b);
-  return a.startsWith(b + '/');
+  return containsPath(path, base, { caseInsensitive });
 }
 
 /** 选区包裹定界符映射：选中文字后直接敲定界符自动首尾包裹并保留内部选区。 */

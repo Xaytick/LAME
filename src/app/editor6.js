@@ -10,7 +10,8 @@ import { createPreviewEditor } from './preview-editor.js';
 import * as ipc from './ipc.js';
 import { t as tr } from './i18n.js';
 
-import { guessImageExt, resolveDocLink } from './editor/path-wrap-utils.js';
+import { bindImageInput } from './editor/image-input.js';
+import { resolveDocLink } from './editor/path-wrap-utils.js';
 import { buildMarkdownHighlightExtension, createPreviewPostProcess } from './editor/highlight.js';
 import {
   continueListCM,
@@ -21,6 +22,7 @@ import {
 } from './editor/cm-commands.js';
 import { createViewHelpers, makeCmShim } from './editor/cm-shim.js';
 import { createTableUI } from './editor/table-ui.js';
+import { flushActiveTable } from './editor/preview-table-widget.js';
 import { createFindController } from './editor/find-controller.js';
 import { createEditorActions } from './editor/actions.js';
 
@@ -52,11 +54,8 @@ export {
 } from './editor/table-utils.js';
 
 function trOr(key, fallback) {
-  try {
-    const val = tr(key);
-    if (val && val !== key) return val;
-  } catch (_) {}
-  return fallback;
+  const val = tr(key);
+  return val === key ? fallback : val;
 }
 
 /* =========================================================================
@@ -91,6 +90,7 @@ export function createEditor({
   const { State, View, Language, Commands, LangMarkdown, Search, Autocomplete } = CM6;
   const { EditorState, StateField, StateEffect, Compartment, Transaction, Prec } = State;
   const { EditorView, Decoration, WidgetType, keymap, lineNumbers, highlightActiveLine, drawSelection } = View;
+  const changeOrigin = State.Annotation.define();
   const { defaultKeymap, history, historyKeymap, indentWithTab } = Commands;
   const { markdown, markdownLanguage, deleteMarkupBackward } = LangMarkdown;
   const undo = CM6.undo || (Commands && Commands.undo);
@@ -113,7 +113,9 @@ export function createEditor({
   });
 
   // ---- 表格编辑态增强：等宽排版、表头/分隔行/斑马纹/竖线柔化 + 光标入表内联工具条 ----
+  const previewEditor = createPreviewEditor({ State, View });
   const { tableVisualField } = createTableUI({
+    previewEditor,
     StateField,
     EditorView,
     Decoration,
@@ -133,7 +135,6 @@ export function createEditor({
   const foldCompartment = new Compartment();
   const typewriterCompartment = new Compartment();
 
-  const previewEditor = createPreviewEditor({ State, View });
   let wwOn = false;
   let lineNumbersOn = !!prefs.lineNumbers;
   let lineWrapOn = prefs.lineWrap !== false;
@@ -162,6 +163,10 @@ export function createEditor({
     },
   });
 
+  function currentLineNumExt() {
+    return !wwOn && lineNumbersOn ? lineNumbers() : [];
+  }
+
   function currentFoldExt() {
     if (!Language) return [];
     const exts = [];
@@ -189,7 +194,7 @@ export function createEditor({
       return;
     }
     if (/^(https?:|mailto:)/i.test(href)) {
-      ipc.openPath(href).catch(() => {});
+      ipc.openPath(href).catch(error => console.error('Failed to open preview link', error));
       return;
     }
     if (/\.(md|markdown|mdown|mkd)(#.*)?$/i.test(href) && onOpenFile) {
@@ -200,9 +205,10 @@ export function createEditor({
   }
 
   function currentPreviewExt() {
-    if (!wwOn) return [];
+    if (!wwOn) return markdownHighlightExt;
+    if (!window.UnifiedRenderer) throw new Error('Preview mode requires unified-bundle.js');
     return previewEditor.createExtension({
-      renderer: typeof window !== 'undefined' ? window.UnifiedRenderer : null,
+      renderer: window.UnifiedRenderer,
       hooks: {
         postProcess: previewPostProcess,
         getSoftBreaks: () => softBreaksOn,
@@ -214,6 +220,8 @@ export function createEditor({
         resolveImage: (src) => (resolveImageFn ? resolveImageFn(src) : src),
         onImageClick,
         onOpenLink: defaultOpenLink,
+        onUndo: undo,
+        onRedo: redo,
       },
     });
   }
@@ -224,16 +232,14 @@ export function createEditor({
     typewriterRaf = requestAnimationFrame(() => {
       typewriterRaf = 0;
       if (!typewriterOn || !v.hasFocus) return;
-      try {
-        const head = v.state.selection.main.head;
-        const block = v.lineBlockAt(head);
-        const scroller = v.scrollDOM;
-        if (!block || !scroller || scroller.clientHeight <= 0) return;
-        const target = Math.max(0, block.top + block.height / 2 - scroller.clientHeight / 2);
-        if (Math.abs(scroller.scrollTop - target) > 2) {
-          scroller.scrollTop = target;
-        }
-      } catch (_) {}
+      const head = v.state.selection.main.head;
+      const block = v.lineBlockAt(head);
+      const scroller = v.scrollDOM;
+      if (!block || !scroller || scroller.clientHeight <= 0) return;
+      const target = Math.max(0, block.top + block.height / 2 - scroller.clientHeight / 2);
+      if (Math.abs(scroller.scrollTop - target) > 2) {
+        scroller.scrollTop = target;
+      }
     });
   }
 
@@ -243,13 +249,12 @@ export function createEditor({
       : markdown({ addKeymap: false });
 
     const exts = [
-      lineNumCompartment.of(lineNumbersOn ? lineNumbers() : []),
+      lineNumCompartment.of(currentLineNumExt()),
       foldCompartment.of(currentFoldExt()),
       highlightActiveLine(),
       drawSelection(),
       history(),
       mdExt,
-      markdownHighlightExt,
       findHighlightField,
       tableVisualField,
       Prec ? Prec.high(wrapDelimiterInputHandler) : wrapDelimiterInputHandler,
@@ -273,7 +278,10 @@ export function createEditor({
           if (find.query && !find._suppressDocSync) {
             find._recomputeOnDocChange(u.state);
           }
-          if (onChange) onChange(u.state.doc.toString());
+          if (onChange) {
+            const change = u.transactions.find(tr => tr.annotation(changeOrigin))?.annotation(changeOrigin);
+            onChange(change ? change.text : u.state.doc.toString(), change?.origin, activeTabId);
+          }
         }
         if ((u.docChanged || u.selectionSet) && onCursor) {
           const sel = u.state.selection.main;
@@ -319,7 +327,7 @@ export function createEditor({
   function syncActiveCompartments({ redecorate = false } = {}) {
     const effects = [
       wrapCompartment.reconfigure(lineWrapOn ? EditorView.lineWrapping : []),
-      lineNumCompartment.reconfigure(lineNumbersOn ? lineNumbers() : []),
+      lineNumCompartment.reconfigure(currentLineNumExt()),
       bracketCompartment.reconfigure(autoPairsOn && Autocomplete ? Autocomplete.closeBrackets() : []),
       foldCompartment.reconfigure(currentFoldExt()),
       typewriterCompartment.reconfigure(currentTypewriterExt()),
@@ -356,85 +364,7 @@ export function createEditor({
     });
   }
 
-  // ---- 粘贴/拖入图片：保存前快照目标 tabId 与选区，切换标签也不串写 ----
-  async function handleImageFile(file) {
-    if (!file || !imageCallback) return;
-    const targetTabId = activeTabId;
-    const selSnap = view.state.selection.main;
-    const snapFrom = selSnap.from;
-    const snapTo = selSnap.to;
-    try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const ext = guessImageExt(file);
-      const inserted = await imageCallback({ bytes, ext, file, tabId: targetTabId });
-      if (typeof inserted !== 'string' || !inserted) return;
-
-      if (activeTabId === targetTabId) {
-        const docLen = view.state.doc.length;
-        const from = Math.max(0, Math.min(docLen, snapFrom));
-        const to = Math.max(from, Math.min(docLen, snapTo));
-        view.dispatch({
-          changes: { from, to, insert: inserted },
-          selection: { anchor: from + inserted.length },
-          scrollIntoView: true,
-        });
-        view.focus();
-      } else if (targetTabId && tabStates.has(targetTabId)) {
-        const entry = tabStates.get(targetTabId);
-        const docLen = entry.state.doc.length;
-        const from = Math.max(0, Math.min(docLen, snapFrom));
-        const to = Math.max(from, Math.min(docLen, snapTo));
-        const tr = entry.state.update({
-          changes: { from, to, insert: inserted },
-          selection: { anchor: from + inserted.length },
-        });
-        entry.state = tr.state;
-        if (typeof onBackgroundTabEdit === 'function') {
-          onBackgroundTabEdit(targetTabId, tr.state.doc.toString());
-        }
-      }
-    } catch (err) {
-      console.warn('[editor] image paste/drop failed:', err);
-    }
-  }
-
-  if (imageCallback) {
-    view.contentDOM.addEventListener('paste', (e) => {
-      const dt = e.clipboardData;
-      if (!dt) return;
-      if (dt.items) {
-        for (const item of dt.items) {
-          if (item.type && item.type.indexOf('image') === 0) {
-            const file = item.getAsFile();
-            if (file) {
-              e.preventDefault();
-              handleImageFile(file);
-              return;
-            }
-          }
-        }
-      }
-      if (dt.files && dt.files.length) {
-        const imgFile = Array.from(dt.files).find((f) => f.type && f.type.indexOf('image') === 0);
-        if (imgFile) {
-          e.preventDefault();
-          handleImageFile(imgFile);
-        }
-      }
-    });
-    view.contentDOM.addEventListener('drop', (e) => {
-      const files = e.dataTransfer && e.dataTransfer.files;
-      if (!files || !files.length) return;
-      const imgFiles = Array.from(files).filter((f) => f.type && f.type.indexOf('image') === 0);
-      if (!imgFiles.length) return;
-      e.preventDefault();
-      e.stopPropagation();
-      (async () => {
-        for (const f of imgFiles) await handleImageFile(f);
-      })();
-    });
-  }
+  bindImageInput({ view, imageCallback, getActiveTabId: () => activeTabId, tabStates, onBackgroundTabEdit });
 
   // ---- 滚动同步：通知宿主 ----
   if (onScroll) view.scrollDOM.addEventListener('scroll', onScroll, { passive: true });
@@ -449,7 +379,7 @@ export function createEditor({
   function setLineNumbers(on) {
     lineNumbersOn = !!on;
     configVersion++;
-    view.dispatch({ effects: lineNumCompartment.reconfigure(lineNumbersOn ? lineNumbers() : []) });
+    view.dispatch({ effects: lineNumCompartment.reconfigure(currentLineNumExt()) });
   }
 
   function setAutoPairs(on) {
@@ -481,20 +411,22 @@ export function createEditor({
   function setWysiwyg(on) {
     const next = !!on;
     if (wwOn === next) return;
+    if (wwOn) flushActiveTable(view);
     wwOn = next;
     configVersion++;
     view.dispatch({
       effects: [
         previewCompartment.reconfigure(currentPreviewExt()),
+        lineNumCompartment.reconfigure(currentLineNumExt()),
         foldCompartment.reconfigure(currentFoldExt()),
       ],
     });
-    view.dom.classList.toggle('cm-pv-on', wwOn);
   }
 
   // ---- 每标签独立 EditorState 池生命周期 ----
   function saveActiveTabSnapshot() {
     if (!activeTabId) return;
+    if (wwOn) flushActiveTable(view);
     tabStates.set(activeTabId, {
       state: view.state,
       scrollTop: view.scrollDOM.scrollTop,
@@ -607,6 +539,24 @@ export function createEditor({
     getValue: () => view.state.doc.toString(),
     switchTab,
     reloadTab,
+    flushPending(tabId) {
+      if (wwOn && tabId === activeTabId) flushActiveTable(view);
+    },
+    applyAutomation(tabId, text, origin) {
+      const active = tabId === activeTabId;
+      const cached = tabStates.get(tabId);
+      const state = active ? view.state : cached?.state;
+      if (!state) throw new Error('No editor state for the bound tab');
+      const spec = {
+        changes: { from: 0, to: state.doc.length, insert: text },
+        annotations: [changeOrigin.of({ origin, text }), Transaction.userEvent.of('input.automation')],
+      };
+      if (active) view.dispatch(spec);
+      else {
+        cached.state = state.update(spec).state;
+        onBackgroundTabEdit(tabId, text, origin);
+      }
+    },
     closeTab,
     clearActive,
     selectMatchAt: viewHelpers.selectMatchAt,
@@ -640,9 +590,9 @@ export function createEditor({
     setOnFindUpdate(fn) { onFindUpdateFn = typeof fn === 'function' ? fn : null; },
     setEditorFont(font, size) {
       const dom = view.dom;
-      if (font) dom.style.fontFamily = `"${font}", var(--font-mono)`;
-      else dom.style.removeProperty('font-family');
-      if (size) dom.style.fontSize = `${size}px`;
+      if (font) dom.style.setProperty('--editor-font', `"${font}", var(--font-mono)`);
+      else dom.style.removeProperty('--editor-font');
+      if (size) dom.style.setProperty('--editor-size', `${size}px`);
       view.requestMeasure();
     },
     cursorLine: () => view.state.doc.lineAt(view.state.selection.main.head).number,

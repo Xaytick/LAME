@@ -1,3 +1,59 @@
+/* Preview Pane */
+#preview-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  position: relative;
+}
+#workspace.dir-v #preview-pane,
+#workspace.split-v #preview-pane { border-left: none; border-top: 1px solid var(--border); }
+#workspace.mode-editor #preview-pane,
+#workspace.mode-source #preview-pane { border: none; }
+
+#preview-scroll {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  position: relative;
+}
+#preview {
+  padding: 36px 48px 45vh;
+  max-width: var(--ed-max-width, 760px);
+  margin: 0 auto;
+  position: relative;
+  z-index: 1;
+}
+
+/* Tamed Editorial Cursor Sync Rail (replaces loud blue slab & clipped dot) */
+#preview > *:not(.fm-cursor-mark) { position: relative; z-index: 1; }
+.fm-cursor-mark {
+  position: absolute;
+  left: -16px;
+  right: -8px;
+  pointer-events: none;
+  z-index: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 4.5%, transparent);
+  transition: top 110ms var(--ease-out), height 110ms var(--ease-out);
+}
+.fm-cursor-mark.hidden { display: none; }
+.fm-cursor-mark-bar {
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2.5px;
+  border-radius: 99px;
+  background: var(--accent);
+  opacity: 0.65;
+}
+
 /* ---------------------------------------------------------------- 6. Editorial Prose */
 .markdown-body {
   font-family: var(--preview-font);
@@ -34,13 +90,13 @@
 .markdown-body h5 { font-size: 0.98em; }
 .markdown-body h6 { font-size: 0.92em; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }
 .markdown-body p { margin: 0.78em 0; }
-.markdown-body a {
+.markdown-body a, .cm-pv-link {
   color: var(--accent);
   text-decoration: none;
   border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   transition: border-color var(--dur-fast);
 }
-.markdown-body a:hover { border-bottom-color: var(--accent); }
+.markdown-body a:hover, .cm-pv-link:hover { border-bottom-color: var(--accent); }
 .markdown-body strong { font-weight: 650; }
 .markdown-body del { color: var(--text-faint); }
 .markdown-body hr {
@@ -77,12 +133,14 @@
 .markdown-body li > ul.contains-task-list { padding-left: 0.4em; list-style: none; }
 .markdown-body .task-list-item { display: flex; align-items: baseline; gap: 8px; }
 .markdown-body .task-list-item > input[type='checkbox'] { margin-right: 0; }
-.markdown-body .task-list-item:has(> input[type='checkbox']:checked) {
+.markdown-body .task-list-item:has(> input[type='checkbox']:checked),
+.cm-pv-on .cm-line.cm-pv-line-task-done {
   color: var(--text-faint);
   text-decoration: line-through;
   text-decoration-color: var(--text-faint);
 }
-.markdown-body input[type='checkbox'] {
+.markdown-body input[type='checkbox'],
+.cm-pv-task {
   appearance: none;
   width: 14px;
   height: 14px;
@@ -94,9 +152,12 @@
   cursor: pointer;
   transition: background var(--dur-fast), border-color var(--dur-fast);
 }
-.markdown-body input[type='checkbox']:hover { border-color: var(--accent); }
-.markdown-body input[type='checkbox']:checked { background: var(--accent-solid); border-color: var(--accent-solid); }
-.markdown-body input[type='checkbox']:checked::after {
+.markdown-body input[type='checkbox']:hover,
+.cm-pv-task:hover { border-color: var(--accent); }
+.markdown-body input[type='checkbox']:checked,
+.cm-pv-task:checked { background: var(--accent-solid); border-color: var(--accent-solid); }
+.markdown-body input[type='checkbox']:checked::after,
+.cm-pv-task:checked::after {
   content: '';
   position: absolute;
   left: 3.5px;
@@ -109,7 +170,7 @@
 }
 
 /* Inline Code & Elevated Code Blocks */
-.markdown-body code {
+.markdown-body code, .cm-pv-code {
   font-family: var(--code-font);
   font-size: 0.88em;
   background: var(--code-bg);

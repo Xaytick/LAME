@@ -5,6 +5,14 @@
 @import "./04-workspace-editor.css";
 @import "./05-preview-statusbar.css";
 @import "./06-overlays-modals.css";
+@import "./06-dialogs.css";
+@import "./06-appearance.css";
+@import "./06-templates.css";
+@import "./06-safety.css";
 @import "./07-chat-agent.css";
+@import "./07-automations.css";
 @import "./08-knowledge-base.css";
+@import "./08-paths.css";
+@import "./09-print-tables.css";
 @import "./09-themes-livepreview-print.css";
+@import "./09-preview-editor.css";

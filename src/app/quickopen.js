@@ -2,6 +2,8 @@
 // 即使未打开文件夹，仍可搜索已打开标签、最近文件、文档大纲、行号与全部命令。
 import { t as tr } from './i18n.js';
 import * as ipc from './ipc.js';
+import { formatDisplayPath } from './paths.js';
+import { toast } from './ui.js';
 import { prefs } from './store.js';
 
 function trOr(key, fallback, vars) {
@@ -10,19 +12,7 @@ function trOr(key, fallback, vars) {
 }
 
 function shortenPath(fullPath, workspace) {
-  const norm = String(fullPath || '').replace(/\\/g, '/');
-  if (workspace) {
-    const ws = String(workspace).replace(/\\/g, '/').replace(/\/+$/, '');
-    if (norm.startsWith(ws + '/')) {
-      const rel = norm.slice(ws.length + 1);
-      return rel.replace(/[^/]+$/, '').replace(/\/$/, '');
-    }
-  }
-  const home = norm
-    .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
-    .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
-    .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/, '~');
-  return home.replace(/[^/]+$/, '').replace(/\/$/, '');
+  return formatDisplayPath(fullPath, workspace).dir;
 }
 
 function isWordBoundary(raw, idx) {
@@ -682,14 +672,10 @@ export function createQuickOpen({
       .searchFiles(ws, null, 20000, { showHidden })
       .then((res) => {
         if (seq !== indexSeq || getWorkspace() !== ws) return [];
-        wsFiles = Array.isArray(res) ? res : [];
+        wsFiles = res;
         cacheRoot = ws;
         cacheShowHidden = showHidden;
         return wsFiles;
-      })
-      .catch(() => {
-        if (seq === indexSeq && getWorkspace() === ws) wsFiles = [];
-        return [];
       })
       .finally(() => {
         if (seq === indexSeq) {
@@ -716,7 +702,7 @@ export function createQuickOpen({
     input.setSelectionRange(input.value.length, input.value.length);
     renderModeBar(detectMode(input.value).mode, true);
     refreshList();
-    ensureWorkspaceIndex();
+    await ensureWorkspaceIndex().catch(error => toast(ipc.describeError(error), { error: true }));
   }
 
   function close(restoreFocus = true) {

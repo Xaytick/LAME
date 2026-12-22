@@ -7,6 +7,8 @@
 //   把图片以 data URL 随请求发送（需服务商支持 vision）；文本文件读前若干字符作摘要。
 // - AI 请求复用 ipc.aiChat（密钥仍只在 Rust 侧），失败不静默重试，直接显示可操作错误。
 import { prefs, savePrefs } from './store.js';
+import { pulseButton, showMenu } from './ui.js';
+import { t as tr } from './i18n.js';
 import { createAgentEdit } from './agent-edit.js';
 import { createSessions } from './chat/sessions.js';
 import { createCitationsUi } from './chat/citations-ui.js';
@@ -14,6 +16,8 @@ import { createMessageRenderer } from './chat/render.js';
 import { createPatchReview } from './chat/patch-review.js';
 import { createAttachments } from './chat/attachments.js';
 import { createSkillsUi } from './chat/skills-ui.js';
+import { automationCard } from './chat/automation-card.js';
+import { createAutomationsUI } from './chat/automations-ui.js';
 import { createComposer } from './chat/composer.js';
 import { createSendPipeline } from './chat/send-pipeline.js';
 
@@ -36,10 +40,12 @@ function svgEl(id, cls = 'ico') {
 }
 
 export function createChat({
+  service, listenStream,
+  automation,
   editor,
   getEditor = null,
   getContext,
-  getWorkspace,
+  getWorkspace, getWorkspaceFiles, getKnowledgeCoverage,
   openSettings,
   onLayoutChange,
   onVersionRecorded,
@@ -75,6 +81,7 @@ export function createChat({
   }
 
   function setOpen(open) {
+    if (!open) automations.close();
     panel.classList.toggle('hidden', !open);
     if (splitter) splitter.classList.toggle('hidden', !open);
     const btnChat = $('btn-chat');
@@ -86,7 +93,7 @@ export function createChat({
     if (onLayoutChange) onLayoutChange();
     setTimeout(() => {
       if (editorRefresh) editorRefresh();
-      if (open) inputEl.focus();
+      if (open && isOpen() && $('automation-drawer').hidden) inputEl.focus();
     }, 30);
   }
 
@@ -130,6 +137,7 @@ export function createChat({
   });
 
   patchCtrl = createPatchReview({
+    captureDocument: automation.captureDocument, isCurrent: automation.isCurrent,
     dom: {
       applyDialog: $('apply-dialog'),
       applyScopeEl: $('apply-scope'),
@@ -147,6 +155,7 @@ export function createChat({
   });
 
   attachmentsCtrl = createAttachments({
+    getWorkspace, onOpenPath,
     dom: {
       panel,
       attachmentsEl: $('chat-attachments'),
@@ -172,6 +181,9 @@ export function createChat({
     svgEl,
     getActiveSession: () => sessionsCtrl.active(),
     isBusy: () => sendCtrl.isBusy(),
+    renderProposal: (msg, retry) => automationCard({
+      msg, retry, automation, automations, session: sessionsCtrl.active(), getWorkspace,
+    }),
     openApply: (msg) => patchCtrl.openApply(msg),
     onInsertAtCursor,
     onReplaceSelection,
@@ -203,7 +215,7 @@ export function createChat({
       s.messages = s.messages.filter((m) => m !== msg && m !== prev);
       sessionsCtrl.persist();
       rendererCtrl.renderMessages();
-      sendCtrl.send(prev.content, atts);
+      sendCtrl.send(prev.content, atts, { automationIntent: prev.automationIntent });
     },
     onRetryMessage: (msg) => {
       const s = sessionsCtrl.active();
@@ -211,12 +223,12 @@ export function createChat({
       const idx = s.messages.indexOf(msg);
       const last = idx > 0 ? s.messages[idx - 1] : null;
       if (!last || last.role !== 'user') return;
-      s.messages = s.messages.filter((m) => m !== msg);
+      s.messages = s.messages.filter((m) => m !== msg && m !== last);
       last.status = 'ready';
       last.attachments = (last.attachments || []).map((a) => ({ ...a, status: 'ready' }));
       sessionsCtrl.persist();
       rendererCtrl.renderMessages();
-      sendCtrl.send(last.content, last.attachments);
+      sendCtrl.send(last.content, last.attachments, { automationIntent: last.automationIntent });
     },
   });
 
@@ -241,6 +253,8 @@ export function createChat({
   });
 
   composerCtrl = createComposer({
+    getWorkspaceFiles, getKnowledgeCoverage,
+    readConfig: service?.aiConfigGet,
     dom: {
       emptyEl: $('chat-empty'),
       inputEl,
@@ -271,7 +285,21 @@ export function createChat({
     skillsUi: skillsCtrl,
   });
 
+  const automations = createAutomationsUI({
+    automation, isBusy: () => sendCtrl.isBusy(),
+    onUseExample: prompt => sendCtrl.send(prompt, null, { automationIntent: true }),
+    onRulesChanged: () => rendererCtrl.refreshProposals(),
+  });
+  const resetDrawer = automations.workspaceChanged;
+  automations.workspaceChanged = () => {
+    sessionsCtrl.ensureSession();
+    sessionsCtrl.renderSessions();
+    rendererCtrl.renderMessages();
+    resetDrawer();
+  };
+
   sendCtrl = createSendPipeline({
+    automation, service, listenStream,
     dom: {
       messagesEl: $('chat-messages'),
       inputEl,
@@ -285,7 +313,35 @@ export function createChat({
     composerCtrl,
   });
 
-  if ($('chat-close')) $('chat-close').addEventListener('click', () => setOpen(false));
+  function openAutomations() {
+    if (!isOpen()) setOpen(true);
+    automations.open();
+  }
+
+  const toggleChat = (e) => {
+    if (e?.currentTarget) pulseButton(e.currentTarget);
+    setOpen(!isOpen());
+  };
+  $('btn-chat').addEventListener('click', toggleChat);
+  $('sb-chat')?.addEventListener('click', toggleChat);
+  $('btn-automations').addEventListener('click', (e) => {
+    pulseButton(e.currentTarget);
+    if (isOpen()) automations.toggle();
+    else openAutomations();
+  });
+  $('chat-more')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    pulseButton(e.currentTarget);
+    const hasMessages = Boolean(sessionsCtrl.active()?.messages?.length);
+    showMenu(e.currentTarget, [
+      { label: tr('chat.exportSessionTip'), disabled: !hasMessages, onClick: () => sessionsCtrl.exportActiveSession() },
+      { label: tr('chat.clearSessionTip'), danger: true, disabled: !hasMessages, onClick: () => sessionsCtrl.clearActiveSession() },
+      { sep: true },
+      { label: tr('skills.title'), onClick: () => skillsCtrl.openSkillsManager() },
+      { label: tr('auto.open'), onClick: () => openAutomations() },
+    ]);
+  });
+  $('chat-close').addEventListener('click', () => setOpen(false));
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && skillsCtrl.isManagerOpen()) {
@@ -326,12 +382,19 @@ export function createChat({
 
   return {
     init,
+    automations,
     open: () => setOpen(true),
     close: () => setOpen(false),
-    toggle: () => setOpen(!isOpen()),
+    toggle: toggleChat,
+    openAutomations,
     isOpen,
     setRefresh,
+    relocatePaths: (from, to) => {
+      composerCtrl.closeMentions();
+      attachmentsCtrl.relocatePaths(from, to);
+    },
     refreshContext: () => {
+      attachmentsCtrl.renderAttachments();
       composerCtrl.updateContextChip();
       composerCtrl.updateSendState();
     },

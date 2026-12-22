@@ -27,27 +27,37 @@ export function displayWidth(str) {
   return w;
 }
 
-function findUnescapedPipes(lineText) {
-  const s = String(lineText || '');
+// Only paired, equal-length backtick runs protect pipes. An unfinished
+// code span during typing must not consume the rest of the table row.
+export function tableCodeRanges(text) {
+  if (!text.includes('`')) return [];
+  const runs = Array.from(text.matchAll(/`+/g));
+  const next = new Map(), pairs = new Map();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const len = runs[i][0].length;
+    if (next.has(len)) pairs.set(i, next.get(len));
+    next.set(len, i);
+  }
+  const ranges = [];
+  for (let i = 0; i < runs.length; i++) {
+    if (!pairs.has(i)) continue;
+    const start = runs[i].index;
+    let slash = start;
+    while (slash && text[slash - 1] === '\\') slash--;
+    if ((start - slash) % 2) continue;
+    i = pairs.get(i);
+    ranges.push([start, runs[i].index + runs[i][0].length]);
+  }
+  return ranges;
+}
+
+function findUnescapedPipes(text) {
+  const ranges = tableCodeRanges(text);
   const pipes = [];
-  let inCodeTicks = 0;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '\\' && inCodeTicks === 0) {
-      i++;
-      continue;
-    }
-    if (ch === '`') {
-      let run = 1;
-      while (i + run < s.length && s[i + run] === '`') run++;
-      if (inCodeTicks === 0) inCodeTicks = run;
-      else if (inCodeTicks === run) inCodeTicks = 0;
-      i += run - 1;
-      continue;
-    }
-    if (ch === '|' && inCodeTicks === 0) {
-      pipes.push(i);
-    }
+  for (let i = 0, r = 0; i < text.length; i++) {
+    if (r < ranges.length && i === ranges[r][0]) i = ranges[r++][1] - 1;
+    else if (text[i] === '\\') i++;
+    else if (text[i] === '|') pipes.push(i);
   }
   return pipes;
 }
@@ -377,28 +387,7 @@ export function computeTableEnter(lines, lineIdx0) {
 
 /** 扫描表格行中所有未转义且不在行内代码中的结构竖线 `|` 偏移位置（纯函数）。 */
 export function findPipeOffsets(lineText) {
-  const s = String(lineText || '');
-  const offsets = [];
-  let inCode = 0;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '\\' && inCode === 0) {
-      i++;
-      continue;
-    }
-    if (ch === '`') {
-      let run = 1;
-      while (i + run < s.length && s[i + run] === '`') run++;
-      if (inCode === 0) inCode = run;
-      else if (inCode === run) inCode = 0;
-      i += run - 1;
-      continue;
-    }
-    if (ch === '|' && inCode === 0) {
-      offsets.push(i);
-    }
-  }
-  return offsets;
+  return findUnescapedPipes(String(lineText || ''));
 }
 
 /** 在表格指定列之后插入一列并按中文显示宽度自动对齐（纯函数）。 */

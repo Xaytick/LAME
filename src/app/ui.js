@@ -48,6 +48,119 @@ export function toast(message, { error = false, duration, action = null } = {}) 
   return { dismiss };
 }
 
+/** 短促按钮按压/完成脉冲反馈，让高频无弹窗动作也有明确视觉确认。 */
+export function pulseButton(el, { duration = 360 } = {}) {
+  if (!el || !el.classList) return;
+  clearTimeout(el._pulseTimer);
+  el.classList.remove('btn-pulsed');
+  void el.offsetWidth;
+  el.classList.add('btn-pulsed');
+  el._pulseTimer = setTimeout(() => {
+    el.classList.remove('btn-pulsed');
+  }, duration);
+}
+
+/* ------------------------------------------------------------------ 快速悬停提示 */
+let tooltipInited = false;
+const TIP_SELECTOR = 'button[title], button[data-tip], .icon-btn[title], .icon-btn[data-tip], .mini-btn[title], .mini-btn[data-tip], .chat-tool-btn[title], .chat-tool-btn[data-tip], .sb-btn[title], .sb-btn[data-tip], .cmd-pill[title], .cmd-pill[data-tip], .chat-session-pill[title], .chat-session-pill[data-tip], .chat-send-icon[title], .chat-send-icon[data-tip], .tree-kb-dot[title], .tree-kb-dot[data-tip]';
+
+/** 全局快速悬停提示：首次 ~180ms 弹出，相邻图标间移动零延迟平滑切换，替代迟缓的原生 title。 */
+export function initFastTooltips() {
+  if (tooltipInited || typeof document === 'undefined') return;
+  tooltipInited = true;
+
+  const tip = document.createElement('div');
+  tip.id = 'fast-tooltip';
+  tip.className = 'fast-tooltip hidden';
+  tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+
+  let target = null;
+  let showTimer = null;
+  let lastHiddenAt = 0;
+
+  function readTipText(el) {
+    if (!el) return '';
+    const liveTitle = el.getAttribute('title');
+    if (liveTitle) {
+      el.dataset.tip = liveTitle;
+      el.removeAttribute('title');
+    }
+    return String(el.dataset.tip || '').trim();
+  }
+
+  function restoreTitle(el) {
+    if (el && el.dataset && el.dataset.tip && !el.hasAttribute('title')) {
+      el.setAttribute('title', el.dataset.tip);
+      delete el.dataset.tip;
+    }
+  }
+
+  function position(el) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    tip.classList.remove('hidden');
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    const preferTop = rect.top > window.innerHeight * 0.55;
+    let top = preferTop ? rect.top - th - 7 : rect.bottom + 7;
+    if (top < 6) top = rect.bottom + 7;
+    if (top + th > window.innerHeight - 6) top = Math.max(6, rect.top - th - 7);
+    const left = Math.max(8, Math.min(window.innerWidth - tw - 8, rect.left + (rect.width - tw) / 2));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function hide() {
+    clearTimeout(showTimer);
+    showTimer = null;
+    if (!tip.classList.contains('hidden')) {
+      tip.classList.add('hidden');
+      lastHiddenAt = Date.now();
+    }
+    restoreTitle(target);
+    target = null;
+  }
+
+  function scheduleShow(el) {
+    const text = readTipText(el);
+    if (!text) return;
+    if (target && target !== el) restoreTitle(target);
+    target = el;
+    clearTimeout(showTimer);
+    const warm = !tip.classList.contains('hidden') || (Date.now() - lastHiddenAt < 450);
+    const run = () => {
+      if (target !== el || !el.isConnected) return;
+      const latest = readTipText(el);
+      if (!latest) { hide(); return; }
+      tip.textContent = latest;
+      position(el);
+    };
+    if (warm) run();
+    else showTimer = setTimeout(run, 180);
+  }
+
+  document.addEventListener('pointerover', (e) => {
+    const el = e.target && e.target.closest ? e.target.closest(TIP_SELECTOR) : null;
+    if (!el) {
+      if (target) hide();
+      return;
+    }
+    if (el !== target) scheduleShow(el);
+  });
+
+  document.addEventListener('pointerout', (e) => {
+    if (!target) return;
+    const to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest(TIP_SELECTOR) : null;
+    if (to !== target) hide();
+  });
+
+  document.addEventListener('pointerdown', hide, true);
+  document.addEventListener('keydown', hide, true);
+  window.addEventListener('scroll', hide, true);
+  window.addEventListener('blur', hide);
+}
+
 /* ------------------------------------------------------------------ 菜单 */
 const menuEl = () => document.getElementById('menu-popover');
 const ctxEl = () => document.getElementById('ctx-menu');

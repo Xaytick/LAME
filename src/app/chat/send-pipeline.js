@@ -1,4 +1,5 @@
 // 消息发送与流式响应管线：知识库检索、技能/上下文/多模态组装、SSE 事件监听、来源固化与取消控制。
+import { classifyAssistantReply, detectAutomationIntent } from '../automation/schema.js';
 import { listen } from '@tauri-apps/api/event';
 import * as ipc from '../ipc.js';
 import { toast } from '../ui.js';
@@ -21,7 +22,56 @@ import {
 } from '../context-builder.js';
 import { EDITOR_KNOWLEDGE, uid } from './stream-utils.js';
 
+// The transport has finished. Keep protocol parsing out of streaming and replay.
+export async function finishReply(msg, result, snapshot, interrupted) {
+  const raw = String(result.content ?? msg.content);
+  const reason = result.finish_reason;
+  const stopped = interrupted() || result.cancelled || ['cancelled', 'stopped'].includes(reason)
+    || ['cancelled', 'stopped'].includes(result.status);
+  const done = !stopped && !result.truncated && !result.error && (!result.status || result.status === 'done')
+    && (['stop', 'end_turn', 'done', 'completed'].includes(reason) || (!reason && result.status === 'done'));
+  msg.content = raw.trim();
+  msg.status = stopped ? 'stopped' : done ? 'done' : 'truncated';
+  msg.finishReason = reason;
+  if (msg.status !== 'done') {
+    msg.edits = [];
+    if (msg.automationIntent || /(?:`{3,}|~{3,})[ \t]*lame-automation/i.test(raw)) {
+      msg.automationProposal = { status: 'error', error: tr(stopped ? 'chat.stopped' : 'auto.incomplete') };
+    }
+    return;
+  }
+
+  const reply = classifyAssistantReply(raw);
+  if (reply.kind === 'proposal' || reply.kind === 'error') {
+    msg.edits = [];
+    if (reply.kind === 'error') {
+      msg.automationProposal = { status: 'error', error: reply.error };
+      return;
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(reply.rule));
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    if (interrupted()) {
+      msg.status = 'stopped';
+      msg.automationProposal = { status: 'error', error: tr('chat.stopped') };
+      return;
+    }
+    const hash = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+    msg.automationProposal = { status: 'ready', rule: reply.rule, hash };
+    return;
+  }
+  const detected = parseEdits(msg.content);
+  if (detected.edits.length) msg.patch = attachEditAnchors(detected.edits, snapshot, 1);
+  const cites = extractCitations(msg.content, result.citations);
+  if (cites.length) {
+    msg.citations = cites;
+    msg.content = linkCitationMarks(msg.content, cites);
+  }
+}
+
 export function createSendPipeline({
+  automation,
+  service = ipc,
+  listenStream = listen,
   dom,
   editor,
   knowledgeService,
@@ -47,18 +97,18 @@ export function createSendPipeline({
 
   async function cancelStream() {
     turnCancelled = true;
-    if (activeKbOpId && knowledgeService) {
-      try { await knowledgeService.cancel(activeKbOpId); } catch (_) {}
-    }
-    if (!streamRequestId) return;
     try {
-      await ipc.aiChatStreamCancel(streamRequestId);
-    } catch (_) {}
+      if (activeKbOpId && knowledgeService) await knowledgeService.cancel(activeKbOpId);
+      if (streamRequestId) await service.aiChatStreamCancel(streamRequestId);
+    } catch (error) {
+      toast(ipc.describeError(error), { error: true });
+    }
   }
 
-  async function send(text, overrideAttachments = null) {
+  async function send(text, overrideAttachments = null, options = {}) {
     const content = String(text || inputEl.value || '').trim();
     if (!content || busy) return;
+    const automationIntent = options.automationIntent === true || detectAutomationIntent(content);
     composerCtrl.pushInputHistory(content);
     composerCtrl.resetHistoryCursor();
     const suggested = skillsCtrl.recommendSkill(content);
@@ -70,13 +120,13 @@ export function createSendPipeline({
     const userMsg = {
       id: uid(),
       role: 'user',
-      content,
+      automationIntent, content,
       ts: Date.now(),
       status: 'sending',
       attachments: usedAttachments.map((a) => ({ ...a, status: 'sending' })),
     };
     s.messages.push(userMsg);
-    const assistantMsg = { id: uid(), role: 'assistant', content: '', ts: Date.now(), status: 'sending', liveStage: {} };
+    const assistantMsg = { id: uid(), role: 'assistant', automationIntent, content: '', ts: Date.now(), status: 'sending', liveStage: {} };
     s.messages.push(assistantMsg);
     activeAssistantMsg = assistantMsg;
     setBusyState(true);
@@ -98,10 +148,12 @@ export function createSendPipeline({
     turnCancelled = false;
     const turnDocSnapshot = editor && editor.cm ? String(editor.cm.getValue() || '').split('\n') : [];
     const { streamRenderer } = rendererCtrl;
+    const interrupted = () => turnCancelled || activeTurnId !== turnId || sessionsCtrl.getActiveId() !== s.id
+      || sessionsCtrl.workspace() !== s.workspace;
 
     try {
       const prevHistory = s.messages
-        .filter((m) => m.status !== 'error' && m !== assistantMsg && m !== userMsg)
+        .filter((m) => !['error', 'stopped', 'truncated'].includes(m.status) && !m.automationProposal && (!m.automationIntent || m === userMsg) && m !== assistantMsg && m !== userMsg)
         .map((m) => ({ role: m.role, content: m.content }));
       const selectedKbIds = knowledgeService ? knowledgeService.getSelectedIds() : [];
       let kbHits = [];
@@ -172,13 +224,19 @@ export function createSendPipeline({
       }
 
       const rawHistory = s.messages
-        .filter((m) => m.status !== 'error' && m !== assistantMsg)
+        .filter((m) => !['error', 'stopped', 'truncated'].includes(m.status) && !m.automationProposal && (!m.automationIntent || m === userMsg) && m !== assistantMsg)
         .map((m) => ({ role: m.role, content: m.content }));
       const skillPrompts = skillsCtrl.buildActiveSkillPrompts();
       const hasSelection = composerCtrl.getContextMode() === 'selection'
         || Boolean(editor && editor.cm && typeof editor.cm.somethingSelected === 'function' && editor.cm.somethingSelected());
       const effectiveWebSearch = composerCtrl.isWebSearchEnabled() && !shouldSkipWebSearch(content, { hasSelection });
-      const ctxBuilt = composerCtrl.buildContextMessage(usedAttachments, kbHits, rawHistory, content);
+      const hints = automationIntent ? await automation.proposalHints() : null;
+      if (interrupted()) {
+        assistantMsg.status = userMsg.status = 'stopped';
+        userMsg.attachments.forEach(a => { a.status = 'ready'; });
+        return;
+      }
+      const ctxBuilt = composerCtrl.buildContextMessage(usedAttachments, kbHits, rawHistory, content, hints, skillPrompts);
       const kbTelemetry = kbState !== 'off'
         ? extractRetrievalTelemetry(kbRawRes, {
           usedCount: (ctxBuilt.usedSources || []).length,
@@ -207,9 +265,11 @@ export function createSendPipeline({
         '你是 LAME 编辑器内的 Markdown 协作 Agent。回答要简洁、具体、可执行。',
         '默认使用简体中文；用户用英文提问时用英文回答。',
         EDITOR_KNOWLEDGE,
-        '当用户要求修改文档/选区时，只输出编辑指令，不要输出解释或整篇文档：',
-        'REPLACE 起-止\n新内容（可多行）\nDELETE 起-止\nINSERT N\n新内容（可多行）\nEND',
-        '行号必须取自带行号的原文；只输出改动行，没改的行不要重复。只是问问题时正常回答，不要输出编辑指令。',
+        ctxBuilt.automationPrompt || [
+          '当用户要求修改文档/选区时，只输出编辑指令，不要输出解释或整篇文档：',
+          'REPLACE 起-止\n新内容（可多行）\nDELETE 起-止\nINSERT N\n新内容（可多行）\nEND',
+          '行号必须取自带行号的原文；只输出改动行，没改的行不要重复。只是问问题时正常回答，不要输出编辑指令。',
+        ].join('\n'),
         sourceProtocol,
         skillPrompts.join(''),
       ]
@@ -252,9 +312,9 @@ export function createSendPipeline({
       composerCtrl.updateSendState();
       let searchState = effectiveWebSearch ? 'pending' : 'off';
       let searchError = '';
-      const unlisten = await listen('ai-chat-stream', (event) => {
+      const unlisten = await listenStream('ai-chat-stream', (event) => {
         const p = event.payload || {};
-        if (p.request_id !== requestId) return;
+        if (p.request_id !== requestId || turnCancelled) return;
         const payload = p.payload || {};
         if (p.type === 'searching') {
           if (!assistantMsg.content) {
@@ -284,7 +344,8 @@ export function createSendPipeline({
           assistantMsg.status = 'streaming';
           if (isFirstChunk) streamRenderer.flushNow(assistantMsg);
           else streamRenderer.schedule(assistantMsg);
-        } else if (p.type === 'cancelled') {
+        } else if (p.type === 'cancelled' || p.type === 'stopped') {
+          turnCancelled = true;
           assistantMsg.status = 'stopped';
         }
       });
@@ -293,7 +354,12 @@ export function createSendPipeline({
       try {
         const writeIntent = /(写|创作|扩写|续写|翻译|rewrite|translate|写一篇|起草)/i.test(content);
         const budgetKind = writeIntent ? 'write' : 'chat';
-        res = await ipc.aiChatStream(requestId, messages, {
+        if (interrupted()) {
+          assistantMsg.status = userMsg.status = 'stopped';
+          userMsg.attachments.forEach(a => { a.status = 'ready'; });
+          return;
+        }
+        res = await service.aiChatStream(requestId, messages, {
           maxTokens: outputBudget(budgetKind), temperature: 0.3, webSearch: effectiveWebSearch,
         });
       } finally {
@@ -302,22 +368,9 @@ export function createSendPipeline({
         streamRequestId = null;
       }
 
-      assistantMsg.content = String(res.content || assistantMsg.content || '').trim();
-      const detected = parseEdits(assistantMsg.content);
-      if (detected.edits.length) {
-        assistantMsg.patch = attachEditAnchors(detected.edits, turnDocSnapshot, 1);
-      }
-      assistantMsg.status = res.cancelled || res.finish_reason === 'cancelled' ? 'stopped' : 'sent';
+      await finishReply(assistantMsg, res, turnDocSnapshot, interrupted);
       assistantMsg.model = res.model;
       assistantMsg.latency = res.latency_ms;
-      assistantMsg.finishReason = res.finish_reason;
-      // 联网来源：后端结构化的 url_citation + 正文里的链接标注，去重后随会话持久化
-      const cites = extractCitations(assistantMsg.content, res.citations);
-      if (cites.length) {
-        assistantMsg.citations = cites;
-        // 把正文里的 [1] [2] 编号标注转成指向来源的可点击链接
-        assistantMsg.content = linkCitationMarks(assistantMsg.content, cites);
-      }
       // 固化联网状态：失败或未联网时明确标记，避免用户误以为已查证
       if (effectiveWebSearch) {
         assistantMsg.searchState = searchState;
@@ -338,10 +391,17 @@ export function createSendPipeline({
         if (normKb.length) assistantMsg.kbCitations = normKb;
         if (kbRelated.length) assistantMsg.kbRelated = kbRelated;
       }
-      userMsg.status = res.cancelled ? 'stopped' : 'sent';
-      userMsg.attachments.forEach((a) => (a.status = res.cancelled ? 'ready' : 'sent'));
+      userMsg.status = assistantMsg.status === 'done' ? 'sent' : assistantMsg.status;
+      userMsg.attachments.forEach(a => { a.status = userMsg.status === 'sent' ? 'sent' : 'ready'; });
       s.updatedAt = Date.now();
     } catch (e) {
+      delete assistantMsg.patch;
+      delete assistantMsg.automationProposal;
+      if (turnCancelled) {
+        assistantMsg.status = userMsg.status = 'stopped';
+        userMsg.attachments.forEach(a => { a.status = 'ready'; });
+        return;
+      }
       const msg = ipc.describeError(e);
       assistantMsg.content = msg;
       assistantMsg.status = 'error';
@@ -356,6 +416,7 @@ export function createSendPipeline({
       if (activeTurnId === turnId) activeTurnId = null;
       if (activeAssistantMsg === assistantMsg) activeAssistantMsg = null;
       activeKbOpId = null;
+      streamRequestId = null;
       turnCancelled = false;
       setBusyState(false);
       skillsCtrl.clearOnceSkill(); // 斜杠命令只作用于本次请求

@@ -86,14 +86,21 @@ export function toSkillMarkdown(skill) {
 }
 
 /** 读取全部技能（含旧结构迁移：旧 v1 只存了内置技能的开关，丢弃即可）。 */
-export function listSkills() {
+export function listSkills({ readOnly = false } = {}) {
+  if (readOnly) {
+    const value = localStorage.getItem(STORAGE_KEY);
+    if (value === null) return [];
+    const entries = JSON.parse(value);
+    if (!Array.isArray(entries)) throw new Error('Invalid skill list');
+    return entries;
+  }
   const stored = load(STORAGE_KEY);
   if (Array.isArray(stored)) return stored;
   // 首次升级：旧键是布尔开关表，没有用户技能内容，直接初始化为空
   const legacy = load(LEGACY_KEY);
   if (legacy && typeof legacy === 'object') {
-    save([]);
-    try { localStorage.removeItem(LEGACY_KEY); } catch (_) {}
+    if (!save([])) throw new Error('Cannot migrate skill storage');
+    localStorage.removeItem(LEGACY_KEY);
   }
   return [];
 }

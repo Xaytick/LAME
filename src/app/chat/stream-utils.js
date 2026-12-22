@@ -9,7 +9,7 @@ export const WEB_SEARCH_KEY = 'lame.agent.web-search.v1';
 export const INPUT_HISTORY_KEY = 'lame.agent.input-history.v1';
 export const PINNED_SKILLS_KEY = 'lame.agent.pinned-skills.v1';
 
-export const MAX_TEXT_ATTACH = 4000;
+export const MAX_TEXT_ATTACH = Infinity;
 export const MAX_SESSIONS = 30;          // 每个工作区的会话上限
 export const MAX_SESSIONS_TOTAL = 120;   // 所有工作区合计的硬上限（防 localStorage 撑爆）
 export const MAX_MESSAGES = 50;

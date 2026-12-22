@@ -11,6 +11,10 @@ export async function loadAndCompressImage(path, ipc) {
   const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
   const srcDataUrl = `data:${mime};base64,${b64}`;
 
+  return compressImage(srcDataUrl, ext);
+}
+
+export async function compressImage(srcDataUrl, ext) {
   const img = await new Promise((resolve, reject) => {
     const im = new Image();
     im.onload = () => resolve(im);

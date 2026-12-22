@@ -47,34 +47,9 @@ export const DEFAULT_PREFS = {
   showHiddenFiles: false,
 };
 
-function storage() {
-  try {
-    return typeof globalThis !== 'undefined' && globalThis.localStorage ? globalThis.localStorage : null;
-  } catch (_) {
-    return null;
-  }
-}
-
 function read(key) {
-  try {
-    const ls = storage();
-    if (!ls) return null;
-    return JSON.parse(ls.getItem(key) || 'null');
-  } catch (_) {
-    return null;
-  }
-}
-
-function write(key, value) {
-  try {
-    const ls = storage();
-    if (!ls) return false;
-    ls.setItem(key, JSON.stringify(value));
-    return true;
-  } catch (_) {
-    /* 隐私模式或配额超限等场景：由调用方决定是否降级 */
-    return false;
-  }
+  const raw = globalThis.localStorage.getItem(key);
+  return raw === null ? null : JSON.parse(raw);
 }
 
 function isQuotaError(err) {
@@ -92,8 +67,7 @@ function isQuotaError(err) {
 
 /** 序列化会话并优雅处理 localStorage 配额超限：优先淘汰体积最大的未保存缓冲区，避免静默丢弃全部会话。 */
 export function writeSessionData(rawSession, key = SESSION_KEY) {
-  const ls = storage();
-  if (!ls) return false;
+  const ls = globalThis.localStorage;
   const { _timer, save, ...base } = rawSession || {};
   const payload = {
     ...base,
@@ -112,7 +86,7 @@ export function writeSessionData(rawSession, key = SESSION_KEY) {
   try {
     return trySet();
   } catch (err) {
-    if (!isQuotaError(err)) return false;
+    if (!isQuotaError(err)) throw err;
   }
 
   // 按顺序淘汰体积最大的未保存文档缓冲区（优先非当前活动标签、再按最旧优先）
@@ -137,7 +111,7 @@ export function writeSessionData(rawSession, key = SESSION_KEY) {
     try {
       return trySet();
     } catch (err) {
-      if (!isQuotaError(err)) return false;
+      if (!isQuotaError(err)) throw err;
     }
   }
 
@@ -146,7 +120,8 @@ export function writeSessionData(rawSession, key = SESSION_KEY) {
   payload.expanded = payload.expanded.slice(0, 64);
   try {
     return trySet();
-  } catch (_) {
+  } catch (err) {
+    if (!isQuotaError(err)) throw err;
     return false;
   }
 }
@@ -171,15 +146,11 @@ if (oldTheme && (oldTheme.enabled !== undefined || oldTheme.preset !== undefined
     active: oldTheme.active || DEFAULT_THEME.active,
     params: oldTheme.params || {},
   };
-  // 逐主题补全参数里的 typography（旧 params 可能缺字段）
-  Object.keys(prefs.theme.params).forEach((id) => {
-    const p = prefs.theme.params[id] || {};
-    prefs.theme.params[id] = { ...p, typography: { lineHeight: 1.68, letterSpacing: 0, maxWidth: 860, activeLine: true, cursorWidth: 2, ...(p.typography || {}) } };
-  });
+  // Preserve sparse overrides. resolveParams merges them over the saved scheme at use time.
 }
 
 export function savePrefs() {
-  write(PREFS_KEY, prefs);
+  globalThis.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
 }
 
 export function resetPrefs() {

@@ -225,6 +225,14 @@ body.zen-mode .zen-exit-btn { display: inline-flex; }
   position: relative;
   z-index: 1;
 }
+.cm-editor.cm-pv-on,
+#workspace.mode-preview .cm-editor {
+  font-family: var(--preview-font, var(--font-ui));
+  font-size: var(--preview-size, 15.5px);
+  line-height: 1.78;
+  letter-spacing: normal;
+  color: var(--text);
+}
 .cm-editor.cm-focused { outline: none; }
 .cm-editor .cm-scroller {
   overflow: auto !important;
@@ -323,7 +331,7 @@ html body .cm-editor .cm-activeLineGutter {
 }
 
 /* Soft Editorial Active Line */
-html body .cm-editor .cm-activeLine {
+html body .cm-editor:not(.cm-pv-on) .cm-activeLine {
   background: var(--ed-active-line, var(--bg-hover)) !important;
   border-radius: 4px;
 }
@@ -541,60 +549,3 @@ html body .cm-editor .cm-activeLine {
   border-color: var(--border-strong);
   color: var(--text-dim);
 }
-
-/* Preview Pane */
-#preview-pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  border-left: 1px solid var(--border);
-  background: var(--bg);
-  position: relative;
-}
-#workspace.dir-v #preview-pane,
-#workspace.split-v #preview-pane { border-left: none; border-top: 1px solid var(--border); }
-#workspace.mode-editor #preview-pane,
-#workspace.mode-source #preview-pane { border: none; }
-
-#preview-scroll {
-  flex: 1;
-  overflow: auto;
-  overscroll-behavior: contain;
-  min-height: 0;
-  position: relative;
-}
-#preview {
-  padding: 36px 48px 45vh;
-  max-width: var(--ed-max-width, 760px);
-  margin: 0 auto;
-  position: relative;
-  z-index: 1;
-}
-
-/* Tamed Editorial Cursor Sync Rail (replaces loud blue slab & clipped dot) */
-#preview > *:not(.fm-cursor-mark) { position: relative; z-index: 1; }
-.fm-cursor-mark {
-  position: absolute;
-  left: -16px;
-  right: -8px;
-  pointer-events: none;
-  z-index: 0;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 4.5%, transparent);
-  transition: top 110ms var(--ease-out), height 110ms var(--ease-out);
-}
-.fm-cursor-mark.hidden { display: none; }
-.fm-cursor-mark-bar {
-  position: absolute;
-  left: 0;
-  top: 2px;
-  bottom: 2px;
-  width: 2.5px;
-  border-radius: 99px;
-  background: var(--accent);
-  opacity: 0.65;
-}
-

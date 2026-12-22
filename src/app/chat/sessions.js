@@ -1,7 +1,7 @@
 // Agent 会话管理模块：工作区隔离存储、容量裁剪、列表渲染、搜索筛选、置顶/重命名/导出/清空。
 import * as ipc from '../ipc.js';
 import { prefs, savePrefs } from '../store.js';
-import { showMenu, toast, promptDialog } from '../ui.js';
+import { showMenu, toast, promptDialog, pulseButton } from '../ui.js';
 import { t as tr } from '../i18n.js';
 import {
   SESSION_KEY,
@@ -42,7 +42,7 @@ export function createSessions({
 
   const workspace = () => getWorkspace() || '__global__';
   const sessions = () => allSessions.filter((s) => s.workspace === workspace());
-  const active = () => allSessions.find((s) => s.id === activeId) || null;
+  const active = () => sessions().find((s) => s.id === activeId) || null;
   const getActiveId = () => activeId;
   const setActiveId = (id) => { activeId = id; };
 
@@ -235,6 +235,8 @@ export function createSessions({
         activeId = s.id;
         renderSessions();
         onRenderMessages();
+        setSessionsCollapsed(true);
+        if (onFocusInput) onFocusInput();
       });
       row.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -273,7 +275,19 @@ export function createSessions({
   }
 
   // 会话区事件绑定
-  if (chatNewBtn) chatNewBtn.addEventListener('click', () => newSession());
+  if (chatNewBtn) {
+    chatNewBtn.addEventListener('click', () => {
+      pulseButton(chatNewBtn);
+      const cur = active();
+      if (cur && cur.messages.length === 0) {
+        if (onFocusInput) onFocusInput();
+        toast(tr('chat.alreadyNewSession'), { duration: 1500 });
+        return;
+      }
+      newSession();
+      toast(tr('chat.newSessionCreated'), { duration: 1500 });
+    });
+  }
   if (sessionPill) {
     sessionPill.addEventListener('click', () => setSessionsCollapsed(!isSessionsCollapsed()));
   }
@@ -308,35 +322,58 @@ export function createSessions({
       renderSessions();
     });
   }
+  function exportActiveSession() {
+    const s = active();
+    if (!s || !s.messages.length) {
+      toast(tr('chat.sessionEmpty'), { error: true });
+      return;
+    }
+    const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `lame-chat-${Date.now()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(tr('chat.sessionExported'), { duration: 1600 });
+  }
+
+  async function clearActiveSession() {
+    const s = active();
+    if (!s || !s.messages.length) {
+      toast(tr('chat.sessionEmpty'), { duration: 1600 });
+      return;
+    }
+    const ok = await ipc.confirmDialog(tr('chat.clearSessionConfirm'));
+    if (!ok) return;
+    s.messages = [];
+    s.title = tr('chat.newSession');
+    s.updatedAt = Date.now();
+    persist();
+    renderSessions();
+    onRenderMessages();
+    toast(tr('chat.sessionCleared'), { duration: 1600 });
+  }
+
   if (chatExportBtn) {
     chatExportBtn.addEventListener('click', () => {
-      const s = active();
-      if (!s || !s.messages.length) {
-        toast(tr('chat.sessionEmpty'), { error: true });
-        return;
-      }
-      const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `lame-chat-${Date.now()}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      pulseButton(chatExportBtn);
+      exportActiveSession();
     });
   }
   if (chatClearBtn) {
     chatClearBtn.addEventListener('click', async () => {
-      const s = active();
-      if (!s || !s.messages.length) return;
-      const ok = await ipc.confirmDialog(tr('chat.clearSessionConfirm'));
-      if (!ok) return;
-      s.messages = [];
-      s.title = tr('chat.newSession');
-      s.updatedAt = Date.now();
-      persist();
-      renderSessions();
-      onRenderMessages();
+      pulseButton(chatClearBtn);
+      await clearActiveSession();
     });
   }
+  // 点击浮层外部自动收起会话下拉
+  document.addEventListener('pointerdown', (e) => {
+    if (isSessionsCollapsed()) return;
+    const drawer = document.getElementById('chat-sessions-drawer');
+    if (!drawer) return;
+    if (drawer.contains(e.target) || (sessionPill && sessionPill.contains(e.target))) return;
+    setSessionsCollapsed(true);
+  });
   if (sessionsToggleBtn) {
     if (!sessionsToggleBtn.querySelector('svg')) {
       sessionsToggleBtn.textContent = '';
@@ -363,5 +400,7 @@ export function createSessions({
     updateSessionPill,
     renderSessions,
     pushSystemNote,
+    exportActiveSession,
+    clearActiveSession,
   };
 }

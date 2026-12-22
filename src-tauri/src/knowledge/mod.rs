@@ -17,6 +17,7 @@ mod vectors;
 #[cfg(test)]
 mod tests;
 
+// Include the Tauri command macros alongside knowledge_relocate_scopes and the other handlers.
 pub use commands::*;
 pub use types::KnowledgeState;
 

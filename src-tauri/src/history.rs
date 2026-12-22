@@ -174,14 +174,18 @@ fn rename_in_repo(repo: &Repository, old_doc_key: &str, new_doc_key: &str) -> Re
     if old_ref == new_ref {
         return Ok(false);
     }
+    match repo.find_reference(&new_ref) {
+        Ok(_) => return Err("目标文档已有历史，拒绝覆盖".into()),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {}
+        Err(e) => return Err(format!("读取目标历史失败：{e}")),
+    }
     let mut existing = match repo.find_reference(&old_ref) {
         Ok(r) => r,
-        Err(_) => return Ok(false),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(false),
+        Err(e) => return Err(format!("读取源历史失败：{e}")),
     };
-    let Some(oid) = existing.target() else {
-        return Ok(false);
-    };
-    repo.reference(&new_ref, oid, true, "lame: rename history")
+    let oid = existing.target().ok_or("源历史缺少提交 ID")?;
+    repo.reference(&new_ref, oid, false, "lame: rename history")
         .map_err(|e| format!("迁移历史 ref 失败：{}", e))?;
     existing
         .delete()
@@ -226,7 +230,7 @@ pub fn history_rename(
     old_doc_key: String,
     new_doc_key: String,
 ) -> Result<bool, String> {
-    let _guard = history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = history_lock().lock().map_err(|_| "历史锁已损坏，无法迁移")?;
     let (repo, _) = open_history_repo(&app)?;
     rename_in_repo(&repo, &old_doc_key, &new_doc_key)
 }
@@ -420,6 +424,18 @@ mod tests {
 
         drop(repo);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_rename_preserves_both_refs_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let _guard = history_lock().lock().unwrap();
+        let first = record_in_repo(&repo, "a.md", "first", "a", None).unwrap();
+        let second = record_in_repo(&repo, "b.md", "second", "b", None).unwrap();
+        assert!(rename_in_repo(&repo, "a.md", "b.md").unwrap_err().contains("已有历史"));
+        assert_eq!(list_in_repo(&repo, "a.md").unwrap()[0].full_id, first);
+        assert_eq!(list_in_repo(&repo, "b.md").unwrap()[0].full_id, second);
     }
 
     #[test]

@@ -10,7 +10,47 @@ import {
 import { buildDiffView } from '../diff-view.js';
 import { trSafe } from './stream-utils.js';
 
+export function reviewBoundDiff({ bound, doc, isCurrent }) {
+  if (!isCurrent(bound)) throw new Error(tr('auto.stale'));
+  const diff = buildDiffView(bound.snapshot, doc);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'auto-review';
+  const title = document.createElement('h3');
+  title.textContent = tr('auto.review') + ' · ' + bound.path;
+  const body = document.createElement('div');
+  body.className = 'ai-diff';
+  body.append(diff.node);
+  const actions = document.createElement('div');
+  actions.className = 'auto-actions';
+  const cancel = document.createElement('button');
+  cancel.className = 'btn ghost';
+  cancel.textContent = tr('auto.cancel');
+  cancel.onclick = () => dialog.close('cancel');
+  const accept = document.createElement('button');
+  accept.className = 'btn';
+  accept.textContent = tr('auto.apply');
+  accept.onclick = () => dialog.close('apply');
+  diff.onSelectionChange(() => { accept.disabled = !diff.acceptedCount(); });
+  actions.append(cancel, accept);
+  dialog.append(title, body, actions);
+  document.body.append(dialog);
+  return new Promise((resolve, reject) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      if (dialog.returnValue !== 'apply') return resolve(null);
+      try {
+        if (!isCurrent(bound)) throw new Error(tr('auto.stale'));
+        resolve(diff.compose());
+      } catch (error) {
+        reject(error);
+      }
+    };
+    dialog.showModal();
+  });
+}
+
 export function createPatchReview({
+  captureDocument, isCurrent,
   dom,
   editor,
   onVersionRecorded,
@@ -87,7 +127,7 @@ export function createPatchReview({
   }
 
   function openApply(msg) {
-    if (!msg || !String(msg.content || '').trim()) {
+    if (!msg || msg.automationProposal || !['done', 'sent'].includes(msg.status) || !String(msg.content || '').trim()) {
       toast(tr('chat.noApplyContent'), { error: true });
       return;
     }
@@ -97,6 +137,7 @@ export function createPatchReview({
       return;
     }
 
+    const identity = captureDocument();
     const docText = editor.cm.getValue();
     const docLines = docText.split('\n');
     const applied = applyEdits(docLines, parsed.edits, 1);
@@ -105,7 +146,7 @@ export function createPatchReview({
     applyPartial = Boolean(applied.partial);
     applyMsg = msg;
     applyScope = {
-      snapshot: docText,
+      identity, snapshot: docText,
       from: { line: 0, ch: 0 },
       to: { line: docLines.length - 1, ch: (docLines[docLines.length - 1] || '').length },
     };
@@ -165,7 +206,7 @@ export function createPatchReview({
       applyMetaEl.classList.add('error');
       return;
     }
-    if (editor.cm.getValue() !== applyScope.snapshot) {
+    if (!isCurrent(applyScope.identity) || editor.cm.getValue() !== applyScope.snapshot) {
       applyMetaEl.textContent = tr('chat.docChanged');
       applyMetaEl.classList.add('error');
       return;

@@ -14,6 +14,7 @@
     <!-- Core file & navigation symbols (unified 1.55px geometric editorial stroke) -->
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3h7.1L18.5 7.9V21h-12z" /><path d="M13.4 3.2V8h4.9" /></symbol>
     <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M6.5 3h7.1L18.5 7.9V21h-12z" /><path d="M13.4 3.2V8h4.9" /><path d="M12 11.5v5M9.5 14h5" /></symbol>
+    <symbol id="i-template" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="17" rx="2" /><path d="M4 9h16M10 9v11.5" /></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 6.5h5.8l1.7 2H20.5V19h-17z" /></symbol>
     <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="M3.5 7h5.8l1.6 2H20l-1.8 9.5H4.3z" /><path d="M3.5 7v11.5" /></symbol>
     <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3.5 6.5h5.8l1.7 2H20.5V19h-17z" /><path d="M12 11.5v4.5M9.75 13.75h4.5" /></symbol>
@@ -21,6 +22,9 @@
     <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 6.5L15 12l-5.5 5.5" /></symbol>
     <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6.5 9.5L12 15l5.5-5.5" /></symbol>
     <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5" /></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M7 10l5-5 5 5" /></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none" /></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4.5h5.5a2.5 2.5 0 0 1 2.5 2.5v12.5a2 2 0 0 0-2-2H5z" /><path d="M19 4.5h-5.5a2.5 2.5 0 0 0-2.5 2.5v12.5a2 2 0 0 1 2-2H19z" /></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" /><path d="M15.2 15.2L20 20" /></symbol>
     <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 6h10M4 12h16M4 18h12" /></symbol>
@@ -53,6 +57,7 @@
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l1 13h9l1-13" /></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5" /></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5l1.6 4.4 4.4 1.6-4.4 1.6L12 15.5l-1.6-4.4L6 9.5l4.4-1.6z" /><path d="M18.2 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" /></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 3L4.5 14h6.5L10.5 21 19.5 10H13z" /></symbol>
     <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3.5l1.6 4.4 4.4 1.6-4.4 1.6L12 15.5l-1.6-4.4L6 9.5l4.4-1.6z" /><path d="M18.2 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" /></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M3.8 12h16.4M12 3.5c2.4 2.4 3.6 5.4 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.4-3.6-8.5s1.2-6.1 3.6-8.5z" /></symbol>
     <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4.5h6l-.8 5.2 2.8 2.8v1.5H7v-1.5l2.8-2.8L9 4.5zM12 14v6" /></symbol>
@@ -88,12 +93,9 @@
       <div class="tb-actions">
         <div class="tb-segmented mode-seg" role="group" aria-label="View Mode">
           <button class="icon-btn mode-btn" id="mode-editor" data-mode="editor" title="源码" data-i18n="tb.editor" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-code" /></svg></button>
-          <button class="icon-btn mode-btn" id="mode-split" data-mode="split" title="分屏" data-i18n="tb.split" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-split" /></svg></button>
+          <button class="icon-btn mode-btn" id="mode-split" data-mode="split" title="分屏（左右）" data-i18n="tb.splitH" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-split" /></svg></button>
           <button class="icon-btn mode-btn" id="mode-preview" data-mode="preview" title="预览" data-i18n="tb.preview" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-eye" /></svg></button>
         </div>
-        <button class="icon-btn" id="btn-split-dir" title="切换分屏方向 (⌘\)" data-i18n="tb.splitDir" data-i18n-attr="title">
-          <svg viewBox="0 0 24 24"><use href="#i-split-v" /></svg>
-        </button>
         <span class="tb-sep"></span>
         <button class="cmd-pill" id="btn-cmd-palette" title="命令面板 (⇧⌘P)" data-i18n="tb.cmdPalette" data-i18n-attr="title">
           <svg viewBox="0 0 24 24"><use href="#i-search" /></svg>
@@ -105,9 +107,14 @@
         <button class="icon-btn" id="btn-zen" title="专注模式 (⇧⌘↵)" data-i18n="tb.zen" data-i18n-attr="title">
           <svg viewBox="0 0 24 24"><use href="#i-maximize" /></svg>
         </button>
+        <span class="tb-sep"></span>
         <button class="icon-btn" id="btn-chat" title="Agent 对话 (⌘L)" data-i18n="tb.chat" data-i18n-attr="title">
           <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
         </button>
+        <button type="button" id="btn-automations" class="icon-btn auto-tb-btn" aria-pressed="false" aria-controls="automation-drawer" title="打开自动化工作流" data-i18n="auto.open" data-i18n-attr="title">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#i-zap" /></svg><span class="auto-count" hidden></span>
+        </button>
+        <span class="tb-sep"></span>
         <button class="icon-btn" id="btn-menu" title="更多" data-i18n="tb.more" data-i18n-attr="title">
           <svg viewBox="0 0 24 24"><use href="#i-more" /></svg>
         </button>
@@ -135,6 +142,7 @@
               <div id="tree-toolbar" class="tree-toolbar">
                 <button class="mini-btn" id="btn-tree-new-file" title="新建文件" data-i18n="tree.newFile" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-file-plus" /></svg></button>
                 <button class="mini-btn" id="btn-tree-new-folder" title="新建文件夹" data-i18n="tree.newFolder" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-folder-plus" /></svg></button>
+                <button class="mini-btn" id="btn-new-from-template" title="从模板新建" data-i18n="tplCenter.newFromTemplate" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-template" /></svg></button>
                 <button class="mini-btn" id="btn-tree-locate" title="定位当前文件" data-i18n="tree.locateActive" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-crosshair" /></svg></button>
                 <button class="mini-btn" id="btn-tree-collapse" title="全部折叠" data-i18n="tree.collapseAll" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-collapse" /></svg></button>
                 <button class="mini-btn" id="btn-tree-hidden" title="显示隐藏文件" data-i18n="tree.showHidden" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-eye" /></svg></button>
@@ -181,6 +189,10 @@
         <div id="doc-breadcrumb" class="doc-breadcrumb hidden"></div>
         <div id="workspace-panes">
           <div id="editor-pane">
+            <div id="conflict-banner" role="status" class="hidden">
+              <span id="conflict-message"></span>
+              <button id="conflict-resolve" class="btn ghost" data-i18n="safety.resolve"></button>
+            </div>
             <div id="editor-host">
               <div class="ed-bg-layer" aria-hidden="true"></div>
               <textarea id="editor" spellcheck="false"></textarea>
@@ -213,6 +225,7 @@
               <div class="empty-sub" data-i18n="empty.tagline">轻量 · 跨平台 · Markdown</div>
               <div class="empty-actions">
                 <button class="btn" id="empty-new"><span data-i18n="empty.new">新建文档</span> <kbd>⌘N</kbd></button>
+                <button class="btn ghost" id="empty-template" data-i18n="tplCenter.newFromTemplate">从模板新建</button>
                 <button class="btn ghost" id="empty-open"><span data-i18n="empty.open">打开文件</span> <kbd>⌘O</kbd></button>
                 <button class="btn ghost" id="empty-folder"><span data-i18n="empty.folder">打开文件夹</span></button>
                 <button class="btn ghost" id="empty-welcome"><span data-i18n="empty.welcome">查看使用说明</span></button>
@@ -243,35 +256,26 @@
       <aside id="chat-panel" class="hidden" aria-label="Agent">
         <header class="chat-head">
           <div class="chat-head-left">
-            <div class="chat-head-title">
-              <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
-              <span>Agent</span>
-            </div>
-            <button class="chat-session-pill" id="chat-session-pill" title="展开/收起会话列表" data-i18n="chat.toggleSessions" data-i18n-attr="title" aria-expanded="false">
-              <span class="csp-title">会话</span>
+            <button class="chat-session-pill" id="chat-session-pill" title="切换或搜索会话" data-i18n="chat.toggleSessions" data-i18n-attr="title" aria-expanded="false">
+              <svg class="csp-spark" viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
+              <span class="csp-title">新会话</span>
               <span class="csp-count"></span>
               <svg class="csp-chev" viewBox="0 0 24 24"><use href="#i-chevron-down" /></svg>
             </button>
           </div>
           <div class="chat-head-actions">
             <button class="mini-btn" id="chat-new" title="新会话" data-i18n="chat.newSession" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-plus" /></svg></button>
-            <button class="mini-btn" id="chat-templates" title="聊天问题模板" data-i18n="chat.templates">模板</button>
-            <button class="mini-btn" id="chat-edit" title="编辑模板" data-i18n="chat.editTemplate">编辑</button>
-            <button class="mini-btn" id="chat-skills" title="管理与切换技能" data-i18n="chat.skill">技能</button>
+            <button class="mini-btn" id="chat-more" title="更多操作" data-i18n="tb.more" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-more" /></svg></button>
             <button class="mini-btn" id="chat-close" title="收起 (⌘L)" data-i18n="chat.closeTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-close" /></svg></button>
           </div>
         </header>
 
-        <div id="chat-sessions-drawer" class="chat-sessions-drawer collapsed">
+        <section id="automation-drawer" tabindex="-1" aria-labelledby="btn-automations" hidden></section>
+        <div id="chat-sessions-drawer" class="chat-sessions-drawer collapsed" role="region" aria-label="Sessions">
           <div class="chat-session-bar">
             <div class="chat-session-filter-wrap">
               <svg viewBox="0 0 24 24"><use href="#i-search" /></svg>
               <input id="chat-session-filter" type="search" placeholder="筛选会话…" data-i18n="chat.sessionFilter" data-i18n-attr="placeholder" spellcheck="false" />
-            </div>
-            <div class="chat-session-actions">
-              <button class="mini-btn" id="chat-export" title="导出当前会话" data-i18n="chat.exportSession">导出</button>
-              <button class="mini-btn" id="chat-clear" title="清空当前会话" data-i18n="chat.clearSession">清空</button>
-              <button class="mini-btn collapsed" id="chat-sessions-toggle" title="展开/收起会话列表" data-i18n="chat.toggleSessions" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-chevron-down" /></svg></button>
             </div>
           </div>
           <div id="chat-sessions" class="chat-sessions collapsed"></div>
@@ -280,14 +284,25 @@
         <div class="chat-messages-wrap">
           <div id="chat-messages" class="chat-messages">
             <div class="chat-empty" id="chat-empty">
-              <svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg>
-              <div class="chat-empty-title" data-i18n="chat.emptyTitle">和 Agent 一起编辑</div>
-              <div class="chat-empty-sub" data-i18n="chat.emptySub">问问题、粘贴选区，或拖入文件与图片。回复可一键写回编辑器。</div>
-              <div class="chat-empty-actions">
-                <button class="btn ghost" data-edit-template="polish" data-i18n="chat.starterPolish">润色当前选区</button>
-                <button class="btn ghost" data-template="explain" data-i18n="tpl.explain">解释这段代码</button>
-                <button class="btn ghost" data-edit-template="layout" data-i18n="chat.starterLayout">整理排版</button>
-              </div>
+              <svg class="chat-empty-sketch" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+                <!-- 轻柔底纹笔触：模拟纸面随手落笔的第二道草图线 -->
+                <path class="sketch-ghost" d="M60.5 47.2 L33.8 25.4 C30.4 22.8 26.8 25.1 26.2 29.8 C23.4 51.8 39.2 76.4 59.2 97.6 C60.4 98.9 61.5 98.7 62.6 97.4 C81.6 76.1 97.1 51.4 94.3 29.5 C93.7 24.9 90.0 22.6 86.7 25.3 L60.5 47.2" />
+                <!-- 主钢笔尖 M 形轮廓（带轻微手绘自然弧度） -->
+                <path class="sketch-main" d="M60 45.8 C51.2 38.4 42.1 30.8 33.4 23.6 C30.2 21.1 26.4 23.2 25.8 28.2 C23.2 50.6 38.6 75.8 58.6 96.8 C59.6 97.9 60.7 97.9 61.7 96.7 C81.8 75.5 96.9 50.4 94.1 28.1 C93.5 23.1 89.6 21.2 86.5 23.7 C77.8 30.9 68.7 38.5 60 45.8 Z" />
+                <!-- 右侧折面素描斜线阴影（呼应双折面钢笔尖） -->
+                <path class="sketch-hatch" d="M74.5 39.5 L86.5 32.8 M71.2 47.8 L89.2 37.8 M68.5 56.2 L88.4 45.2 M66.8 64.5 L84.8 54.6 M65.2 73.2 L79.4 65.4 M63.6 81.8 L73.0 76.6" />
+                <!-- 笔缝与气孔草图 -->
+                <path class="sketch-slit" d="M60.1 72.2 C59.9 80.5 60.2 88.6 60.0 96.6" />
+                <path class="sketch-ring" d="M60.2 57.6 C64.2 57.4 67.2 60.5 67.0 64.4 C66.8 68.2 63.8 71.1 59.9 71.0 C56.1 70.9 53.1 67.9 53.3 64.0 C53.5 60.2 56.4 57.7 60.2 57.6" />
+                <!-- 手绘四芒 AI 星芒（使用当前主题强调色） -->
+                <path class="sketch-spark" d="M60 55.2 C60.7 60.6 62.9 62.9 68.4 63.7 C63.0 64.6 60.8 66.9 60.1 72.4 C59.2 66.9 57.0 64.6 51.6 63.8 C57.0 62.9 59.2 60.7 60 55.2 Z" />
+                <!-- 右上角与左下角随性星点与墨水落笔轻弧 -->
+                <path class="sketch-accent" d="M98.5 19.5 L99.6 22.7 L102.8 23.7 L99.6 24.8 L98.5 28.0 L97.4 24.8 L94.2 23.7 L97.4 22.7 Z" />
+                <path class="sketch-flourish" d="M24.5 103.5 C38.5 101.2 49.5 102.6 60.2 103.2 C72.5 103.8 83.4 101.6 95.5 102.8" />
+                <circle class="sketch-dot" cx="21.5" cy="69.5" r="1.4" />
+                <circle class="sketch-dot" cx="98.2" cy="64.0" r="1.2" />
+              </svg>
+              <p class="chat-empty-minimal" data-i18n="chat.emptyMinimal">输入问题开始对话 · @ 引用文件 · / 调用技能</p>
             </div>
           </div>
           <button id="chat-jump-bottom" class="chat-jump-bottom hidden" type="button">
@@ -298,23 +313,25 @@
 
         <div class="chat-compose">
           <div class="chat-composer-card">
-            <div class="chat-context-row">
-              <button class="chat-chip" id="chat-context-btn" title="切换是否携带当前文档上下文" data-i18n="chat.contextBtnTip" data-i18n-attr="title">上下文：当前文档</button>
-              <button class="chat-chip" id="chat-kb-btn" title="选择只读本地知识库" data-i18n="chat.kbHint" data-i18n-attr="title">知识库：关闭</button>
-              <button class="chat-chip" id="chat-skill-chip" title="当前使用的技能" data-i18n="chat.skillChipTip" data-i18n-attr="title">无技能</button>
-              <button class="chat-chip" id="chat-web-btn" title="联网搜索" data-i18n="chat.webSearchHint" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-globe" /></svg><span data-i18n="chat.webSearch">联网搜索</span></button>
-            </div>
             <div id="chat-attachments" class="chat-attachments"></div>
             <div class="chat-input-wrap">
-              <textarea id="chat-input" rows="2" placeholder="问点什么…  ⌘↵ 发送" data-i18n="chat.inputPlaceholder" data-i18n-attr="placeholder" spellcheck="false"></textarea>
+              <textarea id="chat-input" rows="2" placeholder="问点什么… (@ 文件 · / 技能)" data-i18n="chat.inputPlaceholder" data-i18n-attr="placeholder" spellcheck="false"></textarea>
             </div>
             <div class="chat-compose-actions">
-              <button class="mini-btn" id="chat-attach" title="添加文件或图片" data-i18n="chat.attachTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-attach" /></svg></button>
+              <div class="chat-tool-group" role="group" aria-label="Context Sources">
+                <button type="button" class="chat-tool-btn" id="chat-attach" title="添加文件或图片" data-i18n="chat.attachTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-attach" /></svg></button>
+                <button type="button" class="chat-tool-btn" id="chat-context-btn" title="切换当前文档上下文" data-i18n="chat.contextBtnTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-file" /></svg><span class="ctb-badge" hidden></span></button>
+                <button type="button" class="chat-tool-btn" id="chat-kb-btn" title="选择本地知识库" data-i18n="chat.kbHint" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-book" /></svg><span class="ctb-badge" hidden></span></button>
+              </div>
+              <span class="chat-bar-sep" aria-hidden="true"></span>
+              <div class="chat-tool-group" role="group" aria-label="Capabilities">
+                <button type="button" class="chat-tool-btn" id="chat-skill-chip" title="启用或管理技能" data-i18n="chat.skillChipTip" data-i18n-attr="title"><svg viewBox="0 0 24 24"><use href="#i-sparkles" /></svg><span class="ctb-badge" hidden></span></button>
+                <button type="button" class="chat-tool-btn" id="chat-web-btn" title="联网搜索：已关闭（点击开启）" data-i18n="chat.webOffTip" data-i18n-attr="title" aria-pressed="false"><svg viewBox="0 0 24 24"><use href="#i-globe" /></svg></button>
+              </div>
               <div class="chat-model-row">
                 <select id="chat-model" title="选择已配置的模型" data-i18n="chat.modelSelectTip" data-i18n-attr="title"></select>
               </div>
-              <span class="chat-hint" id="chat-hint" data-i18n="chat.sendShortcut">⌘↵ 发送</span>
-              <button class="btn chat-send-btn" id="chat-send"><svg viewBox="0 0 24 24"><use href="#i-send" /></svg><span data-i18n="send">发送</span></button>
+              <button type="button" class="chat-send-icon" id="chat-send" title="发送 (⌘↵)" data-i18n="chat.sendShortcut" data-i18n-attr="title" aria-label="发送"><svg viewBox="0 0 24 24"><use href="#i-arrow-up" /></svg></button>
             </div>
           </div>
         </div>
@@ -359,6 +376,38 @@
   </div>
 
   <!-- 设置 -->
+  <dialog id="recovery-modal" class="safety-modal" role="dialog" aria-modal="true" aria-labelledby="recovery-title">
+    <header>
+      <h2 id="recovery-title" data-i18n="safety.drafts"></h2>
+      <p id="recovery-status"></p>
+    </header>
+    <div class="recovery-layout">
+      <div id="recovery-list"></div>
+      <div id="recovery-preview" class="safety-preview ai-diff" tabindex="0"></div>
+    </div>
+    <footer class="safety-actions">
+      <button id="recovery-later" class="btn ghost" data-i18n="safety.later"></button>
+      <button id="recovery-discard" class="btn danger" data-i18n="safety.discard"></button>
+      <button id="recovery-restore" class="btn" data-i18n="safety.restore"></button>
+    </footer>
+  </dialog>
+
+  <dialog id="conflict-modal" class="safety-modal" role="dialog" aria-modal="true" aria-labelledby="conflict-title">
+    <header>
+      <h2 id="conflict-title"></h2>
+      <p id="conflict-stats"></p>
+    </header>
+    <div id="conflict-preview" class="safety-preview ai-diff" tabindex="0"></div>
+    <footer class="safety-actions">
+      <button autofocus class="btn ghost" data-action="dismiss" data-i18n="safety.dismiss"></button>
+      <button class="btn danger" data-kind="deleted" data-action="close" data-i18n="safety.close"></button>
+      <button class="btn ghost" data-kind="modified" data-action="reload" data-i18n="safety.reload"></button>
+      <button class="btn ghost" data-action="as" data-i18n="safety.as"></button>
+      <button class="btn" data-kind="modified" data-action="keep" data-i18n="safety.keep"></button>
+      <button class="btn" data-kind="deleted" data-action="recreate" data-i18n="safety.recreate"></button>
+    </footer>
+  </dialog>
+
   <div id="settings" class="overlay hidden">
     <div class="settings-box">
       <header class="settings-head">
@@ -375,6 +424,9 @@
       </footer>
     </div>
   </div>
+
+  <!-- 文档模板中心 -->
+  <div id="templates-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="tpl-modal-title"></div>
 
   <!-- Agent 技能管理 -->
   <div id="skills-dialog" class="overlay hidden">

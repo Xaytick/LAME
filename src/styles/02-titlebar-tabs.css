@@ -241,6 +241,37 @@ html[data-os='macos'] .tb-brand { display: none; }
   color: var(--text);
   box-shadow: var(--shadow-xs);
 }
+.cmd-pill:active { transform: scale(0.96); }
+
+/* 通用按钮触发脉冲反馈：点击无弹窗类按钮时提供清晰瞬间确认 */
+@keyframes btn-tap-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 42%, transparent); }
+  100% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+.btn-pulsed {
+  animation: btn-tap-pulse 0.34s var(--ease-out);
+}
+
+/* 全局快速悬停提示气泡（180ms 首次弹出，相邻图标间 0ms 瞬切） */
+.fast-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  max-width: 280px;
+  padding: 4.5px 8.5px;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--shadow-md);
+  opacity: 0.96;
+}
+.fast-tooltip.hidden { display: none; }
 
 .win-controls { display: flex; height: 100%; margin-right: -8px; -webkit-app-region: no-drag; }
 .win-controls button {

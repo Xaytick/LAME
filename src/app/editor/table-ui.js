@@ -11,7 +11,7 @@ import {
   parseTableRow,
 } from './table-utils.js';
 
-export function createTableUI({ StateField, EditorView, Decoration, WidgetType, prefs, trOr }) {
+export function createTableUI({ StateField, EditorView, Decoration, WidgetType, prefs, trOr, previewEditor }) {
   const tablePipeMark = Decoration.mark({ class: 'cm-md-table-pipe' });
   const tableLineDecos = new Map();
 
@@ -108,13 +108,14 @@ export function createTableUI({ StateField, EditorView, Decoration, WidgetType, 
   }
 
   class TableToolbarWidget extends WidgetType {
-    constructor(canDeleteRow, langKey) {
+    constructor(canDeleteRow, langKey, rawStart) {
       super();
       this.canDeleteRow = Boolean(canDeleteRow);
       this.langKey = langKey || '';
+      this.rawStart = rawStart;
     }
     eq(other) {
-      return other.canDeleteRow === this.canDeleteRow && other.langKey === this.langKey;
+      return other.canDeleteRow === this.canDeleteRow && other.langKey === this.langKey && other.rawStart === this.rawStart;
     }
     toDOM(v) {
       const bar = document.createElement('div');
@@ -128,7 +129,8 @@ export function createTableUI({ StateField, EditorView, Decoration, WidgetType, 
         b.addEventListener('mousedown', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (!disabled) mutateActiveTable(v, kind);
+          if (kind === 'visual') previewEditor.toggleRawTable(v, this.rawStart);
+          else if (!disabled) mutateActiveTable(v, kind);
         });
         return b;
       };
@@ -138,6 +140,7 @@ export function createTableUI({ StateField, EditorView, Decoration, WidgetType, 
         mkBtn(trOr('table.addCol', '+ 列'), 'addCol'),
         mkBtn(trOr('table.delRow', '删行'), 'delRow', !this.canDeleteRow)
       );
+      if (this.rawStart !== null) bar.append(mkBtn(trOr('table.visualView', '表格视图'), 'visual'));
       const hint = document.createElement('span');
       hint.className = 'cm-table-hint';
       hint.textContent = trOr('table.hint', 'Tab 切格 · Enter 换行');
@@ -161,13 +164,14 @@ export function createTableUI({ StateField, EditorView, Decoration, WidgetType, 
     const ranges = [];
 
     for (const blk of blocks) {
+      if (previewEditor.isTableInteractiveAt(state, blk.start)) continue;
       const isActive = headLine0 >= blk.start && headLine0 <= blk.end;
       if (isActive) {
         const firstLinePos = doc.line(blk.start + 1).from;
         const canDel = headLine0 >= blk.start + 2;
         ranges.push(
           Decoration.widget({
-            widget: new TableToolbarWidget(canDel, langKey),
+            widget: new TableToolbarWidget(canDel, langKey, previewEditor.isRawTableAt(state, blk.start) ? blk.start : null),
             block: true,
             side: -1,
           }).range(firstLinePos)
@@ -199,7 +203,7 @@ export function createTableUI({ StateField, EditorView, Decoration, WidgetType, 
       return buildTableDecorations(state);
     },
     update(decos, tr) {
-      if (tr.docChanged || tr.selection) {
+      if (tr.docChanged || tr.selection || tr.reconfigured || tr.effects.some(ef => ef.is(previewEditor.toggleRawTableEffect))) {
         return buildTableDecorations(tr.state);
       }
       return decos;

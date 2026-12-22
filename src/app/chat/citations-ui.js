@@ -359,9 +359,19 @@ export function createCitationsUi({
       return;
     }
     const ids = knowledgeService.getSelectedIds();
-    kbBtn.classList.toggle('on', ids.length > 0);
-    kbBtn.textContent = ids.length ? tr('chat.kbSelected', { n: ids.length }) : tr('chat.kbOff');
-    kbBtn.title = tr('chat.kbHint');
+    const isOn = ids.length > 0;
+    kbBtn.classList.toggle('on', isOn);
+    kbBtn.setAttribute('aria-pressed', String(isOn));
+    const label = isOn ? tr('chat.kbSelected', { n: ids.length }) : tr('chat.kbOff');
+    const badge = kbBtn.querySelector('.ctb-badge');
+    if (badge) {
+      badge.hidden = !isOn;
+      badge.textContent = isOn ? String(ids.length) : '';
+    } else {
+      kbBtn.textContent = label;
+    }
+    kbBtn.title = `${label} · ${tr('chat.kbHint')}`;
+    kbBtn.setAttribute('aria-label', label);
   }
 
   async function toggleKbFromMenu(baseId) {

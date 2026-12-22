@@ -302,8 +302,34 @@ pub fn rename_path(from: String, to: String, overwrite: Option<bool>) -> Result<
     rename_path_impl(&from, &to, overwrite.unwrap_or(false))
 }
 
+// Check the resolved target for protected directories, but trash the original
+// directory entry. Passing the canonical path here would trash a link's target.
+pub(crate) fn trash_target(path: &str) -> Result<&Path, String> {
+    validate_path_segment(path)?;
+    safe_write_target(path)?;
+    fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            io_error_json("NotFound", path, "目标不存在")
+        } else {
+            io_error_json(io_err_kind(&e), path, &e.to_string())
+        }
+    })?;
+    Ok(Path::new(path))
+}
+
+pub(crate) fn trash_path_impl(path: &str) -> Result<(), String> {
+    let target = trash_target(path)?;
+    trash::delete(target).map_err(|e| io_error_json("TrashUnavailable", path, &e.to_string()))
+}
+
+#[tauri::command]
+pub fn trash_path(path: String) -> Result<(), String> {
+    trash_path_impl(&path)
+}
+
 #[tauri::command]
 pub fn remove_path(path: String) -> Result<(), String> {
+    validate_path_segment(&path)?;
     safe_write_target(&path)?;
     let p = Path::new(&path);
     if p.is_dir() {
@@ -377,4 +403,50 @@ pub fn move_path(from: String, to: String, overwrite: Option<bool>) -> Result<()
             remove_path(from)
         }
     }
+}
+
+#[tauri::command]
+pub fn move_file_in_root(root: String, from: String, to: String, create_dir: bool) -> Result<(), String> {
+    let scope = crate::path_safety::WorkspaceRoot::new(&root)?;
+    let source = scope.file(&from, false)?;
+    source.check_source().map_err(|e| io_error_json(io_err_kind(&e), &from, &e.to_string()))?;
+    let dest = scope.file(&to, create_dir)?;
+    source.move_to(&dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::CrossesDevices {
+            io_error_json("CrossDevice", &to, "拒绝跨卷移动")
+        } else {
+            io_error_json(io_err_kind(&e), &to, &e.to_string())
+        }
+    })
+}
+
+#[tauri::command]
+pub fn write_file_exclusive_in_root(root: String, dest: String, content: String, create_dir: bool) -> Result<(), String> {
+    let scope = crate::path_safety::WorkspaceRoot::new(&root)?;
+    scope.file(&dest, create_dir)?.write(content.as_bytes())
+        .map_err(|e| io_error_json(io_err_kind(&e), &dest, &e.to_string()))
+}
+
+/// 自动化导出仅从受限目录读取图片。类型以文件内容为准，禁止把任意文本作为图片打包。
+#[tauri::command]
+pub fn read_image_in_root(root: String, path: String) -> Result<String, String> {
+    use std::io::Read;
+    const MAX: u64 = 25 * 1024 * 1024;
+    let scoped = crate::path_safety::WorkspaceRoot::new(&root)?.file(&path, false)?;
+    let file = scoped.reader().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err("图片超过 25 MiB".into());
+    }
+    let mime = match bytes.as_slice() {
+        [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "png",
+        [0xff, 0xd8, 0xff, ..] => "jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        [b'B', b'M', ..] => "bmp",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', ..] => "avif",
+        _ => return Err("不是支持的本地位图".into()),
+    };
+    Ok(format!("data:image/{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }

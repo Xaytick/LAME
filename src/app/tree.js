@@ -1,5 +1,7 @@
 // 侧边栏文件树：懒加载目录、展开状态安全持久化（Pitfall #1）、
 // 拖拽移动、复制副本、隐藏文件开关、递归工作区筛选、防覆盖校验与键盘导航。
+import { normalizePath as normSlash, dirname as dirnameOf, joinPath, isSameOrChildPath,
+  samePath, relativeToWorkspace, formatDisplayPath, rebasePathPrefix } from './paths.js';
 import { t as tr } from './i18n.js';
 import * as ipc from './ipc.js';
 import { prefs, savePrefs } from './store.js';
@@ -26,41 +28,7 @@ function iconFor(entry) {
   return svg;
 }
 
-function normSlash(p) {
-  const s = String(p || '').replace(/\\/g, '/');
-  if (s === '/' || /^[A-Za-z]:\/?$/.test(s)) return s.replace(/\/$/, '') || '/';
-  return s.replace(/\/+$/, '');
-}
-
-function isSameOrChildPath(path, base) {
-  if (!path || !base) return false;
-  const p = normSlash(path);
-  const b = normSlash(base);
-  if (b === '/') return p.startsWith('/');
-  return p === b || p.startsWith(b + '/');
-}
-
-function isWithinRoot(path, root) {
-  return isSameOrChildPath(path, root);
-}
-
-function sepFor(dir) {
-  return String(dir || '').includes('\\') && !String(dir || '').includes('/') ? '\\' : '/';
-}
-
-function joinPath(dir, name) {
-  const s = sepFor(dir);
-  const cleanDir = String(dir || '').replace(/[\\/]+$/, '');
-  return cleanDir + s + name;
-}
-
-function dirnameOf(p) {
-  const raw = String(p || '').replace(/[\\/]+$/, '');
-  const idx = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
-  if (idx < 0) return '';
-  if (idx === 0) return '/';
-  return raw.slice(0, idx);
-}
+const isWithinRoot = isSameOrChildPath;
 
 function isValidEntryName(raw) {
   const name = String(raw || '').trim();
@@ -70,14 +38,22 @@ function isValidEntryName(raw) {
 }
 
 async function pathExists(target) {
+  const [meta, isDir] = await Promise.all([ipc.fileMeta(target), ipc.isDirectory(target)]);
+  return Boolean(meta) || Boolean(isDir);
+}
+
+export async function confirmTrash(entry, os, files = ipc) {
+  const title = tr(os === 'macos' ? 'tree.trashMac' : 'tree.trashBin');
+  const options = { title, kind: 'warning' };
+  if (!await files.confirmDialog(tr('tree.trashConfirm', { action: title, n: entry.name }), options)) return false;
   try {
-    const [meta, isDir] = await Promise.all([
-      ipc.fileMeta(target),
-      typeof ipc.isDirectory === 'function' ? ipc.isDirectory(target) : false,
-    ]);
-    return Boolean(meta) || Boolean(isDir);
-  } catch (_) {
-    return false;
+    await files.trashPath(entry.path);
+    return 'trash';
+  } catch (error) {
+    const message = tr('tree.trashFallbackConfirm', { n: entry.name, reason: ipc.describeError(error) });
+    if (!await files.confirmDialog(message, { title: tr('tree.trashPermanent'), kind: 'warning' })) return false;
+    await files.removePath(entry.path);
+    return 'permanent';
   }
 }
 
@@ -94,12 +70,14 @@ export function createTree({
   openFile,
   getActivePath,
   onWorkspaceChanged,
+  relocate,
   onOpenFolder = null,
   filterInput = null,
   buttons = {},
   getShowHidden = null,
   setShowHidden: onSetShowHidden = null,
   getWorkspaceFiles = null,
+  pathActions, getKnowledgeCoverage,
 }) {
   let root = null;
   // 记录上次持久化的工作区：仅在真正切换到「另一个」目录时才清空展开态（修复启动清库 Bug B6 & Pitfall #1）
@@ -169,11 +147,9 @@ export function createTree({
 
   function migrateExpandedPrefix(fromPath, toPath) {
     let changed = false;
-    const fromNorm = normSlash(fromPath);
     for (const p of Array.from(expanded)) {
-      if (isSameOrChildPath(p, fromPath)) {
-        const suffix = p.slice(fromPath.length);
-        const migrated = normSlash(p) === fromNorm ? toPath : toPath + suffix;
+      const migrated = rebasePathPrefix(p, fromPath, toPath);
+      if (migrated) {
         expanded.delete(p);
         expanded.add(migrated);
         changed = true;
@@ -196,7 +172,7 @@ export function createTree({
   /** 展开状态恢复时推算缩进层级。 */
   const depthOf = (p) => {
     if (!root) return 0;
-    const rel = normSlash(p).slice(normSlash(root).length).replace(/^\/+/, '');
+    const rel = relativeToWorkspace(p, root);
     return rel.split('/').filter(Boolean).length;
   };
 
@@ -299,11 +275,7 @@ export function createTree({
       return;
     }
     try {
-      await ipc.renamePath(entry.path, target);
-      migrateExpandedPrefix(entry.path, target);
-      invalidateFilterIndex();
-      await refresh();
-      if (onWorkspaceChanged) onWorkspaceChanged({ renamed: [entry.path, target] });
+      await relocate(entry, target, 'rename');
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
     }
@@ -343,17 +315,7 @@ export function createTree({
       return;
     }
     try {
-      await ipc.movePath(entry.path, target);
-      migrateExpandedPrefix(entry.path, target);
-      if (normSlash(destDir) !== normSlash(root)) {
-        expanded.add(destDir);
-        persist();
-      }
-      invalidateFilterIndex();
-      await refresh();
-      if (onWorkspaceChanged) {
-        onWorkspaceChanged({ renamed: [entry.path, target], moved: [entry.path, target] });
-      }
+      await relocate(entry, target, 'move');
       toast(trOr('tree.moved', '已移动「{n}」', { n: entry.name }));
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
@@ -362,17 +324,14 @@ export function createTree({
 
   async function deleteEntry(entry) {
     if (!entry) return;
-    const ok = await ipc.confirmDialog(tr('tree.deleteConfirm', { n: entry.name }), {
-      title: tr('delete'),
-      kind: 'warning',
-    });
-    if (!ok) return;
     try {
-      await ipc.removePath(entry.path);
+      const result = await confirmTrash(entry, document.documentElement.dataset.os);
+      if (!result) return;
+      if (result === 'trash') toast(tr('tree.trashedToast', { n: entry.name }));
       pruneExpandedPrefix(entry.path);
       invalidateFilterIndex();
+      if (onWorkspaceChanged) await onWorkspaceChanged({ removed: entry.path });
       await refresh();
-      if (onWorkspaceChanged) onWorkspaceChanged({ removed: entry.path });
     } catch (e) {
       toast(ipc.describeError(e), { error: true });
     }
@@ -436,6 +395,7 @@ export function createTree({
     name.className = 'tname';
     name.textContent = entry.name;
     row.appendChild(name);
+    paintCoverage(row);
 
     const children = document.createElement('div');
     children.className = 'tree-children';
@@ -461,7 +421,7 @@ export function createTree({
       try {
         e.dataTransfer.setData('application/x-lame-tree-path', entry.path);
         e.dataTransfer.setData('text/plain', entry.path);
-      } catch (_) {}
+      } catch (error) { toast(ipc.describeError(error), { error: true }); }
     });
     row.addEventListener('dragend', () => {
       dragEntry = null;
@@ -561,6 +521,21 @@ export function createTree({
     persist();
   }
 
+  function paintCoverage(row) {
+    const bases = getKnowledgeCoverage(row.dataset.path);
+    row.querySelector('.tree-kb-dot')?.remove();
+    if (!bases.length) return;
+    const dot = document.createElement('span');
+    dot.className = 'tree-kb-dot';
+    dot.title = bases.map(base => base.name).join(' · ');
+    dot.setAttribute('aria-label', dot.title);
+    row.appendChild(dot);
+  }
+
+  function refreshCoverage() {
+    el.querySelectorAll('.tree-row[data-path]').forEach(paintCoverage);
+  }
+
   function fileMenu(entry, x, y) {
     const isMac = typeof document !== 'undefined' && document.documentElement.dataset.os === 'macos';
     showContextMenu(x, y, [
@@ -577,21 +552,13 @@ export function createTree({
       { label: tr('rename'), hint: 'F2', onClick: () => renameEntry(entry) },
       { label: trOr('tree.duplicate', '创建副本'), onClick: () => duplicateEntry(entry) },
       {
-        label: tr('delete'),
+        label: tr(isMac ? 'tree.trashMac' : 'tree.trashBin'),
         hint: isMac ? '⌘⌫' : 'Del',
         danger: true,
         onClick: () => deleteEntry(entry),
       },
       { sep: true },
-      {
-        label: tr('tab.reveal'),
-        onClick: () => ipc.revealInFolder(entry.path, entry.is_dir).catch(() => {}),
-      },
-      {
-        label: trOr('tree.copyPath', '复制路径'),
-        onClick: () =>
-          navigator.clipboard.writeText(entry.path).then(() => toast(tr('toast.pathCopied'))),
-      },
+      ...pathActions.menuItems(entry, { sidebar: false }),
       { sep: true },
       { label: tr('side.refresh'), onClick: () => refresh() },
     ]);
@@ -611,9 +578,12 @@ export function createTree({
       { sep: true },
       {
         label: tr('tab.reveal'),
-        onClick: () => ipc.revealInFolder(root, true).catch(() => {}),
+        onClick: () => ipc.revealInFolder(root, true).catch(error => toast(ipc.describeError(error), { error: true })),
       },
+      pathActions.action('paths.copyWorkspace', () => pathActions.copyAbsolutePath(root)),
       { label: tr('side.refresh'), onClick: () => refresh() },
+      { sep: true },
+      ...pathActions.buildAddToKbItems(root, true, 'workspace'),
     ]);
   }
 
@@ -640,10 +610,7 @@ export function createTree({
     if (!root) return [];
     const showHidden = isShowHidden();
     if (typeof getWorkspaceFiles === 'function' && showHidden === Boolean(prefs.showHiddenFiles)) {
-      try {
-        const external = await getWorkspaceFiles();
-        if (Array.isArray(external) && external.length > 0) return external;
-      } catch (_) {}
+      return getWorkspaceFiles();
     }
     if (
       filterIndexRoot === root &&
@@ -671,7 +638,6 @@ export function createTree({
         }
         return arr;
       })
-      .catch(() => [])
       .finally(() => {
         if (filterIndexRoot === targetRoot && filterIndexShowHidden === showHidden) {
           filterIndexPromise = null;
@@ -703,35 +669,6 @@ export function createTree({
     });
   }
 
-  function applyDomFilterFallback(q) {
-    removeFilterResultsOverlay();
-    const nodes = el.querySelectorAll('.tree-node');
-    let matchedAny = false;
-    const list = Array.from(nodes).reverse();
-    for (const node of list) {
-      const row = node.querySelector(':scope > .tree-row');
-      const name = row ? row.dataset.name || '' : '';
-      const selfHit = name.includes(q);
-      const ch = node.querySelector(':scope > .tree-children');
-      let childHit = false;
-      if (ch) {
-        childHit = Array.from(ch.children).some(
-          (c) => c.classList.contains('tree-node') && c.style.display !== 'none'
-        );
-      }
-      const show = selfHit || childHit;
-      node.style.display = show ? '' : 'none';
-      if (ch && childHit) ch.style.display = '';
-      if (show) matchedAny = true;
-    }
-    if (!matchedAny && root) {
-      const none = document.createElement('div');
-      none.className = 'tree-empty tree-filter-empty';
-      none.textContent = tr('quick.noMatch');
-      el.appendChild(none);
-    }
-  }
-
   async function applyFilter() {
     const q = filterText.trim().toLowerCase();
     const seq = ++filterSeq;
@@ -745,7 +682,13 @@ export function createTree({
     if (!root) return;
 
     // 优先使用工作区递归索引，覆盖未展开目录中的文件
-    const indexed = await ensureRecursiveIndex();
+    let indexed;
+    try {
+      indexed = await ensureRecursiveIndex();
+    } catch (error) {
+      if (seq === filterSeq) toast(ipc.describeError(error), { error: true });
+      return;
+    }
     if (seq !== filterSeq) return;
 
     const showHidden = isShowHidden();
@@ -766,23 +709,17 @@ export function createTree({
     // 1. 已加载 DOM 条目（含展开的目录和隐藏文件）
     for (const entry of entryByPath.values()) {
       if (!isWithinRoot(entry.path, root)) continue;
-      const rel = normSlash(entry.path).slice(normSlash(root).length).replace(/^\/+/, '');
-      const relDir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+      const relDir = formatDisplayPath(entry.path, root).dir;
       pushCandidate(entry, relDir);
     }
 
     // 2. 递归工作区文件索引
     for (const f of indexed) {
       if (!f || !f.path) continue;
-      const rel = String(f.relative_path || '').replace(/\\/g, '/');
-      const relDir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+      const relDir = formatDisplayPath(f.path, root).dir;
       pushCandidate({ name: f.name, path: f.path, is_dir: false }, relDir);
     }
 
-    if (!indexed.length && !matches.length) {
-      applyDomFilterFallback(q);
-      return;
-    }
 
     matches.sort((a, b) => {
       if (a.nameHit !== b.nameHit) return a.nameHit ? -1 : 1;
@@ -828,6 +765,7 @@ export function createTree({
         dirEl.textContent = relDir;
         row.appendChild(dirEl);
       }
+      paintCoverage(row);
 
       row.addEventListener('click', () => {
         setFocusedRow(row);
@@ -939,42 +877,39 @@ export function createTree({
     }
   }
 
-  async function revealPath(targetPath) {
-    const p = targetPath || (getActivePath && getActivePath());
-    if (!root || !p || !isWithinRoot(p, root)) return false;
-    const sep = sepFor(root);
-    const rel = normSlash(p).slice(normSlash(root).length).replace(/^\/+/, '');
-    const parts = rel.split('/').filter(Boolean);
-    if (!parts.length) return false;
-
-    let cur = normSlash(root);
-    for (let i = 0; i < parts.length - 1; i++) {
-      cur = cur === '/' ? '/' + parts[i] : cur + '/' + parts[i];
-      const realPath = sep === '\\' ? cur.replace(/\//g, '\\') : cur;
-      if (!expanded.has(realPath)) {
-        expanded.add(realPath);
-        const row = el.querySelector(`.tree-row[data-path="${CSS.escape(realPath)}"]`);
-        if (row) {
-          row.querySelector('.twisty')?.classList.add('open');
-          row.setAttribute('aria-expanded', 'true');
-          const children = row.parentElement.querySelector(':scope > .tree-children');
-          if (children) {
-            children.style.display = '';
-            await loadChildren(realPath, children, depthOf(realPath), { autoExpand: false });
-          }
-        }
-      }
+  async function revealPath(targetPath, { expand = false } = {}) {
+    const path = targetPath || getActivePath();
+    const relative = relativeToWorkspace(path, root);
+    if (relative === null) return false;
+    if (filterText) {
+      filterText = '';
+      fInput.value = '';
+      await applyFilter();
     }
-    persist();
-    setActive(p);
-    const targetRow = el.querySelector(`.tree-row[data-path="${CSS.escape(p)}"]`);
-    if (targetRow) {
-      setFocusedRow(targetRow);
+    if (!relative) {
+      el.scrollTop = 0;
+      el.focus();
       return true;
     }
-    await refresh();
-    setActive(p);
-    return true;
+    let current = root;
+    const parts = relative.split('/');
+    for (const [depth, part] of parts.entries()) {
+      current = joinPath(current, part);
+      const row = el.querySelector(`.tree-row[data-path="${CSS.escape(current)}"]`)
+        || Array.from(el.querySelectorAll('.tree-row')).find(node => samePath(node.dataset.path, current));
+      if (!row) return false;
+      current = row.dataset.path;
+      const entry = entryByPath.get(current);
+      const last = depth === parts.length - 1;
+      if ((!last || expand) && entry.is_dir && !expanded.has(current)) {
+        await toggleDir(entry, row, row.parentElement.querySelector(':scope > .tree-children'), depth);
+      }
+      if (last) {
+        setFocusedRow(row);
+        row.scrollIntoView({ block: 'nearest' });
+        return true;
+      }
+    }
   }
 
   function collapseAll() {
@@ -1133,6 +1068,7 @@ export function createTree({
     setShowHidden: toggleShowHidden,
     getShowHidden: isShowHidden,
     getRoot: () => root,
-    expandAll: () => {},
+    migrateExpandedPrefix,
+    refreshCoverage,
   };
 }

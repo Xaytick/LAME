@@ -7,7 +7,7 @@ const HEX3 = /^#?([0-9a-f]{3})$/i;
 const RGB = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*(?:[,/]\s*[\d.]+\s*)?\)$/i;
 const TRIPLE = /^(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})$/;
 const TRIPLE_SHAPE = /^\d{1,3}\s*[, ]\s*\d{1,3}\s*[, ]\s*\d{1,3}$/;
-const RGB_SHAPE = /^rgba?\(/i;
+const RGB_SHAPE = /^rgba?\([^)]*\)$/i;
 
 /** 解析单行输入，成功返回 { hex, r, g, b }，失败返回 { error }。 */
 export function parseColor(raw) {
@@ -108,110 +108,159 @@ function rgbHex(r, g, b) {
 }
 
 function readAll() {
-  try {
-    const v = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-    return Array.isArray(v) ? v : [];
-  } catch (_) {
-    return [];
-  }
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw === null) return [];
+  const list = JSON.parse(raw);
+  if (!Array.isArray(list)) throw new TypeError('Expected a list of saved color schemes');
+  return list;
 }
 
-function writeAll(list) {
+export function listSchemes() { return readAll(); }
+export function getScheme(id) { return readAll().find(s => s.id === id) ?? null; }
+
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failure = (code, error) => ({ ok: false, scheme: null, code, error });
+
+function cleanParams(raw) {
+  if (raw == null) return null;
+  if (!record(raw)) throw new TypeError('params');
+  const out = {};
+  function copy(source, target, key, valid) {
+    if (!Object.hasOwn(source, key)) return;
+    if (!valid(source[key])) throw new TypeError(key);
+    target[key] = source[key];
+  }
+  const within = (min, max) => v => Number.isFinite(v) && v >= min && v <= max;
+  copy(raw, out, 'canvas', v => ['solid', 'dot', 'grid', 'rule', 'grain'].includes(v));
+  copy(raw, out, 'canvasStrength', within(0, 1));
+  copy(raw, out, 'imageBlur', within(0, 20));
+  copy(raw, out, 'imageOpacity', within(0, 1));
+  copy(raw, out, 'imageSize', v => ['cover', 'contain', 'repeat'].includes(v));
+  copy(raw, out, 'backgroundImage', v => v === null || (typeof v === 'string' &&
+    /^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/]+={0,2}$/i.test(v)));
+  if (Object.hasOwn(raw, 'typography')) {
+    const t = raw.typography;
+    if (!record(t)) throw new TypeError('typography');
+    out.typography = {};
+    copy(t, out.typography, 'lineHeight', within(1.3, 2.1));
+    copy(t, out.typography, 'letterSpacing', within(-1, 3));
+    copy(t, out.typography, 'maxWidth', within(0, 1200));
+    copy(t, out.typography, 'cursorWidth', within(1, 4));
+    copy(t, out.typography, 'activeLine', v => typeof v === 'boolean');
+  }
+  return out;
+}
+
+function persist(list, scheme) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-    return true;
-  } catch (_) {
-    return false;
+  } catch (error) {
+    return failure('storage', error.message);
   }
+  return { ok: true, scheme, error: null };
 }
 
-export function listSchemes() {
-  return readAll();
-}
-
-export function getScheme(id) {
-  return readAll().find((s) => s.id === id) || null;
-}
-
-/**
- * 保存配色。colors 为 [{hex, r, g, b}] 或 hex 字符串数组。
- * 返回 { ok, scheme?, error? }；不合法时拒绝写入。
- */
-export function saveScheme(name, colors, params, opts = null) {
-  const trimmed = String(name == null ? '' : name).trim();
-  if (!trimmed) return { ok: false, error: '请填写配色名称' };
-
+function save(list, previous, { name, colors, params, tone = null, roles = null }) {
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 40) {
+    return failure('name', 'Theme names must contain 1–40 characters');
+  }
+  name = name.trim();
+  if (list.some(s => s !== previous && s.name === name)) return failure('duplicate', 'Theme name already exists');
+  if (!Array.isArray(colors) || !colors.length || colors.length > 24) {
+    return failure('count', 'Expected 1–24 colors');
+  }
   const clean = [];
-  for (const c of colors || []) {
-    const hex = typeof c === 'string' ? c : c && c.hex;
-    const r = parseColor(hex);
-    if (r.error) return { ok: false, error: `配色含无效颜色，无法保存：${r.error}` };
-    clean.push({ hex: r.hex, r: r.r, g: r.g, b: r.b });
+  for (const item of colors) {
+    const color = record(item) ? item.hex : item;
+    if (typeof color !== 'string') return failure('color', 'Expected a color string');
+    const parsed = parseColor(color);
+    if (parsed.error) return failure('color', parsed.error);
+    clean.push(parsed);
   }
-  if (!clean.length) return { ok: false, error: '没有可保存的颜色' };
-  if (clean.length > 24) return { ok: false, error: '单个配色最多保存 24 个颜色' };
-  if (trimmed.length > 40) return { ok: false, error: '配色名称不能超过 40 个字符' };
-
-  const all = readAll();
-  if (all.some((s) => s.name === trimmed)) return { ok: false, error: '同名配色已存在，请换一个名称' };
-
-  const tone = opts && (opts.tone === 'light' || opts.tone === 'dark') ? opts.tone : null;
-  const roles = opts && opts.roles && typeof opts.roles === 'object'
-    ? {
-        bg: opts.roles.bg || null,
-        fg: opts.roles.fg || null,
-        accent: opts.roles.accent || null,
-      }
-    : null;
-
+  if (tone !== null && !['light', 'dark'].includes(tone)) return failure('tone', 'Invalid theme tone');
+  if (roles !== null && !record(roles)) return failure('color', 'Invalid color roles');
+  const normalized = roles ? {} : null;
+  for (const key of ['bg', 'fg', 'accent']) {
+    if (roles?.[key] == null) continue;
+    const parsed = parseColor(roles[key]);
+    if (typeof roles[key] !== 'string' || parsed.error) return failure('color', 'Invalid role ' + key);
+    normalized[key] = parsed.hex;
+  }
+  let safeParams;
+  try {
+    safeParams = cleanParams(params);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return failure('params', error.message);
+  }
   const scheme = {
-    id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    name: trimmed,
-    colors: clean,
-    tone,
-    roles,
-    params: params ? JSON.parse(JSON.stringify(params)) : null, // 保存时绑定当前主题外观参数
-    createdAt: Date.now(),
+    id: previous?.id ?? 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    createdAt: previous?.createdAt ?? Date.now(),
+    name, colors: clean, tone, roles: normalized, params: safeParams,
   };
-  if (!writeAll([...all, scheme])) return { ok: false, error: '保存失败：本地存储不可用' };
-  return { ok: true, scheme };
+  if (previous) list[list.indexOf(previous)] = scheme;
+  else list.push(scheme);
+  return persist(list, scheme);
 }
+
+export function saveScheme(name, colors, params, opts = {}) {
+  return save(readAll(), null, { name, colors, params, tone: opts?.tone, roles: opts?.roles });
+}
+
+export function updateScheme(id, changes) {
+  const list = readAll();
+  const previous = list.find(s => s.id === id);
+  if (!previous) return failure('missing', 'Unknown theme');
+  if (!record(changes)) return failure('format', 'Expected a theme object');
+  return save(list, previous, { ...previous, ...changes });
+}
+
+export function renameScheme(id, name) { return updateScheme(id, { name }); }
 
 export function deleteScheme(id) {
-  writeAll(readAll().filter((s) => s.id !== id));
+  const list = readAll();
+  const index = list.findIndex(s => s.id === id);
+  if (index < 0) return failure('missing', 'Unknown theme');
+  const [removed] = list.splice(index, 1);
+  return persist(list, removed);
 }
 
-/**
- * 重命名配色。返回 { ok, scheme?, error? }。
- * 规则与 saveScheme 一致：非空、≤40 字符、不与其它配色重名。
- */
-export function renameScheme(id, newName) {
-  const trimmed = String(newName == null ? '' : newName).trim();
-  if (!trimmed) return { ok: false, error: '请填写配色名称' };
-  if (trimmed.length > 40) return { ok: false, error: '配色名称不能超过 40 个字符' };
-  const all = readAll();
-  const target = all.find((s) => s.id === id);
-  if (!target) return { ok: false, error: '配色不存在，可能已被删除' };
-  if (target.name === trimmed) return { ok: true, scheme: target }; // 没改名，视为成功
-  if (all.some((s) => s.id !== id && s.name === trimmed)) return { ok: false, error: '同名配色已存在，请换一个名称' };
-  target.name = trimmed;
-  if (!writeAll(all)) return { ok: false, error: '重命名失败：本地存储不可用' };
-  return { ok: true, scheme: target };
+export function importScheme(raw, defaultName = 'Imported theme') {
+  let data = raw;
+  if (typeof raw === 'string') {
+    try {
+      data = JSON.parse(raw);
+    } catch (error) {
+      return failure('format', error.message);
+    }
+  }
+  if (!record(data) || (data.type !== undefined && data.type !== 'color-scheme') ||
+      (data.version !== undefined && data.version !== 1)) {
+    return failure('format', 'Invalid theme file or unsupported version');
+  }
+  const list = readAll();
+  const base = data.name === undefined ? defaultName : data.name;
+  if (typeof base !== 'string' || !base.trim() || base.trim().length > 40) {
+    return failure('name', 'Invalid imported theme name');
+  }
+  let name = base.trim();
+  for (let n = 2; list.some(s => s.name === name); n++) {
+    const suffix = ' (' + n + ')';
+    name = base.trim().slice(0, 40 - suffix.length).trimEnd() + suffix;
+  }
+  return save(list, null, { ...data, name });
 }
 
-/** 导出配色为可序列化对象（含版本标记，便于后续导入）。 */
-export function exportScheme(id) {
+export function exportScheme(id, liveParams = null) {
   const scheme = getScheme(id);
   if (!scheme) return null;
   return {
-    app: 'LAME',
-    type: 'color-scheme',
-    version: 1,
+    app: 'LAME', type: 'color-scheme', version: 1,
     name: scheme.name,
-    tone: scheme.tone || null,
-    roles: scheme.roles || null,
+    tone: scheme.tone ?? null,
+    roles: scheme.roles ?? null,
     colors: scheme.colors,
-    params: scheme.params || null,
+    params: cleanParams(liveParams ?? scheme.params),
     exportedAt: new Date().toISOString(),
   };
 }

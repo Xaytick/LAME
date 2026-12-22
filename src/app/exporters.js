@@ -1,10 +1,12 @@
 // 导出：单文件 HTML、长图 PNG（按需加载 html2canvas）、矢量打印/PDF（@media print）、富文本复制。
 // 全部离线完成，不依赖 Pandoc，也不在启动包里静态打入 html2canvas / jsPDF。
 import * as ipc from './ipc.js';
+import { isSameOrChildPath, normalizeFsPath } from './editor/path-wrap-utils.js';
 import { toast } from './ui.js';
 import { t as tr } from './i18n.js';
 import {
   dirname,
+  resolvePath,
   resolveResourcesIn,
   postProcessMarkdown,
   refreshMermaidIn,
@@ -44,14 +46,16 @@ const CHROME_SELECTORS = [
 ].join(', ');
 
 function trOr(key, fallback) {
-  try {
-    const val = tr(key);
-    if (val && val !== key) return val;
-  } catch (_) {}
-  return fallback;
+  const val = tr(key);
+  return val && val !== key ? val : fallback;
 }
 
-const fetchText = async (url) => (await fetch(url)).text();
+async function asset(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} (HTTP ${response.status})`);
+  return response;
+}
+const fetchText = async url => (await asset(url)).text();
 
 function toBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -101,12 +105,8 @@ async function katexCss() {
   const map = new Map();
   await Promise.all(
     KATEX_WOFF2.map(async (name) => {
-      try {
-        const buf = await fetch(`lib/katex/fonts/${name}.woff2`).then((r) => r.arrayBuffer());
-        map.set(name, toBase64(buf));
-      } catch (_) {
-        /* 缺一个字体不影响大局，浏览器会回退 */
-      }
+      const buf = await (await asset(`lib/katex/fonts/${name}.woff2`)).arrayBuffer();
+      map.set(name, toBase64(buf));
     })
   );
   css = css.replace(/url\(fonts\/([\w-]+)\.woff2\)/g, (m, name) =>
@@ -190,8 +190,8 @@ async function inlineAndDecodeImages(root, { decode = true } = {}) {
           const b64 = await ipc.fetchImageAsBase64(src);
           img.setAttribute('src', `data:${guessMime(src)};base64,${b64}`);
         }
-      } catch (_) {
-        /* 单张图片失败保留原地址 */
+      } catch (error) {
+        throw new Error(tr('auto.imageError') + ' ' + ipc.describeError(error), { cause: error });
       }
       img.removeAttribute('loading');
       img.removeAttribute('data-local-path');
@@ -207,13 +207,14 @@ function isElementVisible(el) {
 }
 
 /** 收集当前 documentElement 上的内联主题/字体 CSS 变量，导出 HTML 才能 100% 还原 Theme Studio。 */
-function collectRootInlineVars() {
+function collectRootInlineVars(localOnly) {
   const style = document.documentElement.style;
   const pairs = [];
   for (let i = 0; i < style.length; i++) {
     const prop = style[i];
     if (!prop.startsWith('--')) continue;
     const val = style.getPropertyValue(prop).trim();
+    if (localOnly && (/^--ed-(?:bg-|image)/.test(prop) || /url\s*\(|[<>]/i.test(val))) continue;
     if (val) pairs.push(`  ${prop}: ${val};`);
   }
   return pairs.length ? `:root {\n${pairs.join('\n')}\n}` : '';
@@ -225,8 +226,45 @@ function collectRootInlineVars() {
  * - 若克隆出的 Mermaid 在隐藏容器里渲染成 0×0 或需要切换浅色打印纸张，则离屏重绘 Mermaid；
  * - 剥离所有交互 UI 残留并内联/解码图片。
  */
+async function localArticle(html, root, docPath) {
+  const template = document.createElement('template');
+  // template.content 不激活图片加载。先验证所有资源，再读取允许的文件。
+  template.innerHTML = html;
+  const content = template.content;
+  const denied = () => { throw new Error(tr('auto.imageError')); };
+  if (content.querySelector('source,video,audio,object,embed,iframe,link,style,script,svg,[srcset],[poster],[background],[src]:not(img)')) denied();
+  for (const el of content.querySelectorAll('[style]')) {
+    if (/url\s*\(|image-set|@import|\\/i.test(el.getAttribute('style'))) denied();
+  }
+  for (const el of content.querySelectorAll('code.language-mermaid, .mermaid')) {
+    if (/(?:\b(?:image|img|icon)\b|https?:|url\s*\(|\/\/|<\s*img)/i.test(el.textContent)) denied();
+  }
+  const images = [...content.querySelectorAll('img')].map(img => {
+    const src = img.getAttribute('src')?.trim();
+    if (!src || !root || !docPath) denied();
+    img.removeAttribute('data-local-path');
+    img.removeAttribute('loading');
+    if (/^data:image\/(?:png|gif|jpeg|webp|avif|bmp);base64,[\w+/=]+$/i.test(src)) return { img };
+    const decoded = decodeURIComponent(src).replace(/\\/g, '/');
+    if (/^\/\/|[\x00-\x1f]|^(?![a-z]:\/)[a-z][a-z0-9+.-]*:/i.test(decoded)) denied();
+    const dir = dirname(docPath) || '/';
+    const path = normalizeFsPath(resolvePath(dir, src));
+    if (!isSameOrChildPath(path, root)) denied();
+    return { img, path };
+  });
+  for (const { img, path } of images) {
+    if (path) img.src = await ipc.readImageInRoot(root, path);
+    const probe = new Image();
+    probe.src = img.getAttribute('src');
+    await probe.decode();
+  }
+  return content;
+}
+
 async function prepareExportArticle({
   previewEl,
+  localOnly = false,
+  rootDir,
   markdown,
   docPath = '',
   softBreaks = false,
@@ -251,14 +289,20 @@ async function prepareExportArticle({
   document.body.appendChild(host);
 
   try {
+    if (localOnly) previewEl = null;
+    if (!previewEl && (typeof markdown !== 'string' || !window.UnifiedRenderer)) throw new Error(tr('auto.renderer'));
     const previewVisible = isElementVisible(previewEl);
     const shouldRenderFresh =
       typeof markdown === 'string' &&
       (!previewEl || !previewVisible || previewEl.querySelectorAll(':scope > :not(.fm-cursor-mark)').length === 0);
 
     if (shouldRenderFresh && typeof window !== 'undefined' && window.UnifiedRenderer) {
-      article.innerHTML = window.UnifiedRenderer.renderMarkdown(markdown, { softBreaks: !!softBreaks });
-      resolveResourcesIn(article, dirname(docPath || ''));
+      const html = window.UnifiedRenderer.renderMarkdown(markdown, { softBreaks: !!softBreaks });
+      if (localOnly) article.append(await localArticle(html, rootDir, docPath));
+      else {
+        article.innerHTML = html;
+        resolveResourcesIn(article, dirname(docPath || ''));
+      }
       await postProcessMarkdown(article, {
         isDark: forceLightMermaid ? false : isDark,
         forceInit: !!forceLightMermaid,
@@ -267,6 +311,7 @@ async function prepareExportArticle({
         addCopyButton: false,
         addMermaidToolbar: false,
       });
+      if (localOnly && article.querySelector('.mermaid-error,.katex-error')) throw new Error(tr('auto.renderer'));
       if (forceLightMermaid && isDark) resetMermaidThemeCache();
     } else if (previewEl) {
       article.innerHTML = previewEl.innerHTML;
@@ -292,7 +337,7 @@ async function prepareExportArticle({
     }
 
     stripExportChrome(article);
-    if (inlineImg) {
+    if (inlineImg && !localOnly) {
       await inlineAndDecodeImages(article, { decode: decodeImg });
     }
     return { host, article };
@@ -350,7 +395,7 @@ export function resolveCssColorToRgba(cssColor) {
       return d[3] === 255
         ? `rgb(${d[0]}, ${d[1]}, ${d[2]})`
         : `rgba(${d[0]}, ${d[1]}, ${d[2]}, ${(d[3] / 255).toFixed(4)})`;
-    } catch (_) {}
+    } catch (error) { throw new Error('Canvas color conversion failed', { cause: error }); }
   }
   return 'transparent';
 }
@@ -416,15 +461,17 @@ function normalizeColorsForCanvas(root) {
 
 /* ================================================================ 1. 单文件 HTML 导出 */
 
-export async function buildStandaloneHTML({ previewEl, title = 'Document', markdown, docPath, softBreaks } = {}) {
+export async function buildStandaloneHTML({ localOnly = false, rootDir, previewEl, title = 'Document', markdown, docPath, softBreaks } = {}) {
   const rootEl = document.documentElement;
   const mode = rootEl.dataset.mode || 'light';
   const scheme = rootEl.dataset.scheme || 'paper';
   const themeStudio = rootEl.dataset.themeStudio || '';
-  const rootVarsCss = collectRootInlineVars();
+  const rootVarsCss = collectRootInlineVars(localOnly);
 
   const { host, article } = await prepareExportArticle({
     previewEl,
+    localOnly,
+    rootDir,
     markdown,
     docPath,
     softBreaks,
@@ -451,7 +498,7 @@ export async function buildStandaloneHTML({ previewEl, title = 'Document', markd
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${escapeHTML(title)}</title>
-<style>${base}</style>
+<style>${localOnly ? base.replace(/\.ed-bg-layer\s*\{[^}]*\}/g, '') : base}</style>
 ${katex ? `<style>${katex}</style>` : ''}
 ${hljs ? `<style>${hljs}</style>` : ''}
 ${rootVarsCss ? `<style>${rootVarsCss}</style>` : ''}
@@ -642,7 +689,7 @@ export async function exportPDF({ previewEl, markdown, docPath, softBreaks, ligh
           st.media = 'print';
           st.textContent = lightHljs;
           document.head.appendChild(st);
-        } catch (_) {}
+        } catch (error) { throw new Error('Print stylesheet unavailable', { cause: error }); }
       }
     }
   } finally {

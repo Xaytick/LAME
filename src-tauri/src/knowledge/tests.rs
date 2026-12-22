@@ -2467,3 +2467,236 @@ fn benchmark_200_files_2000_chunks_inverted_binary_and_cache_speedup() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+mod relocation {
+    use super::super::commands::relocate_scopes_in_dir;
+    use super::super::types::SourceScope;
+    use super::*;
+    use std::path::Path;
+
+    fn scope(path: &Path, kind: &str) -> SourceScope {
+        build_scope(&ScopeInput {
+            path: path.to_str().unwrap().into(),
+            kind: Some(kind.into()),
+        })
+        .unwrap()
+    }
+
+    fn base(id: &str, scopes: Vec<SourceScope>) -> BaseMeta {
+        BaseMeta {
+            id: id.into(),
+            name: id.into(),
+            status: "draft".into(),
+            usage_status: default_usage_status(),
+            profile: default_profile(),
+            global_pinned: false,
+            generation: 0,
+            last_sync_at: None,
+            last_error: None,
+            scopes,
+        }
+    }
+
+    fn relocate(root: &Path, from: &Path, to: &Path) -> Result<Vec<String>, String> {
+        relocate_scopes_in_dir(root, from.to_str().unwrap(), to.to_str().unwrap())
+    }
+
+    #[test]
+    fn file_move_rebuilds_source_and_sync_discovers_new_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = root.join("first.md");
+        let next = root.join("new 文档.md");
+        fs::write(&old, "# Real content\nA paragraph.").unwrap();
+        let initial = scope(&old, "file");
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![base("single", vec![initial.clone()])],
+            },
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        run_sync_impl(root, "single", "before", &cancel, None).unwrap();
+        fs::rename(&old, &next).unwrap();
+        assert_eq!(relocate(root, &old, &next).unwrap(), ["single"]);
+        let manifest = load_manifest(root).unwrap();
+        let new = &manifest.bases[0].scopes[0];
+        assert_ne!(new.id, initial.id);
+        assert_eq!(new.id, scope(&next, "file").id);
+        assert_eq!(new.root_path, next.to_str().unwrap());
+        run_sync_impl(root, "single", "after", &cancel, None).unwrap();
+        let snap = load_snapshot(
+            root,
+            "single",
+            load_manifest(root).unwrap().bases[0].generation,
+        )
+        .unwrap();
+        assert_eq!(snap.sources.len(), 1);
+        assert_eq!(snap.sources[0].canonical_path, new.canonical_root);
+        assert_eq!(snap.sources[0].scope_ids, [new.id.clone()]);
+    }
+
+    #[test]
+    fn parent_move_cascades_across_bases_but_not_sibling_prefixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let docs = root.join("docs");
+        let next = root.join("archive");
+        let backup = root.join("docs-backup");
+        fs::create_dir_all(docs.join("nested")).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(docs.join("nested/note.md"), "content").unwrap();
+        let unrelated = base("other", vec![scope(&backup, "dir")]);
+        let before = serde_json::to_value(&unrelated).unwrap();
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![
+                    base(
+                        "parent",
+                        vec![
+                            scope(&docs, "workspace"),
+                            scope(&docs.join("nested"), "dir"),
+                        ],
+                    ),
+                    base("child", vec![scope(&docs.join("nested/note.md"), "file")]),
+                    unrelated,
+                ],
+            },
+        )
+        .unwrap();
+        fs::rename(&docs, &next).unwrap();
+        assert_eq!(relocate(root, &docs, &next).unwrap(), ["parent", "child"]);
+        let bases = load_manifest(root).unwrap().bases;
+        assert_eq!(bases[0].scopes[0].kind, "workspace");
+        assert_eq!(bases[0].scopes[1].id, scope(&next.join("nested"), "dir").id);
+        assert_eq!(
+            bases[1].scopes[0].id,
+            scope(&next.join("nested/note.md"), "file").id
+        );
+        assert_eq!(serde_json::to_value(&bases[2]).unwrap(), before);
+        let file = root.join("manifest.json");
+        let raw = fs::read_to_string(&file).unwrap() + "\n\n";
+        fs::write(&file, &raw).unwrap();
+        assert!(relocate(root, &docs, &next).unwrap().is_empty());
+        assert!(relocate(root, &next, &next).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(file).unwrap(), raw);
+    }
+
+    #[test]
+    fn canonical_alias_deduplicates_by_kind_in_one_base_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = root.join("alias");
+        let next = root.join("target");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&next).unwrap();
+        let mut alias = scope(&old, "dir");
+        let canonical = PathBuf::from(&alias.canonical_root);
+        alias.root_path = root.join("other-spelling").to_str().unwrap().into();
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![
+                    base(
+                        "a",
+                        vec![alias, scope(&next, "dir"), scope(&next, "workspace")],
+                    ),
+                    base("b", vec![scope(&next, "dir")]),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(relocate(root, &canonical, &next).unwrap(), ["a"]);
+        let bases = load_manifest(root).unwrap().bases;
+        assert_eq!(bases[0].scopes.len(), 2);
+        assert_eq!(bases[0].scopes[1].kind, "workspace");
+        assert_eq!(bases[1].scopes.len(), 1);
+    }
+
+    #[test]
+    fn missing_child_retains_grant_and_case_follows_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = root.join("Scope");
+        let next = root.join("new");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&next).unwrap();
+        let gone = old.join("gone.md");
+        fs::write(&gone, "content").unwrap();
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![base("a", vec![scope(&old, "dir"), scope(&gone, "file")])],
+            },
+        )
+        .unwrap();
+        let changed = relocate(root, &root.join("scope"), &next).unwrap();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(changed, ["a"]);
+        } else {
+            assert!(changed.is_empty());
+            assert_eq!(relocate(root, &old, &next).unwrap(), ["a"]);
+        }
+        let bases = load_manifest(root).unwrap().bases;
+        assert_eq!(bases[0].scopes[0].id, scope(&next, "dir").id);
+        assert_eq!(bases[0].scopes[1].root_path, gone.to_str().unwrap());
+    }
+
+    #[test]
+    fn wrong_type_and_invalid_paths_cannot_partially_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = root.join("source");
+        let next = root.join("dest");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir_all(next.join("file.md")).unwrap();
+        fs::write(old.join("file.md"), "content").unwrap();
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![
+                    base("valid", vec![scope(&old, "dir")]),
+                    base("invalid", vec![scope(&old.join("file.md"), "file")]),
+                ],
+            },
+        )
+        .unwrap();
+        let manifest = root.join("manifest.json");
+        let before = fs::read(&manifest).unwrap();
+        assert!(relocate(root, &old, &next)
+            .unwrap_err()
+            .contains("INVALID_SOURCE"));
+        assert!(relocate(root, Path::new(""), &next).is_err());
+        assert!(relocate(root, &old, &old.join("../dest")).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_destination_cannot_redirect_a_child_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = root.join("old");
+        let next = root.join("dest");
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::create_dir(&next).unwrap();
+        fs::write(old.join("sub/file.md"), "text").unwrap();
+        std::os::unix::fs::symlink(old.join("sub"), next.join("sub")).unwrap();
+        save_manifest(
+            root,
+            &KnowledgeManifest {
+                bases: vec![base("a", vec![scope(&old.join("sub/file.md"), "file")])],
+            },
+        )
+        .unwrap();
+        assert!(relocate(root, &old, &next)
+            .unwrap_err()
+            .contains("SYMLINK_REJECTED"));
+        assert_eq!(
+            load_manifest(root).unwrap().bases[0].scopes[0].root_path,
+            old.join("sub/file.md").to_str().unwrap()
+        );
+    }
+}

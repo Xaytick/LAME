@@ -118,13 +118,25 @@ export function createSkillsUi({
   }
 
   function updateSkillChip() {
+    if (!skillChip) return;
     const pinned = pinnedSkillIds.map((id) => getSkill(id)).filter(Boolean);
     const once = onceSkillId ? getSkill(onceSkillId) : null;
     const names = [...pinned.map((s) => s.name), ...(once ? [once.name] : [])];
-    skillChip.textContent = names.length
+    const isOn = names.length > 0;
+    const label = isOn
       ? `${once && !pinned.length ? tr('chat.once') : tr('chat.skill')}：${names.join('、')}${names.length > 2 ? ` +${names.length - 2}` : ''}`
-      : tr('chat.skill');
-    skillChip.classList.toggle('on', names.length > 0);
+      : tr('chat.skillChipTip');
+    const badge = skillChip.querySelector('.ctb-badge');
+    if (badge) {
+      badge.hidden = !isOn;
+      badge.textContent = isOn ? String(names.length) : '';
+    } else {
+      skillChip.textContent = isOn ? label : tr('chat.skill');
+    }
+    skillChip.classList.toggle('on', isOn);
+    skillChip.setAttribute('aria-pressed', String(isOn));
+    skillChip.title = label;
+    skillChip.setAttribute('aria-label', label);
   }
 
   // 输入框里敲 "/" 弹出技能列表，支持输入 "/关键词" 过滤，选中后带走 "/xxx"，技能只作用于本次请求

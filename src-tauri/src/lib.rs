@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 mod ai;
+mod diagnostics;
 mod fs_ops;
+mod private_store;
+mod recovery;
 mod history;
 mod knowledge;
 mod media;
@@ -22,6 +25,12 @@ mod watcher;
 
 #[cfg(test)]
 mod lib_tests;
+
+#[cfg(test)]
+mod scoped_tests;
+
+#[cfg(test)]
+mod safety_tests;
 
 pub(crate) use fs_ops::IGNORE_DIRS;
 pub(crate) use path_safety::decode_bytes;
@@ -115,7 +124,12 @@ fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
 // ---------------------------------------------------------------- 入口
 
 pub fn run() {
+    diagnostics::install_panic_hook();
     let app = tauri::Builder::default()
+        .setup(|app| {
+            diagnostics::set_log_dir(app.path().app_data_dir()?.join("logs"))?;
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -158,6 +172,9 @@ pub fn run() {
             fs_ops::read_file,
             fs_ops::read_bundled_file,
             fs_ops::write_file,
+            fs_ops::move_file_in_root,
+            fs_ops::write_file_exclusive_in_root,
+            fs_ops::read_image_in_root,
             fs_ops::create_file_exclusive,
             fs_ops::save_base64_file,
             fs_ops::write_binary_file,
@@ -168,7 +185,18 @@ pub fn run() {
             media::reveal_in_folder,
             media::open_path,
             fs_ops::rename_path,
+            fs_ops::trash_path,
             fs_ops::remove_path,
+            recovery::recovery_save_draft,
+            recovery::recovery_delete_draft,
+            recovery::recovery_list_drafts,
+            recovery::recovery_clear_all,
+            recovery::recovery_mark_session_start,
+            recovery::recovery_mark_clean_exit,
+            diagnostics::diag_log,
+            diagnostics::diag_summary,
+            diagnostics::diag_export,
+            diagnostics::diag_clear,
             fs_ops::copy_path,
             fs_ops::move_path,
             watcher::watch_folder,
@@ -208,6 +236,7 @@ pub fn run() {
             knowledge::knowledge_clear_all,
             knowledge::knowledge_add_sources,
             knowledge::knowledge_remove_source,
+            knowledge::knowledge_relocate_scopes,
             knowledge::knowledge_sync,
             knowledge::knowledge_query,
             knowledge::knowledge_resolve,

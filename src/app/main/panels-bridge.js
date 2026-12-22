@@ -1,7 +1,8 @@
+import { createPathActions } from '../path-actions.js';
 // 面板初始化与桥接：编辑器、预览、选区工具条、标签、文件树、搜索、命令面板、知识库、设置、Agent 对话、版本历史与查找栏。
 import * as ipc from '../ipc.js';
 import { prefs, savePrefs, session } from '../store.js';
-import { createEditor, normalizeFsPath } from '../editor6.js';
+import { createEditor } from '../editor6.js';
 import { createPreview, dirname, resolvePath } from '../preview.js';
 import { createSelectionToolbar } from '../selection-toolbar.js';
 import { createTabs } from '../tabs.js';
@@ -9,6 +10,7 @@ import { createTree } from '../tree.js';
 import { createSearch } from '../search.js';
 import { createQuickOpen } from '../quickopen.js';
 import { createSettings } from '../settings.js';
+import { createTemplateCenter } from '../templates/modal.js';
 import { createChat } from '../chat.js';
 import { createHistoryPanel } from '../history-panel.js';
 import { createKnowledgeService } from '../knowledge-service.js';
@@ -67,21 +69,21 @@ export function createPanelsBridge(ctx) {
       const items = [];
       if (selected) {
         items.push({ label: trOr('edit.askAgent', '发给 Agent 对话'), onClick: () => askAgentAboutSelection(selected) });
-        items.push({ label: tr('main.copySelection'), onClick: () => navigator.clipboard.writeText(selected).catch(() => {}) });
+        items.push({ label: tr('main.copySelection'), onClick: () => navigator.clipboard.writeText(selected).catch(error => ui.toast(ipc.describeError(error), { error: true })) });
         items.push({ sep: true });
       }
       if (img) {
         const src = img.dataset.localPath || img.src;
         items.push({ label: tr('edit.viewImage'), onClick: () => ui.openLightbox(img.src) });
-        items.push({ label: tr('main.copyImagePath'), onClick: () => navigator.clipboard.writeText(src).catch(() => {}) });
+        items.push({ label: tr('main.copyImagePath'), onClick: () => navigator.clipboard.writeText(src).catch(error => ui.toast(ipc.describeError(error), { error: true })) });
         items.push({ sep: true });
       }
       if (link) {
         const href = link.getAttribute('href') || '';
         if (href) {
-          items.push({ label: tr('edit.copyLink'), onClick: () => navigator.clipboard.writeText(href).catch(() => {}) });
+          items.push({ label: tr('edit.copyLink'), onClick: () => navigator.clipboard.writeText(href).catch(error => ui.toast(ipc.describeError(error), { error: true })) });
           if (/^https?:/i.test(href)) {
-            items.push({ label: tr('main.openInBrowser'), onClick: () => ipc.openPath(href).catch(() => {}) });
+            items.push({ label: tr('main.openInBrowser'), onClick: () => ipc.openPath(href).catch(error => ui.toast(ipc.describeError(error), { error: true })) });
           }
           items.push({ sep: true });
         }
@@ -319,31 +321,8 @@ export function createPanelsBridge(ctx) {
       onImageClick: (src, opts) => ui.openLightbox(src, opts),
       onOpenFile: (path, opts) => ctx.openPath(path, opts || {}),
       onOpenLink: ctx.openDocLink,
-      onChange: (doc) => {
-        const tab = activeTab();
-        if (!tab) return;
-        const wasDirty = tab.dirty;
-        tab.doc = doc;
-        tab.dirty = doc !== tab.savedDoc;
-        if (wasDirty !== tab.dirty) {
-          ctx.renderTabs();
-          ctx.updateStatusbar();
-        } else {
-          ctx.updateStatusbar();
-        }
-        ctx.saveSessionNow();
-        ctx.scheduleAutoSave(tab);
-        ctx.scheduleRender(false);
-      },
-      onBackgroundTabEdit: (tabId, doc) => {
-        const bg = state.tabs.find((t) => t.id === tabId);
-        if (!bg) return;
-        bg.doc = doc;
-        bg.dirty = doc !== bg.savedDoc;
-        ctx.renderTabs();
-        ctx.saveSessionNow();
-        ctx.scheduleAutoSave(bg);
-      },
+      onChange: (doc, origin, tabId) => ctx.updateTabDocument(tabId, doc, origin),
+      onBackgroundTabEdit: ctx.updateTabDocument,
       onCursor: ctx.updateCursor,
       onScroll: ctx.onEditorScroll,
       onImage: ctx.handleImageInsert,
@@ -360,7 +339,10 @@ export function createPanelsBridge(ctx) {
     refs.editor.setResolveImage((src) => {
       if (/^(https?:|data:|asset:|blob:)/i.test(src)) return src;
       let clean = String(src || '').split(/[?#]/)[0];
-      try { clean = decodeURIComponent(clean); } catch (_) {}
+      try { clean = decodeURIComponent(clean); } catch (error) {
+        ui.toast(error.message, { error: true });
+        return '';
+      }
       if (/^file:\/\//i.test(clean)) {
         clean = clean.replace(/^file:\/\/(?:localhost)?/i, '');
       }
@@ -417,6 +399,11 @@ export function createPanelsBridge(ctx) {
       onReorder: ctx.reorderTabs,
     });
 
+    refs.knowledgeService = createKnowledgeService({ getWorkspace: () => state.workspace });
+    ctx.pathActions = createPathActions(ctx);
+    const getWorkspaceFiles = () => refs.quickopen.getWorkspaceFiles();
+    const getKnowledgeCoverage = path => refs.knowledgeService.getCoverageForPath(path)
+      .filter(base => base.usageStatus === 'enabled');
     // 文件树
     session.save = () => ctx.saveSessionNow();
     refs.tree = createTree({
@@ -431,9 +418,12 @@ export function createPanelsBridge(ctx) {
         refs.tree.refresh();
         if (refs.quickopen) refs.quickopen.invalidate();
       },
-      getWorkspaceFiles: () => (refs.quickopen && typeof refs.quickopen.getWorkspaceFiles === 'function' ? refs.quickopen.getWorkspaceFiles() : []),
+      getWorkspaceFiles,
+      getKnowledgeCoverage,
+      pathActions: ctx.pathActions,
       onOpenFolder: () => ctx.pickFolderAndOpen(),
-      onWorkspaceChanged: ({ removed, renamed, moved, copied }) => {
+      relocate: ctx.automation.relocateTree,
+      onWorkspaceChanged: async ({ removed, copied }) => {
         if (removed) {
           // 使用分隔符边界匹配 inPath，覆盖单文件及文件夹删除，脏标签保留为未保存草稿
           const cleanRemoveIds = [];
@@ -443,14 +433,16 @@ export function createPanelsBridge(ctx) {
             if (tab.dirty) {
               tab.path = null;
               tab.mtime = 0;
-              tab.warnedExternalMtime = 0;
+              tab.conflict = null;
+              tab.savedDoc = '';
+              ctx.drafts.scheduleSnapshot(tab);
               mutated = true;
               ui.toast(trOr('main.tabDeleted', `“${tab.name}”已被移除，已转为未保存文档`, { n: tab.name }), { duration: 3200 });
             } else {
               cleanRemoveIds.push(tab.id);
             }
           }
-          if (cleanRemoveIds.length) ctx.removeTabsBatch(cleanRemoveIds);
+          if (cleanRemoveIds.length) await ctx.removeTabsBatch(cleanRemoveIds);
           if (mutated) {
             ctx.renderTabs();
             ctx.updateStatusbar();
@@ -458,44 +450,6 @@ export function createPanelsBridge(ctx) {
             ctx.saveSessionNow();
           }
           if (refs.knowledgeService) refs.knowledgeService.syncAffectedPath(removed);
-          if (refs.quickopen) refs.quickopen.invalidate();
-        }
-        const relocatePair = renamed || moved;
-        if (relocatePair) {
-          const [from, to] = relocatePair;
-          const normFrom = normalizeFsPath(from, false);
-          const normTo = normalizeFsPath(to, false);
-          let activeChanged = false;
-          for (const tab of state.tabs) {
-            if (!tab.path || !inPath(tab.path, from)) continue;
-            const oldKey = versionDocKey(tab);
-            const normTab = normalizeFsPath(tab.path, false);
-            const suffix = normTab.slice(normFrom.length);
-            const sep = tab.path.includes('\\') && !tab.path.includes('/') ? '\\' : '/';
-            const nextPath = (normTo + suffix).replace(/\//g, sep);
-            tab.path = nextPath;
-            tab.name = basename(nextPath);
-            if (oldKey && typeof ipc.historyRename === 'function') {
-              ipc.historyRename(oldKey, versionDocKey(tab)).catch(() => {});
-            }
-            if (tab.id === state.activeId) activeChanged = true;
-          }
-          if (activeChanged) {
-            const cur = activeTab();
-            if (cur) {
-              refs.editor.setModeForPath(cur.path || 'untitled.md');
-              refs.editor.redecorate();
-              refs.tree.setActive(cur.path);
-            }
-          }
-          ctx.renderTabs();
-          ctx.updateStatusbar();
-          ctx.updateBreadcrumb();
-          ctx.saveSessionNow();
-          if (refs.knowledgeService) {
-            refs.knowledgeService.syncAffectedPath(from);
-            refs.knowledgeService.syncAffectedPath(to);
-          }
           if (refs.quickopen) refs.quickopen.invalidate();
         }
         if (copied) {
@@ -538,7 +492,12 @@ export function createPanelsBridge(ctx) {
       onClose: () => refs.editor && refs.editor.focus(),
     });
 
-    refs.knowledgeService = createKnowledgeService({ getWorkspace: () => state.workspace });
+    let coveredBases = [];
+    refs.knowledgeService.subscribe(({ bases }) => {
+      if (bases.length === coveredBases.length && bases.every((base, i) => base === coveredBases[i])) return;
+      coveredBases = bases;
+      refs.tree.refreshCoverage();
+    });
     const knowledgeBrowser = createKnowledgeBrowser({
       knowledgeService: refs.knowledgeService,
       onOpenPath: (path, options) => ctx.openPath(path, options),
@@ -552,11 +511,15 @@ export function createPanelsBridge(ctx) {
       newBtn: $('kb-new'),
       knowledgeService: refs.knowledgeService,
       getWorkspace: () => state.workspace,
+      getActiveTab: activeTab,
+      onOpenPath: path => ctx.openPath(path),
+      pathActions: ctx.pathActions,
       onBrowseBase: (baseId) => knowledgeBrowser.open(baseId),
     });
 
     // 设置
     refs.settings = createSettings({
+      safety: ctx.safety,
       body: $('settings-body'),
       onApply: ctx.onPrefChange,
       onClearKnowledge: async () => {
@@ -564,7 +527,31 @@ export function createPanelsBridge(ctx) {
       },
     });
 
+    // 文档模板中心
+    refs.templateCenter = createTemplateCenter({
+      el: $('templates-modal'),
+      getWorkspace: () => state.workspace,
+      getCurrentDoc: () => {
+        const t = activeTab();
+        return t ? { name: t.name, path: t.path, content: refs.editor ? refs.editor.getValue() : t.doc } : null;
+      },
+      onCreateDocument: (payload) => {
+        ctx.createFromTemplate(payload);
+      },
+      onInsertIntoDocument: (content) => {
+        if (!activeTab()) {
+          ctx.createFromTemplate({ content });
+          return;
+        }
+        refs.editor.insertAtCursor(content);
+        refs.editor.focus();
+      },
+    });
+
     refs.chat = createChat({
+      getWorkspaceFiles,
+      getKnowledgeCoverage,
+      automation: ctx.automation,
       editor: refs.editor,
       getEditor: () => refs.editor,
       getContext: () => {
@@ -610,7 +597,7 @@ export function createPanelsBridge(ctx) {
     });
     refs.chat.setRefresh(() => refs.editor && refs.editor.refresh());
     refs.chat.init();
-    refs.knowledgeService.refresh().catch(() => {});
+    refs.knowledgeService.refresh().catch(error => ui.toast(ipc.describeError(error), { error: true }));
 
     refs.historyPanel = createHistoryPanel({
       editor: refs.editor,
@@ -623,11 +610,16 @@ export function createPanelsBridge(ctx) {
     refs.findByCtl = setupFind();
   }
 
+  function openTemplates(opts) {
+    if (refs.templateCenter) refs.templateCenter.open(opts);
+  }
+
   return {
     versionDocKey,
     recordVersion,
     askAgentAboutSelection,
     setupFind,
     initPanels,
+    openTemplates,
   };
 }

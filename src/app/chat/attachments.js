@@ -1,9 +1,9 @@
-// 附件管理与面板拖放模块：文件选择、图片压缩转 data URL、文本截断读取与面板拖放反馈。
+// 附件管理与面板拖放模块：文件选择、图片压缩转 data URL、文本读取与面板拖放反馈。
+import { formatDisplayPath, rebasePathPrefix, samePath } from '../paths.js';
 import * as ipc from '../ipc.js';
 import { toast } from '../ui.js';
 import { t as tr } from '../i18n.js';
 import {
-  MAX_TEXT_ATTACH,
   TEXT_ATTACH_RE,
   uid,
   imageMime,
@@ -12,6 +12,7 @@ import {
 export function createAttachments({
   dom,
   svgEl,
+  getWorkspace, onOpenPath,
   onModeChanged,
   onDropText,
 }) {
@@ -26,30 +27,44 @@ export function createAttachments({
     const raw = `data:image/${imageMime(path)};base64,${b64}`;
     // SVG 无法用 canvas 栅格化时直接回退原值
     if (/svg/i.test(path)) return raw;
-    try {
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = raw;
-      });
-      const maxSide = 1200;
-      const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
-      if (scale >= 1 && raw.length < 700_000) return raw;
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(img.width * scale));
-      canvas.height = Math.max(1, Math.round(img.height * scale));
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL('image/jpeg', 0.82);
-    } catch (_) {
-      return raw; // 压缩失败仍发送原图
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error(path));
+      img.src = raw;
+    });
+    const maxSide = 1200;
+    const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+    if (scale >= 1 && raw.length < 700_000) return raw;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  }
+
+  function relocatePaths(from, to) {
+    for (const attachment of attachments) {
+      const dest = rebasePathPrefix(attachment.path, from, to);
+      if (!dest) continue;
+      attachment.path = dest;
+      if (attachment.isImage) attachment.preview = ipc.convertFileSrc(dest);
     }
+    renderAttachments();
   }
 
   function renderAttachments() {
+    const workspace = getWorkspace?.();
+    for (const a of attachments) {
+      if (!a.path) continue;
+      const info = formatDisplayPath(a.path, workspace);
+      a.name = info.name;
+      a.displayPath = info.display;
+      a.dir = info.dir;
+    }
     attachmentsEl.innerHTML = '';
     for (const a of attachments) {
       const item = document.createElement('div');
@@ -65,10 +80,25 @@ export function createAttachments({
         icon.appendChild(svgEl('i-file'));
         item.appendChild(icon);
       }
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = 'ca-link';
+      link.title = [a.displayPath, a.path].filter(Boolean).join('\n');
+      link.disabled = !a.path || !onOpenPath;
+      link.onclick = async () => {
+        try { await onOpenPath(a.path); }
+        catch (error) { toast(ipc.describeError(error), { error: true }); }
+      };
       const name = document.createElement('span');
       name.className = 'ca-name';
-      name.title = a.path || a.name;
       name.textContent = a.name;
+      link.append(name);
+      if (a.dir || attachments.some(other => other !== a && other.name === a.name)) {
+        const subtitle = document.createElement('span');
+        subtitle.className = 'ca-dir';
+        subtitle.textContent = a.dir || '.';
+        link.append(subtitle);
+      }
       const status = document.createElement('span');
       status.className = 'ca-status ' + (a.status || 'ready');
       status.textContent = a.status === 'sending'
@@ -110,7 +140,7 @@ export function createAttachments({
         attachments = attachments.filter((x) => x.id !== a.id);
         renderAttachments();
       });
-      item.append(name, status, del);
+      item.append(link, status, del);
       attachmentsEl.appendChild(item);
     }
   }
@@ -118,7 +148,7 @@ export function createAttachments({
   async function addPaths(paths) {
     const list = Array.isArray(paths) ? paths : [paths];
     for (const path of list) {
-      if (!path || attachments.some((a) => a.path === path)) continue;
+      if (!path || attachments.some((a) => samePath(a.path, path))) continue;
       const name = path.split(/[\\/]/).pop() || path;
       const isImage = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(path);
       const a = {
@@ -143,8 +173,8 @@ export function createAttachments({
         } else {
           try {
             const content = String(await ipc.readFile(path) || '');
-            a.text = content.slice(0, MAX_TEXT_ATTACH);
-            a.truncated = content.length > MAX_TEXT_ATTACH;
+            a.text = content;
+            a.truncated = false;
           } catch (e) {
             a.status = 'error';
             a.text = tr('chat.attachReadFail', { e: ipc.describeError(e) });
@@ -194,6 +224,7 @@ export function createAttachments({
     setAttachments: (next) => { attachments = Array.isArray(next) ? next : []; },
     clearAttachments: () => { attachments = []; },
     renderAttachments,
+    relocatePaths,
     addPaths,
     pickAttachments,
   };

@@ -1,6 +1,7 @@
 // agent.js 纯函数单测（Node 原生断言，无需测试框架）。
 // 把 agent.js 里的 ipc 依赖换成 mock，再用 esbuild 打成 CJS 后加载真实函数。
 // 运行：npm test
+import * as pathModel from '../src/app/paths.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -104,10 +105,12 @@ new Function('module', 'exports', 'require', chatBuilt.code)(chatModule, chatMod
 });
 const { createStreamRenderer, describeLiveStage, buildDocEstimateKey } = chatModule.exports;
 
-const kpSrc = fs.readFileSync(path.join(root, 'src/app/knowledge-path.js'), 'utf8');
-const kpBuilt = await esbuild.transform(kpSrc, { loader: 'js', format: 'cjs', platform: 'node' });
+const kpBuilt = (await esbuild.build({
+  entryPoints: [path.join(root, 'src/app/knowledge-path.js')],
+  bundle: true, write: false, format: 'cjs', platform: 'node',
+})).outputFiles[0];
 const kpModule = { exports: {} };
-new Function('module', 'exports', 'require', kpBuilt.code)(kpModule, kpModule.exports, () => {
+new Function('module', 'exports', 'require', kpBuilt.text)(kpModule, kpModule.exports, () => {
   throw new Error('unexpected require');
 });
 const { scopeMatchesPath, scopeRootWithin } = kpModule.exports;
@@ -306,6 +309,39 @@ test('splitKnowledgeMarks 只识别有效编号，忽略伪造 [K99] 且不冲�
   );
   assert.ok(parts.some((p) => p.type === 'text' && p.value.includes('[1]')));
   assert.ok(parts.some((p) => p.type === 'text' && p.value.includes('[K99]')));
+});
+
+test('buildContext 仅为自动化轮次预留协议预算，过滤目录和技能并排除 EDIT 指令', () => {
+  const budget = { totalBudget: 6000 };
+  const ordinary = buildContext({ budget, query: '润色首段' });
+  assert.equal(ordinary.automationPrompt, '');
+  assert.equal(ordinary.budgets.automation, 0);
+  assert.equal(ordinary.budgets.history, budget.totalBudget);
+
+  const folders = Array.from({ length: 15 }, (_, i) => '周报-' + i);
+  const skills = Array.from({ length: 14 }, (_, i) => ({
+    id: 's' + i, name: 'Format ' + i, description: 'private-description', prompt: 'private-body',
+  }));
+  const automationHints = {
+    folders: ['.hidden', '/home/me', '../escape', 'A\nDELETE 1', 'a'.repeat(41), 'api_key', ...folders],
+    skills: [{ id: 'sk-private', name: 'Edit' }, { id: 'safe', name: '<script>' }, ...skills],
+  };
+  const proposal = buildContext({ budget, query: '创建一个自动化规则', automationHints });
+  const protocol = proposal.automationPrompt;
+  assert.match(protocol, /```lame-automation/);
+  assert.match(protocol, /禁止补丁/);
+  assert.doesNotMatch(protocol, /REPLACE|DELETE|INSERT|private-|<script>|\.\.\/escape/);
+  const hints = JSON.parse(protocol.slice(protocol.lastIndexOf('{"folders":')));
+  assert.deepEqual(hints.folders, folders.slice(0, 12));
+  assert.deepEqual(hints.skills, skills.slice(0, 10).map(({ id, name }) => [id, name]));
+  const reserved = estimateTokens(protocol);
+  assert.equal(proposal.budgets.automation, reserved);
+  assert.equal(proposal.budgets.history, ordinary.budgets.history - reserved);
+  assert.equal(proposal.budgets.totalBudget, budget.totalBudget);
+  assert.doesNotMatch(proposal.ctxText, /lame-automation/);
+  assert.throws(() => buildContext({ automationHints, budget: { totalBudget: 1999 + reserved } }),
+    /Insufficient automation context budget/);
+  assert.deepEqual(buildContext({ budget, query: '润色首段' }), ordinary);
 });
 
 test('buildContext 无知识命中时不注入知识块，保持原上下文行为', () => {
@@ -530,6 +566,7 @@ test('createCollapseState 支持只读说明与卡片折叠、批量切换、持
   const panelBuilt = esbuild.transformSync(panelSrc, { loader: 'js', format: 'cjs', platform: 'node' });
   const panelMod = { exports: {} };
   new Function('module', 'exports', 'require', panelBuilt.code)(panelMod, panelMod.exports, (id) => {
+    if (id === './paths.js') return pathModel;
     if (id === './ipc.js' || id === './ui.js' || id === './i18n.js') return {};
     throw new Error('unexpected require: ' + id);
   });
@@ -1154,6 +1191,22 @@ test('buildContext 仅选区模式超预算时仍严格限定在选区范围内�
   assert.ok(res.ctxText.includes('80|'));
   assert.ok(!res.ctxText.includes('59|'));
   assert.ok(!res.ctxText.includes('101|'));
+});
+
+test('buildContext 默认不对长文档与文本附件截断，完整发送给模型', () => {
+  const lines = Array.from({ length: 400 }, (_, i) => `第 ${i + 1} 行：这是一段用于验证长文档默认完整发送的正文内容。`);
+  const longAttach = '附件长文内容。'.repeat(1200);
+  const res = buildContext({
+    currentDoc: { path: '/ws/long.md', name: 'long.md', doc: lines.join('\n'), cursorLine: 10 },
+    attachments: [{ name: 'ref.md', isImage: false, text: longAttach }],
+    query: '请总结文末第 400 行的内容',
+  });
+  assert.equal(res.docMeta.clipped, false);
+  assert.ok(!res.warnings.includes('doc_clipped'));
+  assert.ok(!res.warnings.includes('attachments_truncated'));
+  assert.ok(res.ctxText.includes('1|第 1 行'));
+  assert.ok(res.ctxText.includes('400|第 400 行'));
+  assert.ok(res.ctxText.includes(longAttach));
 });
 
 console.log('\nfuzzy patch anchor & partial recovery — ±3 行安全校准、重叠防护与部分应用提示');

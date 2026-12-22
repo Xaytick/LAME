@@ -235,6 +235,194 @@ pub fn knowledge_add_sources(
     Ok(summary_from(&cloned, snap.as_ref()))
 }
 
+// Compare components instead of slicing strings by folded byte lengths.
+// The old path normally no longer exists when the move notification arrives.
+fn scope_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = raw.replace('/', "\\");
+        if let Some(rest) = path
+            .strip_prefix(r"\\?\")
+            .or_else(|| path.strip_prefix(r"\\.\"))
+        {
+            if rest
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case("UNC\\"))
+            {
+                return PathBuf::from(format!(r"\\{}", &rest[4..]));
+            }
+            return PathBuf::from(rest);
+        }
+        PathBuf::from(path)
+    }
+    #[cfg(not(windows))]
+    PathBuf::from(raw)
+}
+
+fn scope_suffix(raw: &str, prefix: &Path) -> Option<PathBuf> {
+    let path = scope_path(raw);
+    let mut parts = path.components();
+    for expected in prefix.components() {
+        let actual = parts.next()?;
+        if actual == expected {
+            continue;
+        }
+        if !cfg!(any(windows, target_os = "macos"))
+            || actual.as_os_str().to_str()?.to_lowercase()
+                != expected.as_os_str().to_str()?.to_lowercase()
+        {
+            return None;
+        }
+    }
+    Some(parts.as_path().to_path_buf())
+}
+
+fn relocated_scope(
+    scope: &SourceScope,
+    dest: &Path,
+    suffix: &Path,
+) -> Result<Option<SourceScope>, String> {
+    let next = if suffix.as_os_str().is_empty() {
+        dest.to_path_buf()
+    } else {
+        dest.join(suffix)
+    };
+    // Check every newly traversed component, including a moved directory
+    // whose only explicit sources are descendants.
+    for path in next.ancestors().take_while(|path| path.starts_with(dest)) {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(knowledge_err(
+                    "SYMLINK_REJECTED",
+                    "PermissionDenied",
+                    &path.to_string_lossy(),
+                    "迁移路径包含符号链接",
+                    false,
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("知识库来源 {} 暂不可用，保留原授权路径: {error}", scope.id);
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(knowledge_err(
+                    "SOURCE_UNAVAILABLE",
+                    "Io",
+                    &path.to_string_lossy(),
+                    &error.to_string(),
+                    true,
+                ))
+            }
+        }
+    }
+    let rebuilt = build_scope(&ScopeInput {
+        kind: Some(scope.kind.clone()),
+        path: next.to_string_lossy().into_owned(),
+    })?;
+    if rebuilt.kind != scope.kind {
+        return Err(knowledge_err(
+            "INVALID_SOURCE",
+            "Io",
+            &rebuilt.root_path,
+            "迁移前后来源类型不同",
+            false,
+        ));
+    }
+    Ok(Some(rebuilt))
+}
+
+pub(super) fn relocate_scopes_in_dir(
+    root: &Path,
+    from_path: &str,
+    to_path: &str,
+) -> Result<Vec<String>, String> {
+    let from = scope_path(from_path);
+    let to = scope_path(to_path);
+    for path in [&from, &to] {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(knowledge_err(
+                "INVALID_SOURCE",
+                "Io",
+                &path.to_string_lossy(),
+                "来源迁移需要无上级跳转的绝对路径",
+                false,
+            ));
+        }
+    }
+    let mut manifest = load_manifest(root)?;
+    let mut changed = Vec::new();
+    for base in &mut manifest.bases {
+        let mut touched = false;
+        for scope in &mut base.scopes {
+            let Some(suffix) = scope_suffix(&scope.root_path, &from)
+                .or_else(|| scope_suffix(&scope.canonical_root, &from))
+            else {
+                continue;
+            };
+            if suffix
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(knowledge_err(
+                    "INVALID_SOURCE",
+                    "Io",
+                    &scope.root_path,
+                    "来源路径包含上级跳转",
+                    false,
+                ));
+            }
+            let Some(next) = relocated_scope(scope, &to, &suffix)? else {
+                continue;
+            };
+            if scope.root_path != next.root_path || scope.canonical_root != next.canonical_root {
+                *scope = next;
+                touched = true;
+            }
+        }
+        if touched {
+            let mut seen = HashSet::new();
+            base.scopes.retain(|scope| {
+                let key = if cfg!(any(windows, target_os = "macos")) {
+                    scope.canonical_root.to_lowercase()
+                } else {
+                    scope.canonical_root.clone()
+                };
+                seen.insert((scope.kind.clone(), key))
+            });
+            changed.push(base.id.clone());
+        }
+    }
+    if !changed.is_empty() {
+        save_manifest(root, &manifest)?;
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn knowledge_relocate_scopes(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, KnowledgeState>,
+    from_path: String,
+    to_path: String,
+) -> Result<Vec<String>, String> {
+    let _guard = state.manifest_lock.lock().map_err(|e| e.to_string())?;
+    let changed = relocate_scopes_in_dir(&root_dir(&app)?, &from_path, &to_path)?;
+    if !changed.is_empty() {
+        let mut cache = state.index_cache.lock().map_err(|e| e.to_string())?;
+        for id in &changed {
+            cache.remove(id);
+        }
+        drop(cache);
+        invalidate_query_cache(&state);
+    }
+    Ok(changed)
+}
+
 #[tauri::command]
 pub fn knowledge_remove_source(
     app: tauri::AppHandle,

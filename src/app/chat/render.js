@@ -21,6 +21,7 @@ export function createMessageRenderer({
   getActiveSession,
   isBusy,
   openApply,
+  renderProposal,
   onInsertAtCursor = null,
   onReplaceSelection = null,
   onEditUserMessage,
@@ -40,7 +41,7 @@ export function createMessageRenderer({
 
   function updateJumpBottomBtn() {
     if (!jumpBottomBtn || !messagesEl) return;
-    const scrollable = messagesEl.scrollHeight > messagesEl.clientHeight + 80;
+    const scrollable = emptyEl.classList.contains('hidden') && messagesEl.scrollHeight > messagesEl.clientHeight + 80;
     const near = isNearBottom(110);
     jumpBottomBtn.classList.toggle('hidden', !scrollable || near);
   }
@@ -98,6 +99,7 @@ export function createMessageRenderer({
     if (msg.status === 'searching') return tr('chat.searching');
     if (msg.status === 'thinking') return tr('chat.thinking');
     if (msg.status === 'streaming') return tr('chat.streaming');
+    if (msg.status === 'truncated') return tr('auto.incomplete');
     if (msg.status === 'stopped') return tr('chat.stopped');
     if (msg.status === 'error') return tr('chat.failed');
     if (msg.role === 'user' && msg.status === 'sent') return tr('chat.sent');
@@ -152,27 +154,10 @@ export function createMessageRenderer({
     if (stage) {
       renderLiveStageDom(body, stage);
     } else if (msg.status === 'streaming') {
-      if (msg.role === 'assistant' && window.UnifiedRenderer) {
-        try {
-          body.classList.add('markdown-body');
-          body.innerHTML = window.UnifiedRenderer.renderMarkdown(msg.content || '', { softBreaks: false });
-          const cursor = document.createElement('span');
-          cursor.className = 'stream-cursor';
-          cursor.textContent = '▌';
-          body.appendChild(cursor);
-        } catch (_) {
-          body.classList.remove('markdown-body');
-          body.textContent = (msg.content || '') + ' ▌';
-        }
-      } else {
-        body.textContent = (msg.content || '') + ' ▌';
-      }
+      body.textContent = msg.automationIntent ? tr('chat.streaming') + ' ▌' : msg.content + ' ▌';
     }
-    if (wasNearBottom) {
-      scrollMessagesToBottom();
-    } else {
-      updateJumpBottomBtn();
-    }
+    if (wasNearBottom) scrollMessagesToBottom();
+    else updateJumpBottomBtn();
   }
 
   const streamRenderer = createStreamRenderer({
@@ -278,34 +263,24 @@ export function createMessageRenderer({
     if (liveStage) {
       renderLiveStageDom(body, liveStage);
     } else if (msg.status === 'streaming') {
-      // 流式也走 markdown（同步部分），让代码块/列表在生成过程中可读；
-      // 异步的公式/Mermaid 留到终态再渲染，避免每个 chunk 重跑。
-      if (msg.role === 'assistant' && window.UnifiedRenderer) {
-        try {
-          body.classList.add('markdown-body');
-          body.innerHTML = window.UnifiedRenderer.renderMarkdown(msg.content || '', { softBreaks: false });
-          const cursor = document.createElement('span');
-          cursor.className = 'stream-cursor';
-          cursor.textContent = '▌';
-          body.appendChild(cursor);
-        } catch (_) {
-          body.textContent = (msg.content || '') + ' ▌';
-        }
-      } else {
-        body.textContent = (msg.content || '') + ' ▌';
-      }
+      body.textContent = msg.automationIntent ? tr('chat.streaming') + ' ▌' : msg.content + ' ▌';
+    } else if (msg.role === 'assistant' && msg.automationProposal) {
+      body.append(renderProposal(msg, () => onRegenerateMessage(msg)));
+    } else if (msg.status === 'stopped' || msg.status === 'truncated') {
+      body.textContent = msg.content;
     } else if (msg.content) {
       if (msg.role === 'assistant' && window.UnifiedRenderer) {
         try {
           body.classList.add('markdown-body');
           body.innerHTML = window.UnifiedRenderer.renderMarkdown(msg.content, { softBreaks: false });
           if (msg.role === 'assistant' && editor && editor.postProcess) {
-            try { editor.postProcess(body); } catch (_) {}
+            editor.postProcess(body);
           }
           if (msg.role === 'assistant' && msg.kbCitations && msg.kbCitations.length) {
             annotateKnowledgeMarks(body, msg.kbCitations, citationsUi.openKbCitation);
           }
-        } catch (_) {
+        } catch (error) {
+          toast(ipc.describeError(error), { error: true });
           body.textContent = msg.content;
         }
       } else {
@@ -363,33 +338,25 @@ export function createMessageRenderer({
 
     const isTerminalAssistant = msg.role === 'assistant'
       && !['sending', 'searching_kb', 'reranking_kb', 'searching', 'thinking', 'streaming'].includes(msg.status);
-    if (isTerminalAssistant) {
+    if (isTerminalAssistant && !msg.automationProposal && msg.status !== 'error') {
+      const complete = ['sent', 'done'].includes(msg.status);
       const actions = document.createElement('div');
       actions.className = 'chat-msg-actions';
-      if (msg.patch && msg.patch.length) {
-        const diffBtn = document.createElement('button');
-        diffBtn.type = 'button';
-        diffBtn.append(svgEl('i-sparkles'), document.createTextNode(tr('chat.viewDiff')));
-        diffBtn.title = tr('chat.viewDiffHint');
-        diffBtn.addEventListener('click', () => { if (!isBusy()) openApply(msg); });
-        actions.appendChild(diffBtn);
+      function action(icon, label, click, cls = '', title = label) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = cls;
+        button.append(svgEl(icon), document.createTextNode(label));
+        button.title = title;
+        button.addEventListener('click', click);
+        actions.appendChild(button);
       }
-      if (msg.content && msg.status !== 'error') {
-        const insertBtn = document.createElement('button');
-        insertBtn.type = 'button';
-        insertBtn.className = 'chat-act-insert';
-        insertBtn.append(svgEl('i-plus'), document.createTextNode(trSafe(tr, 'chat.insertCursor')));
-        insertBtn.title = trSafe(tr, 'chat.insertCursor');
-        insertBtn.addEventListener('click', () => insertReplyAtCursor(msg.content));
-        actions.appendChild(insertBtn);
-
-        const replaceBtn = document.createElement('button');
-        replaceBtn.type = 'button';
-        replaceBtn.className = 'chat-act-replace-sel';
-        replaceBtn.append(svgEl('i-edit'), document.createTextNode(trSafe(tr, 'chat.replaceSelection')));
-        replaceBtn.title = trSafe(tr, 'chat.replaceSelection');
-        replaceBtn.addEventListener('click', () => replaceReplySelection(msg.content));
-        actions.appendChild(replaceBtn);
+      if (complete && msg.patch?.length) {
+        action('i-sparkles', tr('chat.viewDiff'), () => { if (!isBusy()) openApply(msg); }, '', tr('chat.viewDiffHint'));
+      }
+      if (complete && msg.content) {
+        action('i-plus', trSafe(tr, 'chat.insertCursor'), () => insertReplyAtCursor(msg.content), 'chat-act-insert');
+        action('i-edit', trSafe(tr, 'chat.replaceSelection'), () => replaceReplySelection(msg.content), 'chat-act-replace-sel');
       }
       const copy = document.createElement('button');
       copy.type = 'button';
@@ -409,12 +376,7 @@ export function createMessageRenderer({
         }
       });
       actions.appendChild(copy);
-      const regen = document.createElement('button');
-      regen.type = 'button';
-      regen.append(svgEl('i-refresh'), document.createTextNode(tr('chat.regenerate')));
-      regen.title = tr('chat.regenerateHint');
-      regen.addEventListener('click', () => onRegenerateMessage(msg));
-      actions.appendChild(regen);
+      action('i-refresh', tr('chat.regenerate'), () => onRegenerateMessage(msg), '', tr('chat.regenerateHint'));
       wrap.appendChild(actions);
     }
 
@@ -453,7 +415,6 @@ export function createMessageRenderer({
       return;
     }
     emptyEl.classList.add('hidden');
-    if (emptyEl.parentNode === messagesEl) emptyEl.remove();
     const node = messageNode(msg);
     messagesEl.appendChild(node);
     pruneStaleMessageNodes(s);
@@ -480,13 +441,13 @@ export function createMessageRenderer({
   function renderMessages() {
     streamRenderer.cancel();
     msgDomMap.clear();
-    messagesEl.innerHTML = '';
+    // Keep the hidden starters mounted so locale changes also reach inactive sessions.
+    messagesEl.replaceChildren(emptyEl);
     const s = getActiveSession();
     renderedSessionId = s ? s.id : null;
     messagesEl.classList.toggle('is-busy', isBusy());
     emptyEl.classList.toggle('hidden', !!(s && s.messages.length));
     if (!s || !s.messages.length) {
-      messagesEl.appendChild(emptyEl);
       updateJumpBottomBtn();
       return;
     }
@@ -520,6 +481,12 @@ export function createMessageRenderer({
     streamRenderer,
     isRenderedSession: (id) => renderedSessionId === id,
     refreshJumpBottomLabel,
+    refreshProposals() {
+      const s = getActiveSession();
+      if (s && renderedSessionId === s.id) {
+        for (const m of s.messages) if (m.automationProposal) replaceMessageNode(m);
+      }
+    },
     pruneStaleMessageNodes,
     appendMessageNode,
     replaceMessageNode,

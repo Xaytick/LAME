@@ -1,6 +1,7 @@
 // 左侧边栏「知识库」管理面板：创建、授权来源、手动同步、进度取消、分组菜单与双行路径展示。
 import * as ipc from './ipc.js';
-import { promptDialog, showMenu, toast } from './ui.js';
+import { formatDisplayPath, isSameOrChildPath } from './paths.js';
+import { promptDialog, showMenu, showContextMenu, toast } from './ui.js';
 import { t as tr } from './i18n.js';
 
 const COLLAPSE_KEY = 'lame.kb.panelCollapse.v1';
@@ -12,25 +13,21 @@ export function createCollapseState(storage = typeof localStorage !== 'undefined
 
   function load() {
     if (!storage) return;
-    try {
-      const raw = JSON.parse(storage.getItem(COLLAPSE_KEY) || '{}');
-      if (raw && typeof raw === 'object') {
-        noteCollapsed = Boolean(raw.noteCollapsed);
-        if (Array.isArray(raw.collapsedCards)) {
-          collapsedCards = new Set(raw.collapsedCards.map((id) => String(id)).filter(Boolean));
-        }
+    const raw = JSON.parse(storage.getItem(COLLAPSE_KEY) || '{}');
+    if (raw && typeof raw === 'object') {
+      noteCollapsed = Boolean(raw.noteCollapsed);
+      if (Array.isArray(raw.collapsedCards)) {
+        collapsedCards = new Set(raw.collapsedCards.map((id) => String(id)).filter(Boolean));
       }
-    } catch (_) {}
+    }
   }
 
   function save() {
     if (!storage) return;
-    try {
-      storage.setItem(COLLAPSE_KEY, JSON.stringify({
-        noteCollapsed,
-        collapsedCards: Array.from(collapsedCards),
-      }));
-    } catch (_) {}
+    storage.setItem(COLLAPSE_KEY, JSON.stringify({
+      noteCollapsed,
+      collapsedCards: Array.from(collapsedCards),
+    }));
   }
 
   load();
@@ -91,7 +88,11 @@ function scopeLabel(kind) {
 }
 
 /** 将绝对路径拆分为「末级目录/文件名 + 简写上级路径」，避免窄侧栏只看到 /Users/... 前缀。 */
-export function formatScopePath(rootPath) {
+export function formatScopePath(rootPath, workspace) {
+  if (workspace && rootPath) {
+    const { name, dir, relative } = formatDisplayPath(rootPath, workspace);
+    return { name, parent: relative === '' ? tr('paths.currentWorkspace') : dir, full: rootPath };
+  }
   const full = String(rootPath || '').trim();
   if (!full) return { name: '', parent: '', full: '' };
   let norm = full.replace(/\\/g, '/');
@@ -241,7 +242,7 @@ export function collectStaleBases(bases, staleMap, activeOps) {
   return out;
 }
 
-export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace, onBrowseBase }) {
+export function createKnowledgePanel({ container, newBtn, knowledgeService, getWorkspace, onBrowseBase, getActiveTab, onOpenPath, pathActions }) {
   const progressMap = new Map(); // baseId -> { done, total, type }
   const reportMap = new Map(); // baseId -> SyncReport
   const collapse = createCollapseState();
@@ -253,7 +254,7 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         defaultMemoryDir = dir;
         render();
       }
-    }).catch(() => {});
+    }).catch(error => toast(ipc.describeError(error), { error: true }));
   }
 
   function hasMemoryDirConnected(bases) {
@@ -370,7 +371,8 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         reportMap.set(id, enriched);
         if (report.status === 'ready' || report.status === 'partial') okCount++;
         else if (report.status === 'failed') errCount++;
-      } catch (_) {
+      } catch (error) {
+        toast(ipc.describeError(error), { error: true });
         errCount++;
       }
     }
@@ -448,7 +450,8 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     }
   }
 
-  function openAddSourceMenu(anchor, baseId) {
+  function sourceActions(baseId) {
+    const path = getActiveTab()?.path;
     const items = [
       { label: tr('kb.addFileMenu'), onClick: () => addFilesTo(baseId) },
       { label: tr('kb.addFolderMenu'), onClick: () => addFolderTo(baseId) },
@@ -456,20 +459,30 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
     if (getWorkspace()) {
       items.push({ label: tr('kb.addWorkspaceMenu'), onClick: () => addWorkspaceTo(baseId) });
     }
-    showMenu(anchor, items);
+    if (path) {
+      const covered = knowledgeService.getCoverageForPath(path).some(base => base.id === baseId);
+      items.unshift({
+        label: tr('paths.active'), disabled: covered, checked: covered,
+        hint: covered ? tr('paths.covered') : '',
+        onClick: async () => {
+          try {
+            await knowledgeService.addSources(baseId, [{ kind: 'file', path }]);
+            await runSync(baseId);
+          } catch (error) { toast(ipc.describeError(error), { error: true }); }
+        },
+      });
+    }
+    return items;
+  }
+
+  function openAddSourceMenu(anchor, baseId) {
+    showMenu(anchor, sourceActions(baseId));
   }
 
   function openBaseMenu(anchor, base) {
     const curProfile = base.profile || 'general';
     const curUsage = base.usageStatus || 'enabled';
-    const items = [
-      { title: tr('kb.menuGroupSources') },
-      { label: tr('kb.addFileMenu'), onClick: () => addFilesTo(base.id) },
-      { label: tr('kb.addFolderMenu'), onClick: () => addFolderTo(base.id) },
-    ];
-    if (getWorkspace()) {
-      items.push({ label: tr('kb.addWorkspaceMenu'), onClick: () => addWorkspaceTo(base.id) });
-    }
+    const items = [{ title: tr('kb.menuGroupSources') }, ...sourceActions(base.id)];
     items.push({ sep: true }, { title: tr('kb.menuGroupProfile') });
     for (const value of ['general', 'tech', 'work', 'memory']) {
       items.push({
@@ -943,14 +956,22 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
         scopesEl.appendChild(none);
       } else {
         for (const sc of base.scopes) {
-          const parsed = formatScopePath(sc.rootPath);
+          const parsed = formatScopePath(sc.rootPath, getWorkspace());
           const row = document.createElement('div');
           row.className = 'kb-scope-row';
           row.title = sc.rootPath;
 
           const icon = svgIcon(sc.kind === 'file' ? 'i-file' : 'i-folder', 'kb-scope-icon');
 
-          const info = document.createElement('div');
+          const file = sc.kind === 'file';
+          const info = document.createElement(file ? 'button' : 'div');
+          if (file) {
+            info.type = 'button';
+            row.addEventListener('click', async () => {
+              try { await onOpenPath(sc.rootPath); }
+              catch (error) { toast(ipc.describeError(error), { error: true }); }
+            });
+          }
           info.className = 'kb-scope-info';
           const top = document.createElement('div');
           top.className = 'kb-scope-top';
@@ -984,7 +1005,34 @@ export function createKnowledgePanel({ container, newBtn, knowledgeService, getW
               toast(ipc.describeError(err), { error: true });
             }
           });
-          row.append(icon, info, rm);
+          const choices = () => {
+            const path = sc.rootPath;
+            const items = [];
+            if (isSameOrChildPath(path, getWorkspace())) {
+              items.push(pathActions.action('paths.sidebar', () => pathActions.revealInTree(path, !file)));
+              items.push(pathActions.action('paths.relative', () => pathActions.copyRelativePath(path)));
+            }
+            items.push(pathActions.action('tab.reveal', () => ipc.revealInFolder(path, !file)),
+              pathActions.action('tab.copyPath', () => pathActions.copyAbsolutePath(path)),
+              { sep: true }, { label: tr('kb.removeScope'), danger: true, onClick: () => rm.click() });
+            return items;
+          };
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'kb-scope-more';
+          more.textContent = '…';
+          more.title = tr('paths.more');
+          more.setAttribute('aria-label', more.title);
+          more.addEventListener('click', event => {
+            event.stopPropagation();
+            showMenu(more, choices());
+          });
+          row.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            showContextMenu(event.clientX, event.clientY, choices());
+          });
+          row.append(icon, info, more, rm);
           scopesEl.appendChild(row);
         }
       }

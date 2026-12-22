@@ -17,11 +17,17 @@ import * as exporters from './exporters.js';
 import * as ui from './ui.js';
 import { t as tr } from './i18n.js';
 import { createThemeLayout } from './main/theme-layout.js';
+import { createAutomationHost } from './main/automation-host.js';
+import { createCommitQueue } from './automation/runner.js';
 import { createTabsIo } from './main/tabs-io.js';
 import { createOutlineSync } from './main/outline-sync.js';
 import { createMenusShortcuts } from './main/menus-shortcuts.js';
 import { createPanelsBridge } from './main/panels-bridge.js';
 
+import { connectSafety } from './safety/recovery-modal.js';
+import { installDiagnostics } from './safety/diagnostics.js';
+
+installDiagnostics({ ipc });
 const $ = (id) => document.getElementById(id);
 const basename = (p) => (p || '').split(/[\\/]/).pop() || p;
 const trOr = (key, fallback, vars) => {
@@ -42,6 +48,7 @@ function shortenParent(fullPath) {
 const state = {
   tabs: [],
   activeId: null,
+  workspaceSeq: 0,
   workspace: session.workspace || null,
   untitledSeq: 1,
   syncSource: null, // 'editor' | 'preview' | null（方向性滚动同步锁，不阻断同面板连续滚动）
@@ -69,6 +76,7 @@ const refs = {
   search: null,
   quickopen: null,
   settings: null,
+  templateCenter: null,
   chat: null,
   historyPanel: null,
   knowledgeService: null,
@@ -293,6 +301,7 @@ async function doExport(kind) {
 
 /* ================================================================= 共享上下文装配 */
 const ctx = {
+  enqueue: createCommitQueue(),
   state,
   refs,
   $,
@@ -324,29 +333,36 @@ Object.assign(
   createMenusShortcuts(ctx),
   createPanelsBridge(ctx)
 );
+ctx.automation = createAutomationHost(ctx);
 
 /* ================================================================= UI 控件与事件绑定 */
 function setupUiControls() {
   // 标题栏与基础按钮（兼顾新旧 ID，零空指针风险）
-  $('btn-sidebar')?.addEventListener('click', () => ctx.toggleSidebar());
-  $('btn-new')?.addEventListener('click', () => ctx.newFile());
+  $('btn-sidebar')?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.toggleSidebar(); });
+  $('btn-new')?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.newFile(); });
   $('btn-open')?.addEventListener('click', () => ctx.pickAndOpen());
   $('btn-folder')?.addEventListener('click', () => ctx.pickFolderAndOpen());
-  ($('mode-editor') || $('btn-mode-editor'))?.addEventListener('click', () => ctx.setViewMode('editor'));
-  ($('mode-split') || $('btn-mode-split'))?.addEventListener('click', () => ctx.setViewMode('split'));
-  ($('mode-preview') || $('btn-mode-preview'))?.addEventListener('click', () => ctx.setViewMode('preview'));
-  $('btn-split-dir')?.addEventListener('click', () => ctx.switchSplitDir());
-  $('btn-cmd-palette')?.addEventListener('click', () => refs.quickopen.open('>'));
-  $('btn-theme-toggle')?.addEventListener('click', () => ctx.toggleLightDarkTheme());
-  $('btn-zen')?.addEventListener('click', () => ctx.toggleZenMode());
+  ($('mode-editor') || $('btn-mode-editor'))?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.setViewMode('editor'); });
+  ($('mode-split') || $('btn-mode-split'))?.addEventListener('click', (e) => {
+    ui.pulseButton(e.currentTarget);
+    if (prefs.viewMode === 'split') ctx.switchSplitDir();
+    else ctx.setViewMode('split');
+  });
+  ($('mode-preview') || $('btn-mode-preview'))?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.setViewMode('preview'); });
+  $('btn-cmd-palette')?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); refs.quickopen.open('>'); });
+  $('btn-theme-toggle')?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.toggleLightDarkTheme(); });
+  $('btn-zen')?.addEventListener('click', (e) => { ui.pulseButton(e.currentTarget); ctx.toggleZenMode(); });
   $('zen-exit-btn')?.addEventListener('click', () => ctx.toggleZenMode(false));
-  $('btn-chat')?.addEventListener('click', () => refs.chat.toggle());
-  $('sb-chat')?.addEventListener('click', () => refs.chat.toggle());
   $('btn-menu')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    ui.pulseButton(e.currentTarget);
     ctx.openMoreMenu();
   });
-  $('btn-tree-refresh')?.addEventListener('click', () => refs.tree.refresh());
+  $('btn-tree-refresh')?.addEventListener('click', (e) => {
+    ui.pulseButton(e.currentTarget);
+    refs.tree.refresh();
+  });
+  $('btn-new-from-template')?.addEventListener('click', () => ctx.openTemplates({ mode: 'browse' }));
   const wsNameEl = $('workspace-name');
   if (wsNameEl) {
     wsNameEl.classList.add('is-clickable');
@@ -356,6 +372,7 @@ function setupUiControls() {
     });
   }
   $('empty-new')?.addEventListener('click', () => ctx.newFile());
+  $('empty-template')?.addEventListener('click', () => ctx.openTemplates({ mode: 'browse' }));
   $('empty-open')?.addEventListener('click', () => ctx.pickAndOpen());
   $('empty-folder')?.addEventListener('click', () => ctx.pickFolderAndOpen());
   $('empty-welcome')?.addEventListener('click', () => openWelcomeGuide());
@@ -371,7 +388,7 @@ function setupUiControls() {
     sbPath.addEventListener('click', () => {
       const tab = activeTab();
       if (!tab || !tab.path) return;
-      navigator.clipboard.writeText(tab.path).then(() => ui.toast(tr('toast.pathCopied'))).catch(() => {});
+      navigator.clipboard.writeText(tab.path).then(() => ui.toast(tr('toast.pathCopied'))).catch(error => ui.toast(ipc.describeError(error), { error: true }));
     });
     sbPath.addEventListener('contextmenu', (e) => {
       const tab = activeTab();
@@ -382,7 +399,7 @@ function setupUiControls() {
         ...(state.workspace && inPath(tab.path, state.workspace)
           ? [{ label: trOr('tab.revealSidebar', '在侧栏定位'), onClick: () => { ctx.selectPane('files'); refs.tree.revealPath(tab.path); } }]
           : []),
-        { label: tr('tab.reveal'), onClick: () => ipc.revealInFolder(tab.path, false).catch(() => {}) },
+        { label: tr('tab.reveal'), onClick: () => ipc.revealInFolder(tab.path, false).catch(error => ui.toast(ipc.describeError(error), { error: true })) },
       ]);
     });
   }
@@ -420,7 +437,7 @@ function setupUiControls() {
       if (b.dataset.win === 'close') {
         ctx.requestAppExit({ quit: false });
       } else {
-        ipc.windowAction(b.dataset.win).catch(() => {});
+        ipc.windowAction(b.dataset.win).catch(error => ui.toast(ipc.describeError(error), { error: true }));
       }
     });
   });
@@ -435,7 +452,7 @@ function setupUiControls() {
         await ctx.requestAppExit({ quit: false });
       });
     }
-  } catch (_) {}
+  } catch (error) { ui.toast(ipc.describeError(error), { error: true }); }
   window.addEventListener('beforeunload', () => ctx.flushSessionNow());
 
   document.querySelectorAll('.side-tab').forEach((b) => {
@@ -490,7 +507,7 @@ function setupSystemEvents() {
         }
       }
     });
-  } catch (_) {}
+  } catch (error) { ui.toast(ipc.describeError(error), { error: true }); }
 
   listen('menu-action', (e) => ctx.handleMenuAction(String(e.payload || '')));
   listen('open-files', async (e) => {
@@ -511,24 +528,26 @@ function setupSystemEvents() {
 
 /* ================================================================= 启动 */
 async function boot() {
-  state.os = await ipc.getPlatform().catch(() => 'linux');
+  state.os = await ipc.getPlatform();
   document.documentElement.dataset.os = state.os;
 
   // 启动时同步原生菜单语言与前端 prefs.language，避免菜单栏与界面语言脱节
   try {
     const nativeLang = await ipc.getLanguage();
     if (nativeLang && prefs.language && nativeLang !== prefs.language) {
-      ipc.setLanguage(prefs.language).catch(() => {});
+      ipc.setLanguage(prefs.language).catch(error => ui.toast(ipc.describeError(error), { error: true }));
     }
-  } catch (_) {}
+  } catch (error) { ui.toast(ipc.describeError(error), { error: true }); }
 
   ctx.applyTheme();
   ctx.applyFonts();
+  ctx.safety = connectSafety(ctx, ipc);
   ctx.initPanels();
   setupUiControls();
   ctx.setupSplitters();
   ctx.setupShortcuts();
   ui.initLightbox();
+  ui.initFastTooltips();
 
   ctx.applyLayout();
   ctx.selectPane(prefs.sidebarPane || 'files', { show: prefs.sidebarVisible });
@@ -536,7 +555,7 @@ async function boot() {
 
   await ctx.restoreSession();
 
-  const args = await ipc.getCliArgs().catch(() => []);
+  const args = await ipc.getCliArgs();
   for (const a of args) await ctx.openPath(a);
 
   if (!state.tabs.length && !localStorage.getItem('lame.welcomed')) {
@@ -554,8 +573,10 @@ async function boot() {
   document.body.classList.remove('booting');
   try {
     await ipc.getCurrentWindow().show();
-  } catch (_) {}
+  } catch (error) { ui.toast(ipc.describeError(error), { error: true }); }
 
+  await ctx.safety.boot();
+  window.addEventListener('focus', () => ctx.checkExternalChanges());
   if (!state.tabs.length) ctx.updateStatusbar();
   updateEmpty();
 }

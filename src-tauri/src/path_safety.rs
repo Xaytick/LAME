@@ -420,3 +420,63 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<(
 
     Ok(())
 }
+
+mod scoped;
+pub(crate) use scoped::ScopedFile;
+
+/// 输入可以是工作区相对路径，也可以是原根或真实根下的绝对路径。
+pub(crate) struct WorkspaceRoot {
+    original: PathBuf,
+    real: PathBuf,
+}
+
+impl WorkspaceRoot {
+    pub fn new(root: &str) -> Result<Self, String> {
+        let original = PathBuf::from(root);
+        if !original.is_absolute() || has_parent_traversal(root) {
+            return Err("工作区根目录必须为绝对路径且不能包含 ..".into());
+        }
+        let real = original.canonicalize().map_err(|e| e.to_string())?;
+        if !real.is_dir() {
+            return Err("工作区根目录无效".into());
+        }
+        Ok(Self { original, real })
+    }
+
+    pub fn file(&self, raw: &str, create: bool) -> Result<ScopedFile, String> {
+        validate_path_segment(raw)?;
+        let path = Path::new(raw);
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.original).or_else(|_| path.strip_prefix(&self.real))
+                .map_err(|_| "路径超出工作区")?
+        } else {
+            path
+        };
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err("非法相对路径".into());
+        }
+        #[cfg(windows)]
+        if rel.iter().any(|c| c.to_string_lossy().contains(':')) {
+            return Err("不允许备用数据流".into());
+        }
+        let name = rel.file_name().ok_or("缺少文件名")?;
+        let mut parent = self.real.clone();
+        for part in rel.parent().ok_or("缺少父目录")?.iter() {
+            parent.push(part);
+            match fs::symlink_metadata(&parent) {
+                Ok(_) => {
+                    parent = parent.canonicalize().map_err(|e| e.to_string())?;
+                    if !parent.starts_with(&self.real) {
+                        return Err("父目录链接超出工作区".into());
+                    }
+                }
+                Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let dest = parent.join(name);
+        safe_write_target(dest.to_str().ok_or("无效路径编码")?)?;
+        ScopedFile::open(&parent, name, create)
+            .map_err(|e| io_error_json(io_err_kind(&e), raw, &e.to_string()))
+    }
+}

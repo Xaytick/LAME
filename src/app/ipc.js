@@ -12,8 +12,13 @@ const call = (cmd, args) => invoke(cmd, args);
 
 /* ------------------------------------------------------------------ 文件 */
 export const readFile = (path) => call('read_file', { path });
+export const readImageInRoot = (root, path) => call('read_image_in_root', { root, path });
 export const readBundledFile = (filename) => call('read_bundled_file', { filename });
 export const writeFile = (path, content) => call('write_file', { path, content });
+export const moveFileInRoot = (root, from, to, createDir = false) =>
+  call('move_file_in_root', { root, from, to, createDir });
+export const writeFileExclusiveInRoot = (root, dest, content, createDir = false) =>
+  call('write_file_exclusive_in_root', { root, dest, content, createDir });
 export const createFileExclusive = (path, content = '') => call('create_file_exclusive', { path, content });
 export const saveBase64File = (path, base64Data) => call('save_base64_file', { path, base64Data });
 export const ensureDir = (path) => call('ensure_dir', { path });
@@ -30,6 +35,7 @@ export const renamePath = (from, to, opts = {}) =>
     to,
     overwrite: opts && opts.overwrite !== undefined ? Boolean(opts.overwrite) : null,
   });
+export const trashPath = (path) => call('trash_path', { path });
 export const removePath = (path) => call('remove_path', { path });
 export const copyPath = (from, to, opts = {}) =>
   call('copy_path', {
@@ -74,6 +80,20 @@ export const searchFiles = (path, extensions = null, maxResults = 20000, opts = 
     showHidden: opts && opts.showHidden !== undefined ? Boolean(opts.showHidden) : null,
   });
 
+/* ------------------------------------------------------------------ 草稿恢复与诊断 */
+export const recoverySaveDraft = (draft) => call('recovery_save_draft', { draft });
+export const recoveryDeleteDraft = (draftId) => call('recovery_delete_draft', { draftId });
+export const recoveryListDrafts = () => call('recovery_list_drafts');
+export const recoveryClearAll = () => call('recovery_clear_all');
+export const recoveryMarkSessionStart = (sessionId) => call('recovery_mark_session_start', { sessionId });
+export const recoveryMarkCleanExit = (sessionId) => call('recovery_mark_clean_exit', { sessionId });
+
+export const diagLog = (level, source, message, detail = null) =>
+  call('diag_log', { level, source, message, detail });
+export const diagSummary = () => call('diag_summary');
+export const diagExport = (destPath) => call('diag_export', { destPath });
+export const diagClear = () => call('diag_clear');
+
 /* ------------------------------------------------------------------ 编辑历史（应用私有 git 仓库） */
 export const historyRecord = (docKey, doc, label, meta) =>
   call('history_record', { docKey, doc, label, meta: meta || null });
@@ -112,6 +132,8 @@ export const knowledgeDefaultMemoryDir = () => call('knowledge_default_memory_di
 export const knowledgeDelete = (baseId) => call('knowledge_delete', { baseId });
 export const knowledgeClearAll = () => call('knowledge_clear_all');
 export const knowledgeAddSources = (baseId, sources) => call('knowledge_add_sources', { baseId, sources });
+export const knowledgeRelocateScopes = (fromPath, toPath) =>
+  call('knowledge_relocate_scopes', { fromPath, toPath });
 export const knowledgeRemoveSource = (baseId, scopeId) => call('knowledge_remove_source', { baseId, scopeId });
 export const knowledgeSync = (baseId, operationId = null) => call('knowledge_sync', { baseId, operationId });
 export const knowledgeQuery = (input) => call('knowledge_query', { input });
@@ -219,6 +241,7 @@ export async function alertDialog(text, { title = 'LAME', kind = 'info' } = {}) 
 
 /* ------------------------------------------------------------------ 错误映射 */
 const ERROR_KEY_BY_KIND = {
+  TrashUnavailable: 'ipc.errTrash',
   NotFound: 'ipc.errNotFound',
   PermissionDenied: 'ipc.errPermission',
   Locked: 'ipc.errLocked',
